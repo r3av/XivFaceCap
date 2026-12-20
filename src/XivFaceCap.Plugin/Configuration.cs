@@ -1,4 +1,5 @@
 using Dalamud.Configuration;
+using Dalamud.Plugin;
 using XivFaceCap.Core.Model;
 using XivFaceCap.Core.Processing;
 
@@ -77,4 +78,10 @@ public sealed class Configuration : IPluginConfiguration
     public HotkeyBinding FreezePoseHotkey { get; set; } = new();
 
     public StreamRigConfiguration StreamRig { get; set; } = new();
+
+    public void Save(IDalamudPluginInterface pluginInterface)
+    {
+        ArgumentNullException.ThrowIfNull(pluginInterface);
+        pluginInterface.SavePluginConfig(this);
+    }
 }

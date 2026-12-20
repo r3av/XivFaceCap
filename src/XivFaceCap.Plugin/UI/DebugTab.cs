@@ -1,0 +1,606 @@
+using System.Globalization;
+using System.Numerics;
+using System.Text;
+using Dalamud.Bindings.ImGui;
+using XivFaceCap.Core.Model;
+using XivFaceCap.Core.Profiles;
+using XivFaceCap.Core.Providers;
+using XivFaceCap.Plugin.Game;
+
+namespace XivFaceCap.Plugin.UI;
+
+/// <summary>
+/// Diagnostic ImGui tab displaying live GPose actor status, skeleton scanning,
+/// auto-bootstrap profiling, scanned Dawntrail bone transforms, and ARKit blendshape meters.
+/// </summary>
+public sealed class DebugTab
+{
+    private const float BlendShapeZeroThreshold = 0.01f;
+    private const float BonesTableHeight = 240f;
+    private const float BlendShapesTableHeight = 260f;
+    private const int FilterMaxLength = 128;
+
+    private static readonly ImGuiTableFlags ScrollTableFlags =
+        ImGuiTableFlags.RowBg |
+        ImGuiTableFlags.Borders |
+        ImGuiTableFlags.ScrollY |
+        ImGuiTableFlags.Resizable;
+
+    private readonly GposeActorService _gposeActorService;
+    private readonly SkeletonScanner _skeletonScanner;
+    private readonly Func<FaceTrackingFrame> _getLatestFrame;
+    private readonly Func<TrackingConnectionStatus> _getConnectionStatus;
+    private readonly string _profilesDirectory;
+    private readonly Action<RigPoseProfile>? _onProfileExported;
+
+    private readonly Dictionary<int, string> _boneNameByIndex = new();
+    private readonly List<ScannedBoneInfo> _filteredBones = new();
+    private readonly List<BlendShapeId> _visibleBlendShapes = new(BlendShapeNames.Count);
+
+    private SkeletonScanSnapshot? _cachedSnapshot;
+    private RigPoseProfile? _lastSeenProfile;
+
+    private bool _facialBonesOnly = true;
+    private bool _hideZeroBlendShapes;
+    private string _boneFilter = string.Empty;
+    private string _blendShapeFilter = string.Empty;
+    private string _lastExportedPath = string.Empty;
+    private string _profileActionNotice = string.Empty;
+    private string _profileActionError = string.Empty;
+    private string _boneCopyNotice = string.Empty;
+
+    public DebugTab(
+        GposeActorService gposeActorService,
+        SkeletonScanner skeletonScanner,
+        Func<FaceTrackingFrame> getLatestFrame,
+        Func<TrackingConnectionStatus> getConnectionStatus,
+        string profilesDirectory,
+        Action<RigPoseProfile>? onProfileExported = null)
+    {
+        _gposeActorService = gposeActorService ?? throw new ArgumentNullException(nameof(gposeActorService));
+        _skeletonScanner = skeletonScanner ?? throw new ArgumentNullException(nameof(skeletonScanner));
+        _getLatestFrame = getLatestFrame ?? throw new ArgumentNullException(nameof(getLatestFrame));
+        _getConnectionStatus = getConnectionStatus ?? throw new ArgumentNullException(nameof(getConnectionStatus));
+        _profilesDirectory = profilesDirectory ?? throw new ArgumentNullException(nameof(profilesDirectory));
+        _onProfileExported = onProfileExported;
+    }
+
+    public void Draw()
+    {
+        var actor = _gposeActorService.GetTargetActor();
+        var snapshot = _skeletonScanner.LastSnapshot;
+        var connectionStatus = _getConnectionStatus();
+        var bootstrapStatus = _skeletonScanner.BootstrapStatus;
+
+        if (!ReferenceEquals(bootstrapStatus.GeneratedProfile, _lastSeenProfile))
+        {
+            _lastSeenProfile = bootstrapStatus.GeneratedProfile;
+            _lastExportedPath = string.Empty;
+            _profileActionNotice = string.Empty;
+            _profileActionError = string.Empty;
+        }
+
+        DrawLiveStatusBar(actor, snapshot, connectionStatus);
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        DrawScannerAndBootstrap(actor, bootstrapStatus);
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        DrawScannedBonesSection(snapshot);
+        ImGui.Spacing();
+
+        DrawBlendShapesSection();
+    }
+
+    private void DrawLiveStatusBar(
+        ResolvedGposeActor? actor,
+        SkeletonScanSnapshot? snapshot,
+        TrackingConnectionStatus connectionStatus)
+    {
+        bool isGPosing = _gposeActorService.IsGPosing;
+        UiHelpers.StatusPill(
+            isGPosing ? "In GPose" : "Not in GPose",
+            isGPosing ? StatusColors.Connected : StatusColors.Muted);
+
+        ImGui.SameLine();
+        UiHelpers.ColoredText(StatusColors.Muted, "|");
+        ImGui.SameLine();
+
+        UiHelpers.StatusPill(
+            connectionStatus.State.ToString(),
+            UiHelpers.GetConnectionColor(connectionStatus.State));
+
+        ImGui.SameLine();
+        ImGui.TextUnformatted(string.Create(CultureInfo.InvariantCulture, $"{connectionStatus.FramesPerSecond:0.0} FPS"));
+
+        if (!string.IsNullOrWhiteSpace(connectionStatus.Message))
+        {
+            ImGui.SameLine();
+            UiHelpers.ColoredText(StatusColors.Muted, $"- {connectionStatus.Message}");
+        }
+
+        if (actor is null)
+        {
+            string localPlayerHint = _gposeActorService.IsLocalPlayerLoaded
+                ? "local player loaded"
+                : "no local player loaded";
+            UiHelpers.ColoredText(StatusColors.Muted, $"Target Actor: None ({localPlayerHint})");
+            return;
+        }
+
+        var metadata = actor.Metadata;
+        float headScale = snapshot is not null && snapshot.Actor.ObjectId == actor.EntityId
+            ? snapshot.Actor.HeadScale
+            : metadata.HeadScale;
+
+        ImGui.TextUnformatted($"Target Actor: {actor.Name}");
+        if (actor.IsLocalPlayer)
+        {
+            ImGui.SameLine();
+            UiHelpers.ColoredText(StatusColors.Info, "[Local Player]");
+        }
+
+        ImGui.SameLine();
+        UiHelpers.ColoredText(
+            StatusColors.Muted,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"(0x{actor.EntityId:X})"));
+
+        UiHelpers.ColoredText(
+            StatusColors.Muted,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Race {metadata.RaceId} / Tribe {metadata.TribeId} / Sex {metadata.Gender} / Head {metadata.HeadId} | HeadScale {headScale:0.000}"));
+    }
+
+    private void DrawScannerAndBootstrap(ResolvedGposeActor? actor, AutoBootstrapStatus status)
+    {
+        ImGui.TextUnformatted("Skeleton Scanner & Auto-Bootstrap Profiler");
+        ImGui.Spacing();
+
+        ImGui.Checkbox("Facial / Head Bones Only", ref _facialBonesOnly);
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("When enabled, scans only facial and head skeleton bones rather than the full body rig.");
+
+        bool isRunning = status.State == AutoBootstrapState.Running;
+        bool canStartAction = actor is not null && !isRunning;
+
+        ImGui.BeginDisabled(!canStartAction);
+        if (ImGui.Button("Scan Live Skeleton", Vector2.Zero) && actor is not null)
+        {
+            ExecuteScan(actor);
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("Run 5s Auto-Bootstrap Profiler", Vector2.Zero) && actor is not null)
+        {
+            ExecuteAutoBootstrap(actor);
+        }
+
+        ImGui.EndDisabled();
+
+        if (isRunning)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel", Vector2.Zero))
+            {
+                _skeletonScanner.CancelAutoBootstrap();
+            }
+        }
+
+        if (status.State is AutoBootstrapState.Running or AutoBootstrapState.Completed)
+        {
+            float progress = ComputeBootstrapProgress(status);
+            string overlay = status.TotalSteps > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{status.CompletedSteps} / {status.TotalSteps}")
+                : status.State.ToString();
+            ImGui.ProgressBar(progress, new Vector2(-1f, 0f), overlay);
+        }
+
+        if (status.State != AutoBootstrapState.Idle || !string.IsNullOrWhiteSpace(status.Message))
+        {
+            var stateColor = GetBootstrapColor(status.State);
+            string label = string.IsNullOrWhiteSpace(status.CurrentStep)
+                ? status.State.ToString()
+                : $"{status.State}: {status.CurrentStep}";
+            UiHelpers.StatusPill(label, stateColor);
+
+            if (!string.IsNullOrWhiteSpace(status.Message))
+            {
+                ImGui.SameLine();
+                UiHelpers.ColoredText(stateColor, $"- {status.Message}");
+            }
+        }
+
+        if (status.GeneratedProfile is { } profile)
+        {
+            DrawGeneratedProfileActions(profile);
+        }
+
+        string lastError = _skeletonScanner.LastError;
+        if (!string.IsNullOrWhiteSpace(lastError))
+        {
+            UiHelpers.ColoredText(StatusColors.Error, $"Scanner Error: {lastError}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(_profileActionError))
+        {
+            UiHelpers.ColoredText(StatusColors.Error, _profileActionError);
+        }
+    }
+
+    private void DrawGeneratedProfileActions(RigPoseProfile profile)
+    {
+        int mappedShapes = profile.Entries.Count;
+        int totalDeltas = CountTotalBoneDeltas(profile);
+
+        ImGui.Spacing();
+        ImGui.TextUnformatted(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Generated Profile: {profile.Id} ({mappedShapes} blendshapes, {totalDeltas} bone deltas)"));
+
+        if (ImGui.Button("Export Profile JSON", Vector2.Zero))
+        {
+            try
+            {
+                string savedPath = _skeletonScanner.ExportProfileToDirectory(profile, _profilesDirectory);
+                _lastExportedPath = savedPath;
+                _profileActionNotice = string.Empty;
+                _profileActionError = string.Empty;
+                _onProfileExported?.Invoke(profile);
+            }
+            catch (Exception ex)
+            {
+                _lastExportedPath = string.Empty;
+                _profileActionNotice = string.Empty;
+                _profileActionError = $"Failed to export profile: {ex.Message}";
+            }
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("Copy Profile JSON", Vector2.Zero))
+        {
+            try
+            {
+                string json = ProfileSerializer.Serialize(profile);
+                ImGui.SetClipboardText(json);
+                _profileActionNotice = "Copied profile JSON to clipboard.";
+                _profileActionError = string.Empty;
+            }
+            catch (Exception ex)
+            {
+                _profileActionNotice = string.Empty;
+                _profileActionError = $"Failed to copy profile JSON: {ex.Message}";
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_lastExportedPath))
+        {
+            UiHelpers.ColoredText(StatusColors.Connected, $"Saved profile to: {_lastExportedPath}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(_profileActionNotice))
+        {
+            UiHelpers.ColoredText(StatusColors.Connected, _profileActionNotice);
+        }
+    }
+
+    private void DrawScannedBonesSection(SkeletonScanSnapshot? snapshot)
+    {
+        if (!ImGui.CollapsingHeader("Scanned Dawntrail Bones", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            return;
+        }
+
+        UpdateBoneCacheIfNeeded(snapshot);
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Filter:");
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(220f);
+        ImGui.InputText("##boneFilter", ref _boneFilter, FilterMaxLength);
+
+        _filteredBones.Clear();
+        int totalBones = 0;
+
+        if (snapshot is not null)
+        {
+            var bones = snapshot.Bones;
+            totalBones = bones.Count;
+            bool hasFilter = !string.IsNullOrWhiteSpace(_boneFilter);
+
+            for (int i = 0; i < totalBones; i++)
+            {
+                var bone = bones[i];
+                if (!hasFilter || bone.Name.Contains(_boneFilter, StringComparison.OrdinalIgnoreCase))
+                {
+                    _filteredBones.Add(bone);
+                }
+            }
+        }
+
+        ImGui.SameLine();
+        UiHelpers.ColoredText(
+            StatusColors.Muted,
+            string.Create(CultureInfo.InvariantCulture, $"Showing {_filteredBones.Count} / {totalBones} bones"));
+
+        ImGui.SameLine();
+        ImGui.BeginDisabled(_filteredBones.Count == 0);
+        if (ImGui.Button("Copy Bone Names", Vector2.Zero))
+        {
+            CopyVisibleBoneNames();
+        }
+
+        ImGui.EndDisabled();
+
+        if (!string.IsNullOrWhiteSpace(_boneCopyNotice))
+        {
+            ImGui.SameLine();
+            UiHelpers.ColoredText(StatusColors.Connected, _boneCopyNotice);
+        }
+
+        if (snapshot is null)
+        {
+            UiHelpers.ColoredText(StatusColors.Muted, "No skeleton scan captured yet.");
+            return;
+        }
+
+        if (ImGui.BeginTable("##scannedBonesTable", 5, ScrollTableFlags, new Vector2(0f, BonesTableHeight), 0f))
+        {
+            ImGui.TableSetupColumn("Index", ImGuiTableColumnFlags.WidthFixed, 48f, 0u);
+            ImGui.TableSetupColumn("Bone Name", ImGuiTableColumnFlags.WidthStretch, 1.3f, 0u);
+            ImGui.TableSetupColumn("Parent", ImGuiTableColumnFlags.WidthStretch, 1.1f, 0u);
+            ImGui.TableSetupColumn("Rest Translation", ImGuiTableColumnFlags.WidthStretch, 1.4f, 0u);
+            ImGui.TableSetupColumn("Rest Rotation", ImGuiTableColumnFlags.WidthStretch, 1.5f, 0u);
+            ImGui.TableSetupScrollFreeze(0, 1);
+            ImGui.TableHeadersRow();
+
+            for (int i = 0; i < _filteredBones.Count; i++)
+            {
+                var bone = _filteredBones[i];
+                ImGui.TableNextRow();
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(bone.Index.ToString(CultureInfo.InvariantCulture));
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(bone.Name);
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(FormatParentLabel(bone.ParentIndex));
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(UiHelpers.FormatVector3(bone.RestTranslation));
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(UiHelpers.FormatQuaternion(bone.RestRotation));
+            }
+
+            ImGui.EndTable();
+        }
+    }
+
+    private void DrawBlendShapesSection()
+    {
+        if (!ImGui.CollapsingHeader("Live 52 ARKit Blendshapes", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            return;
+        }
+
+        var frame = _getLatestFrame();
+
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Filter:");
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(200f);
+        ImGui.InputText("##blendShapeFilter", ref _blendShapeFilter, FilterMaxLength);
+
+        ImGui.SameLine();
+        ImGui.Checkbox("Hide Zero (< 0.01)", ref _hideZeroBlendShapes);
+
+        UiHelpers.ColoredText(StatusColors.Muted, $"Source: {frame.Source}");
+        UiHelpers.ColoredText(
+            StatusColors.Muted,
+            $"Head: {UiHelpers.FormatQuaternion(frame.HeadRotation)} | LeftEye: {UiHelpers.FormatQuaternion(frame.LeftEyeRotation)} | RightEye: {UiHelpers.FormatQuaternion(frame.RightEyeRotation)}");
+
+        _visibleBlendShapes.Clear();
+        bool hasFilter = !string.IsNullOrWhiteSpace(_blendShapeFilter);
+
+        for (int i = 0; i < BlendShapeNames.Count; i++)
+        {
+            var id = (BlendShapeId)i;
+            string name = BlendShapeNames.ToCanonicalName(id);
+            float value = frame[id];
+
+            if (_hideZeroBlendShapes && value < BlendShapeZeroThreshold)
+            {
+                continue;
+            }
+
+            if (hasFilter && !name.Contains(_blendShapeFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            _visibleBlendShapes.Add(id);
+        }
+
+        UiHelpers.ColoredText(
+            StatusColors.Muted,
+            string.Create(CultureInfo.InvariantCulture, $"Showing {_visibleBlendShapes.Count} / {BlendShapeNames.Count} blendshapes"));
+
+        if (ImGui.BeginTable("##blendShapesTable", 4, ScrollTableFlags, new Vector2(0f, BlendShapesTableHeight), 0f))
+        {
+            ImGui.TableSetupColumn("Blendshape", ImGuiTableColumnFlags.WidthStretch, 1.15f, 0u);
+            ImGui.TableSetupColumn("Value", ImGuiTableColumnFlags.WidthStretch, 0.85f, 0u);
+            ImGui.TableSetupColumn("Blendshape##Right", ImGuiTableColumnFlags.WidthStretch, 1.15f, 0u);
+            ImGui.TableSetupColumn("Value##Right", ImGuiTableColumnFlags.WidthStretch, 0.85f, 0u);
+            ImGui.TableSetupScrollFreeze(0, 1);
+            ImGui.TableHeadersRow();
+
+            for (int i = 0; i < _visibleBlendShapes.Count; i += 2)
+            {
+                ImGui.TableNextRow();
+
+                var leftId = _visibleBlendShapes[i];
+                ImGui.TableNextColumn();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted(BlendShapeNames.ToCanonicalName(leftId));
+
+                ImGui.TableNextColumn();
+                UiHelpers.BlendShapeMeter(string.Empty, frame[leftId]);
+
+                if (i + 1 < _visibleBlendShapes.Count)
+                {
+                    var rightId = _visibleBlendShapes[i + 1];
+                    ImGui.TableNextColumn();
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted(BlendShapeNames.ToCanonicalName(rightId));
+
+                    ImGui.TableNextColumn();
+                    UiHelpers.BlendShapeMeter(string.Empty, frame[rightId]);
+                }
+                else
+                {
+                    ImGui.TableNextColumn();
+                    ImGui.TableNextColumn();
+                }
+            }
+
+            ImGui.EndTable();
+        }
+    }
+
+    private void ExecuteScan(ResolvedGposeActor actor)
+    {
+        try
+        {
+            _profileActionError = string.Empty;
+            _boneCopyNotice = string.Empty;
+            _skeletonScanner.ScanActor(actor, _facialBonesOnly);
+        }
+        catch (Exception ex)
+        {
+            _profileActionError = $"Failed to scan skeleton: {ex.Message}";
+        }
+    }
+
+    private void ExecuteAutoBootstrap(ResolvedGposeActor actor)
+    {
+        try
+        {
+            _lastExportedPath = string.Empty;
+            _profileActionNotice = string.Empty;
+            _profileActionError = string.Empty;
+            _skeletonScanner.StartAutoBootstrap(actor);
+        }
+        catch (Exception ex)
+        {
+            _profileActionError = $"Failed to start auto-bootstrap: {ex.Message}";
+        }
+    }
+
+    private void UpdateBoneCacheIfNeeded(SkeletonScanSnapshot? snapshot)
+    {
+        if (ReferenceEquals(snapshot, _cachedSnapshot))
+        {
+            return;
+        }
+
+        _cachedSnapshot = snapshot;
+        _boneNameByIndex.Clear();
+        _boneCopyNotice = string.Empty;
+
+        if (snapshot is null)
+        {
+            return;
+        }
+
+        var bones = snapshot.Bones;
+        for (int i = 0; i < bones.Count; i++)
+        {
+            var bone = bones[i];
+            _boneNameByIndex[bone.Index] = bone.Name;
+        }
+    }
+
+    private string FormatParentLabel(int parentIndex)
+    {
+        if (parentIndex < 0)
+        {
+            return "-";
+        }
+
+        if (_boneNameByIndex.TryGetValue(parentIndex, out string? parentName))
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{parentName} ({parentIndex})");
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"#{parentIndex}");
+    }
+
+    private void CopyVisibleBoneNames()
+    {
+        var builder = new StringBuilder(_filteredBones.Count * 24);
+        for (int i = 0; i < _filteredBones.Count; i++)
+        {
+            if (i > 0)
+            {
+                builder.Append('\n');
+            }
+
+            builder.Append(_filteredBones[i].Name);
+        }
+
+        try
+        {
+            ImGui.SetClipboardText(builder.ToString());
+            _boneCopyNotice = string.Create(CultureInfo.InvariantCulture, $"Copied {_filteredBones.Count} names");
+        }
+        catch (Exception ex)
+        {
+            _boneCopyNotice = string.Empty;
+            _profileActionError = $"Failed to copy bone names: {ex.Message}";
+        }
+    }
+
+    private static float ComputeBootstrapProgress(AutoBootstrapStatus status)
+    {
+        if (status.TotalSteps > 0)
+        {
+            return Math.Clamp((float)status.CompletedSteps / status.TotalSteps, 0f, 1f);
+        }
+
+        return status.State == AutoBootstrapState.Completed ? 1f : 0f;
+    }
+
+    private static int CountTotalBoneDeltas(RigPoseProfile profile)
+    {
+        int total = 0;
+        foreach (var entries in profile.Entries.Values)
+        {
+            total += entries.Count;
+        }
+
+        return total;
+    }
+
+    private static Vector4 GetBootstrapColor(AutoBootstrapState state)
+    {
+        return state switch
+        {
+            AutoBootstrapState.Running => StatusColors.Listening,
+            AutoBootstrapState.Completed => StatusColors.Connected,
+            AutoBootstrapState.Failed => StatusColors.Error,
+            AutoBootstrapState.Cancelled => StatusColors.Warning,
+            AutoBootstrapState.Idle => StatusColors.Muted,
+            _ => StatusColors.Muted,
+        };
+    }
+}
