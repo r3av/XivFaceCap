@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>XivFaceCap Webcam Tracker</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c1016;
+      --surface: #141a23;
+      --surface-elevated: #1b2330;
+      --border: #2a3444;
+      --border-strong: #3a475c;
+      --text: #e6ecf5;
+      --text-muted: #93a1b5;
+      --text-subtle: #6e7d94;
+      --accent: #58a6ff;
+      --accent-hover: #79b8ff;
+      --danger: #f85149;
+      --danger-bg: rgba(248, 81, 73, 0.12);
+      --danger-border: rgba(248, 81, 73, 0.35);
+      --ok: #3fb950;
+      --ok-bg: rgba(63, 185, 80, 0.12);
+      --ok-border: rgba(63, 185, 80, 0.35);
+      --warn: #d29922;
+      --warn-bg: rgba(210, 153, 34, 0.12);
+      --warn-border: rgba(210, 153, 34, 0.35);
+      --info: #58a6ff;
+      --info-bg: rgba(88, 166, 255, 0.12);
+      --info-border: rgba(88, 166, 255, 0.35);
+      --radius: 10px;
+      --radius-sm: 6px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: radial-gradient(circle at top right, rgba(88, 166, 255, 0.08), transparent 42%), var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    .app {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 28px 20px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .title-group h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+    }
+
+    .title-group p {
+      margin: 2px 0 0;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    .privacy-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--ok-bg);
+      border: 1px solid var(--ok-border);
+      color: #7ee787;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .privacy-badge svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    .status-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .pill strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .pill .mono {
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-subtle);
+      flex-shrink: 0;
+    }
+
+    .pill[data-state="ok"] {
+      border-color: var(--ok-border);
+      background: var(--ok-bg);
+    }
+
+    .pill[data-state="ok"] .dot {
+      background: var(--ok);
+      box-shadow: 0 0 0 3px rgba(63, 185, 80, 0.2);
+    }
+
+    .pill[data-state="warn"] {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+
+    .pill[data-state="warn"] .dot {
+      background: var(--warn);
+    }
+
+    .pill[data-state="error"] {
+      border-color: var(--danger-border);
+      background: var(--danger-bg);
+    }
+
+    .pill[data-state="error"] .dot {
+      background: var(--danger);
+    }
+
+    .pill[data-state="info"] {
+      border-color: var(--info-border);
+      background: var(--info-bg);
+    }
+
+    .pill[data-state="info"] .dot {
+      background: var(--info);
+    }
+
+    .banner {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 11px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--info-border);
+      background: var(--info-bg);
+      color: var(--text);
+      font-size: 13px;
+    }
+
+    .banner[hidden] {
+      display: none;
+    }
+
+    .banner[data-level="error"] {
+      border-color: var(--danger-border);
+      background: var(--danger-bg);
+      color: #ffdcd7;
+    }
+
+    .banner[data-level="warn"] {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+      color: #f8e3a1;
+    }
+
+    .banner[data-level="ok"] {
+      border-color: var(--ok-border);
+      background: var(--ok-bg);
+      color: #c2f5c8;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      gap: 16px;
+      align-items: start;
+    }
+
+    @media (max-width: 780px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .field label {
+      font-size: 13px;
+      font-weight: 550;
+      color: var(--text);
+    }
+
+    .field-row {
+      display: flex;
+      gap: 8px;
+      align-items: stretch;
+    }
+
+    select,
+    input[type="url"],
+    input[type="text"] {
+      width: 100%;
+      min-width: 0;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    input[type="url"],
+    input[type="text"] {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+    }
+
+    select:focus,
+    input:focus,
+    button:focus-visible,
+    input[type="checkbox"]:focus-visible {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.25);
+    }
+
+    .hint {
+      font-size: 12px;
+      color: var(--text-subtle);
+    }
+
+    .toggle-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+
+    .toggle-row input[type="checkbox"] {
+      margin: 2px 0 0;
+      width: 16px;
+      height: 16px;
+      accent-color: var(--accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .toggle-label {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .toggle-label strong {
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .toggle-label span {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .button-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    button {
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface-elevated);
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+      white-space: nowrap;
+    }
+
+    button:hover:not(:disabled) {
+      background: #242e3f;
+      border-color: #4b5b75;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: #1f6feb;
+      border-color: #388bfd;
+      color: #ffffff;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: #2c7bf0;
+      border-color: var(--accent-hover);
+    }
+
+    button.danger {
+      background: rgba(248, 81, 73, 0.16);
+      border-color: var(--danger-border);
+      color: #ff9c96;
+    }
+
+    button.danger:hover:not(:disabled) {
+      background: rgba(248, 81, 73, 0.25);
+    }
+
+    .preview-box {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .preview-placeholder {
+      text-align: center;
+      padding: 20px;
+      color: var(--text-subtle);
+      font-size: 13px;
+    }
+
+    .preview-placeholder strong {
+      display: block;
+      color: var(--text-muted);
+      margin-bottom: 4px;
+    }
+
+    .preview-box[data-preview="on"] .preview-placeholder {
+      display: none;
+    }
+
+    /* Visually mirror preview only; MediaPipe reads raw unmirrored video frames. */
+    .video-preview {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+      display: block;
+    }
+
+    /* Keep decoding active when preview is OFF without using display: none. */
+    .video-hidden {
+      position: fixed;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+      left: -9999px;
+      top: 0;
+    }
+
+    .face-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .meters {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .meter-row {
+      display: grid;
+      grid-template-columns: 126px 1fr 48px;
+      gap: 10px;
+      align-items: center;
+      font-size: 12.5px;
+    }
+
+    .meter-name {
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .meter-track {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #1f6feb, #58a6ff);
+      transition: width 0.05s linear;
+    }
+
+    .meter-val {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text);
+      text-align: right;
+    }
+
+    .stats-line {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-subtle);
+    }
+
+    .footer {
+      text-align: center;
+      font-size: 12px;
+      color: var(--text-subtle);
+      padding-top: 4px;
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header class="header">
+      <div class="title-group">
+        <h1>XivFaceCap Webcam Tracker</h1>
+        <p>Client-side MediaPipe FaceLandmarker streamer for Dalamud GPose capture</p>
+      </div>
+      <div class="privacy-badge" title="All video decoding and inference happen locally in this browser tab.">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <path d="M8 1a4 4 0 0 0-4 4v2H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-1V5a4 4 0 0 0-4-4Zm-2.5 6V5a2.5 2.5 0 0 1 5 0v2h-5Z" />
+        </svg>
+        <span>100% Local · Loopback Only</span>
+      </div>
+    </header>
+
+    <section class="status-row" aria-label="Connection and tracker status">
+      <div class="pill" id="wsPill" data-state="idle">
+        <span class="dot" aria-hidden="true"></span>
+        <span>WebSocket:</span>
+        <strong id="wsStatus">Disconnected</strong>
+      </div>
+      <div class="pill" id="camPill" data-state="idle">
+        <span class="dot" aria-hidden="true"></span>
+        <span>Camera:</span>
+        <strong id="camStatus">Idle</strong>
+      </div>
+      <div class="pill" id="mpPill" data-state="idle">
+        <span class="dot" aria-hidden="true"></span>
+        <span>MediaPipe WASM:</span>
+        <strong id="mpStatus">Idle</strong>
+      </div>
+      <div class="pill" id="fpsPill" data-state="idle">
+        <span class="dot" aria-hidden="true"></span>
+        <span>FPS:</span>
+        <strong class="mono" id="fpsReadout">0.0</strong>
+      </div>
+    </section>
+
+    <div class="banner" id="banner" role="alert" hidden>
+      <span id="bannerText"></span>
+    </div>
+
+    <div class="grid">
+      <section class="card" aria-label="Tracking controls">
+        <h2 class="card-title">Controls</h2>
+
+        <div class="field">
+          <label for="cameraSelect">Camera</label>
+          <div class="field-row">
+            <select id="cameraSelect" aria-label="Select camera">
+              <option value="">Default camera</option>
+            </select>
+            <button type="button" id="refreshCamerasBtn">Refresh Cameras</button>
+          </div>
+          <span class="hint">Device names appear after browser camera permission is granted.</span>
+        </div>
+
+        <label class="toggle-row" for="previewToggle">
+          <input type="checkbox" id="previewToggle">
+          <span class="toggle-label">
+            <strong>Show Camera Preview</strong>
+            <span>Off by default for privacy. Preview is mirrored visually only; tracking input stays unmirrored.</span>
+          </span>
+        </label>
+
+        <div class="field">
+          <label for="wsUrlInput">WebSocket URL</label>
+          <input type="url" id="wsUrlInput" spellcheck="false" autocomplete="off" placeholder="ws://127.0.0.1:39540/ws">
+          <span class="hint">Auto-derived from this page's loopback host. Only loopback endpoints are permitted.</span>
+        </div>
+
+        <div class="button-row">
+          <button type="button" class="primary" id="startBtn">Start Tracking</button>
+          <button type="button" class="danger" id="stopBtn" disabled>Stop</button>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Live tracking status and preview">
+        <div class="face-header">
+          <h2 class="card-title">Live Readout</h2>
+          <div class="pill" id="facePill" data-state="idle">
+            <span class="dot" aria-hidden="true"></span>
+            <span>Face Detected:</span>
+            <strong id="faceStatus">No</strong>
+          </div>
+        </div>
+
+        <div class="preview-box" id="previewBox" data-preview="off">
+          <div class="preview-placeholder">
+            <strong>Camera preview is OFF</strong>
+            <span>Enable &ldquo;Show Camera Preview&rdquo; to inspect framing.</span>
+          </div>
+        </div>
+
+        <div class="meters" id="meters">
+          <div class="meter-row">
+            <span class="meter-name">jawOpen</span>
+            <div class="meter-track"><div class="meter-fill" id="bar-jawOpen"></div></div>
+            <span class="meter-val" id="val-jawOpen">0.000</span>
+          </div>
+          <div class="meter-row">
+            <span class="meter-name">eyeBlinkLeft</span>
+            <div class="meter-track"><div class="meter-fill" id="bar-eyeBlinkLeft"></div></div>
+            <span class="meter-val" id="val-eyeBlinkLeft">0.000</span>
+          </div>
+          <div class="meter-row">
+            <span class="meter-name">eyeBlinkRight</span>
+            <div class="meter-track"><div class="meter-fill" id="bar-eyeBlinkRight"></div></div>
+            <span class="meter-val" id="val-eyeBlinkRight">0.000</span>
+          </div>
+          <div class="meter-row">
+            <span class="meter-name">mouthSmileLeft</span>
+            <div class="meter-track"><div class="meter-fill" id="bar-mouthSmileLeft"></div></div>
+            <span class="meter-val" id="val-mouthSmileLeft">0.000</span>
+          </div>
+          <div class="meter-row">
+            <span class="meter-name">mouthSmileRight</span>
+            <div class="meter-track"><div class="meter-fill" id="bar-mouthSmileRight"></div></div>
+            <span class="meter-val" id="val-mouthSmileRight">0.000</span>
+          </div>
+        </div>
+
+        <div class="stats-line">
+          <span id="headQuatReadout">head: [0.000, 0.000, 0.000, 1.000]</span>
+          <span id="packetStats">sent: 0 · skipped: 0</span>
+        </div>
+      </section>
+    </div>
+
+    <video id="cameraVideo" class="video-hidden" playsinline muted autoplay aria-hidden="true"></video>
+
+    <footer class="footer">
+      Powered by pinned <code>@mediapipe/tasks-vision@0.10.14</code> FaceLandmarker WASM (protocol <code>v: 1</code>). No frames leave this machine.
+    </footer>
+  </main>
+
+  <script type="module" src="./tracker.js"></script>
+</body>
+</html>

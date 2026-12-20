@@ -1,0 +1,346 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Numerics;
+using System.Text;
+using XivFaceCap.Core.Model;
+using XivFaceCap.Core.Providers;
+using Xunit;
+
+namespace XivFaceCap.Core.Tests.Providers;
+
+public sealed class WebSocketTrackerServerTests
+{
+    private static string? ResolveTestAsset(string fileName)
+    {
+        return fileName switch
+        {
+            "index.html" => "<!doctype html><html><body>tracker</body></html>",
+            "tracker.js" => "export const ready = true;",
+            _ => null,
+        };
+    }
+
+    [Theory]
+    [InlineData("http://127.0.0.1:39540", 39540, true)]
+    [InlineData("http://localhost:39540", 39540, true)]
+    [InlineData("HTTP://LOCALHOST:39540", 39540, true)]
+    [InlineData("http://127.0.0.1:39541", 39540, false)]
+    [InlineData("http://localhost:39540/", 39540, false)]
+    [InlineData("https://localhost:39540", 39540, false)]
+    [InlineData("http://localhost.evil.com:39540", 39540, false)]
+    [InlineData("http://127.0.0.1:39540@evil.com", 39540, false)]
+    [InlineData("http://evil.com:39540", 39540, false)]
+    [InlineData("null", 39540, false)]
+    [InlineData("", 39540, false)]
+    [InlineData(null, 39540, false)]
+    [InlineData("http://127.0.0.1:0", 0, false)]
+    [InlineData("http://127.0.0.1:65536", 65536, false)]
+    public void IsOriginAllowed_ValidatesExactLoopbackOriginAndPort(string? origin, int port, bool expected)
+    {
+        Assert.Equal(expected, WebSocketTrackerServer.IsOriginAllowed(origin, port));
+    }
+
+    [Fact]
+    public void TryParseJsonFrame_ParsesValidFrameAndRejectsInvalidPayloads()
+    {
+        byte[] validJson = Encoding.UTF8.GetBytes(
+            "{\"v\":1,\"ts\":1700000000000,\"bs\":{\"_neutral\":0.9,\"jawOpen\":0.8,\"eyeBlinkLeft\":-0.2,\"mouthSmileRight\":1.4}," +
+            "\"head\":[0,0.5,0,0.8660254],\"eyeL\":[0,0,0,1],\"eyeR\":[0,0,0,1]}");
+
+        Assert.True(WebSocketTrackerServer.TryParseJsonFrame(validJson, 55L, out FaceTrackingFrame? frame));
+        Assert.NotNull(frame);
+        Assert.Equal(TrackingSourceKind.BrowserWebcam, frame.Source);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000000000L).UtcTicks, frame.TimestampUtcTicks);
+        Assert.Equal(0.8f, frame[BlendShapeId.JawOpen], 4);
+        Assert.Equal(0f, frame[BlendShapeId.EyeBlinkLeft], 4);
+        Assert.Equal(1.0f, frame[BlendShapeId.MouthSmileRight], 4);
+        Assert.Equal(1.0f, frame.HeadRotation.Length(), 4);
+
+        string[] invalidPayloads =
+        [
+            "",
+            "{}",
+            "{\"v\":2,\"bs\":{\"jawOpen\":0.5}}",
+            "{\"v\":1,\"bs\":{\"jawOpen\":\"bad\"}}",
+            "{\"v\":1,\"head\":[0,0,1]}",
+            "{\"v\":1,\"ts\":\"notALong\"}",
+            "{\"v\":1}{}",
+            "{broken",
+        ];
+
+        for (int i = 0; i < invalidPayloads.Length; i++)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(invalidPayloads[i]);
+            Assert.False(WebSocketTrackerServer.TryParseJsonFrame(bytes, 55L, out FaceTrackingFrame? badFrame));
+            Assert.Null(badFrame);
+        }
+
+        Assert.False(WebSocketTrackerServer.TryParseJsonFrame(new byte[WebSocketTrackerServer.MaxWebSocketFrameBytes + 1], 55L, out _));
+    }
+
+    [Fact]
+    public async Task HttpEndpoints_ServeAssetsHealthNotFoundAndMethodNotAllowed()
+    {
+        await using var server = new WebSocketTrackerServer(port: 0, assetResolver: ResolveTestAsset);
+        await server.StartAsync();
+        Assert.True(server.BoundPort > 0);
+        Assert.Equal(TrackingConnectionState.Listening, server.GetStatus(DateTime.UtcNow.Ticks).State);
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        string baseUrl = $"http://127.0.0.1:{server.BoundPort}";
+
+        using HttpResponseMessage indexResponse = await http.GetAsync($"{baseUrl}/?cache=1");
+        Assert.Equal(HttpStatusCode.OK, indexResponse.StatusCode);
+        Assert.Equal("text/html", indexResponse.Content.Headers.ContentType?.MediaType);
+        Assert.Contains("tracker", await indexResponse.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        using HttpResponseMessage jsResponse = await http.GetAsync($"{baseUrl}/tracker.js");
+        Assert.Equal(HttpStatusCode.OK, jsResponse.StatusCode);
+        Assert.Equal("application/javascript", jsResponse.Content.Headers.ContentType?.MediaType);
+        Assert.Contains("export const ready", await jsResponse.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+
+        using HttpResponseMessage healthResponse = await http.GetAsync($"{baseUrl}/health");
+        Assert.Equal(HttpStatusCode.OK, healthResponse.StatusCode);
+        Assert.Equal("application/json", healthResponse.Content.Headers.ContentType?.MediaType);
+        Assert.Equal("{\"status\":\"ok\",\"protocolVersion\":1,\"wsPath\":\"/ws\"}", await healthResponse.Content.ReadAsStringAsync());
+
+        using HttpResponseMessage notFoundResponse = await http.GetAsync($"{baseUrl}/does-not-exist");
+        Assert.Equal(HttpStatusCode.NotFound, notFoundResponse.StatusCode);
+
+        using var postContent = new StringContent(string.Empty);
+        using HttpResponseMessage methodResponse = await http.PostAsync($"{baseUrl}/health", postContent);
+        Assert.Equal(HttpStatusCode.MethodNotAllowed, methodResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task WebSocketUpgrade_RejectsMissingOrInvalidOriginWith403()
+    {
+        await using var server = new WebSocketTrackerServer(port: 0, assetResolver: ResolveTestAsset);
+        await server.StartAsync();
+
+        string missingOriginStatus = await SendRawWebSocketUpgradeAsync(server.BoundPort, originHeader: null);
+        Assert.StartsWith("HTTP/1.1 403 Forbidden", missingOriginStatus, StringComparison.Ordinal);
+
+        string evilOriginStatus = await SendRawWebSocketUpgradeAsync(server.BoundPort, originHeader: "https://evil.example");
+        Assert.StartsWith("HTTP/1.1 403 Forbidden", evilOriginStatus, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task WebSocketClient_ReceivesStatusStreamsFramesAndIgnoresMalformedJson()
+    {
+        await using var server = new WebSocketTrackerServer(port: 0, assetResolver: ResolveTestAsset);
+        await server.StartAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        using var client = new ClientWebSocket();
+        client.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{server.BoundPort}");
+        await client.ConnectAsync(new Uri($"ws://127.0.0.1:{server.BoundPort}/ws"), cts.Token);
+
+        string statusJson = await ReceiveTextMessageAsync(client, cts.Token);
+        Assert.Equal("{\"v\":1,\"type\":\"status\",\"connected\":true}", statusJson);
+
+        byte[] malformed = Encoding.UTF8.GetBytes("{not-valid-json");
+        await client.SendAsync(malformed.AsMemory(), WebSocketMessageType.Text, endOfMessage: true, cts.Token);
+
+        byte[] validFrame = Encoding.UTF8.GetBytes("{\"v\":1,\"bs\":{\"jawOpen\":0.77,\"mouthSmileLeft\":0.33}}");
+        await client.SendAsync(validFrame.AsMemory(), WebSocketMessageType.Text, endOfMessage: true, cts.Token);
+
+        FaceTrackingFrame? received = await WaitForFrameAsync(server.Mailbox, TimeSpan.FromSeconds(3));
+        Assert.NotNull(received);
+        Assert.Equal(0.77f, received[BlendShapeId.JawOpen], 4);
+        Assert.Equal(0.33f, received[BlendShapeId.MouthSmileLeft], 4);
+        Assert.Equal(TrackingConnectionState.Connected, server.GetStatus(DateTime.UtcNow.Ticks).State);
+
+        await client.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "done", cts.Token);
+    }
+
+    [Fact]
+    public async Task WebSocketClient_OversizedFrameTriggersMessageTooBigClose()
+    {
+        await using var server = new WebSocketTrackerServer(port: 0, assetResolver: ResolveTestAsset);
+        await server.StartAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        using var client = new ClientWebSocket();
+        client.Options.SetRequestHeader("Origin", $"http://localhost:{server.BoundPort}");
+        await client.ConnectAsync(new Uri($"ws://127.0.0.1:{server.BoundPort}/ws"), cts.Token);
+
+        _ = await ReceiveTextMessageAsync(client, cts.Token);
+
+        byte[] oversized = Encoding.UTF8.GetBytes(new string('a', WebSocketTrackerServer.MaxWebSocketFrameBytes + 1));
+        await client.SendAsync(oversized.AsMemory(), WebSocketMessageType.Text, endOfMessage: true, cts.Token);
+
+        byte[] receiveBuffer = new byte[1024];
+        WebSocketReceiveResult result = await client.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), cts.Token);
+        Assert.Equal(WebSocketMessageType.Close, result.MessageType);
+        Assert.Equal(WebSocketCloseStatus.MessageTooBig, result.CloseStatus);
+    }
+
+    [Fact]
+    public async Task WebSocketClient_SecondClientReplacesFirstCleanly()
+    {
+        await using var server = new WebSocketTrackerServer(port: 0, assetResolver: ResolveTestAsset);
+        await server.StartAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        using var first = new ClientWebSocket();
+        first.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{server.BoundPort}");
+        await first.ConnectAsync(new Uri($"ws://127.0.0.1:{server.BoundPort}/ws"), cts.Token);
+        _ = await ReceiveTextMessageAsync(first, cts.Token);
+
+        using var second = new ClientWebSocket();
+        second.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{server.BoundPort}");
+        await second.ConnectAsync(new Uri($"ws://127.0.0.1:{server.BoundPort}/ws"), cts.Token);
+        Assert.Equal("{\"v\":1,\"type\":\"status\",\"connected\":true}", await ReceiveTextMessageAsync(second, cts.Token));
+
+        bool firstDisconnected = false;
+        try
+        {
+            byte[] buffer = new byte[256];
+            WebSocketReceiveResult closeResult = await first.ReceiveAsync(new ArraySegment<byte>(buffer), cts.Token);
+            firstDisconnected = closeResult.MessageType == WebSocketMessageType.Close;
+        }
+        catch (WebSocketException)
+        {
+            firstDisconnected = true;
+        }
+
+        Assert.True(firstDisconnected);
+
+        byte[] secondFrame = Encoding.UTF8.GetBytes("{\"v\":1,\"bs\":{\"tongueOut\":0.91}}");
+        await second.SendAsync(secondFrame.AsMemory(), WebSocketMessageType.Text, endOfMessage: true, cts.Token);
+
+        FaceTrackingFrame? received = await WaitForFrameAsync(server.Mailbox, TimeSpan.FromSeconds(3));
+        Assert.NotNull(received);
+        Assert.Equal(0.91f, received[BlendShapeId.TongueOut], 4);
+    }
+
+    [Fact]
+    public async Task FrameMailbox_ConcurrentProducersAndConsumersStayConsistent()
+    {
+        var mailbox = new FrameMailbox();
+        const int producerCount = 4;
+        const int framesPerProducer = 2000;
+        long baseTicks = DateTime.UtcNow.Ticks;
+
+        using var stopConsumers = new CancellationTokenSource();
+        Task[] consumers =
+        [
+            Task.Run(() => ConsumeMailbox(mailbox, stopConsumers.Token)),
+            Task.Run(() => ConsumeMailbox(mailbox, stopConsumers.Token)),
+        ];
+
+        Task[] producers = new Task[producerCount];
+        for (int p = 0; p < producerCount; p++)
+        {
+            int producerId = p;
+            producers[p] = Task.Run(() =>
+            {
+                float[] weights = new float[BlendShapeNames.Count];
+                for (int i = 0; i < framesPerProducer; i++)
+                {
+                    weights[(int)BlendShapeId.JawOpen] = (i % 100) / 100f;
+                    var frame = FaceTrackingFrame.Create(
+                        weights,
+                        Quaternion.Identity,
+                        Quaternion.Identity,
+                        Quaternion.Identity,
+                        baseTicks + (producerId * 10L) + i,
+                        TrackingSourceKind.BrowserWebcam);
+                    mailbox.Publish(frame);
+                }
+            });
+        }
+
+        await Task.WhenAll(producers);
+        await stopConsumers.CancelAsync();
+        await Task.WhenAll(consumers);
+
+        Assert.Equal(producerCount * framesPerProducer, mailbox.TotalReceivedCount);
+        Assert.True(mailbox.TryReadLatest(out FaceTrackingFrame? latest));
+        Assert.NotNull(latest);
+        Assert.InRange(latest[BlendShapeId.JawOpen], 0f, 1f);
+    }
+
+    private static void ConsumeMailbox(FrameMailbox mailbox, CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            FaceTrackingFrame frame = mailbox.ReadLatestOrNeutral();
+            float weight = frame[BlendShapeId.JawOpen];
+            Assert.InRange(weight, 0f, 1f);
+        }
+    }
+
+    private static async Task<string> SendRawWebSocketUpgradeAsync(int port, string? originHeader)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var tcp = new TcpClient();
+        await tcp.ConnectAsync(IPAddress.Loopback, port, cts.Token);
+        using NetworkStream stream = tcp.GetStream();
+
+        var request = new StringBuilder();
+        request.Append("GET /ws HTTP/1.1\r\n");
+        request.Append("Host: 127.0.0.1:").Append(port).Append("\r\n");
+        request.Append("Upgrade: websocket\r\n");
+        request.Append("Connection: Upgrade\r\n");
+        request.Append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n");
+        request.Append("Sec-WebSocket-Version: 13\r\n");
+        if (originHeader is not null)
+        {
+            request.Append("Origin: ").Append(originHeader).Append("\r\n");
+        }
+
+        request.Append("\r\n");
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(request.ToString()), cts.Token);
+        await stream.FlushAsync(cts.Token);
+
+        byte[] buffer = new byte[1024];
+        int bytesRead = await stream.ReadAsync(buffer, cts.Token);
+        return Encoding.ASCII.GetString(buffer, 0, bytesRead);
+    }
+
+    private static async Task<string> ReceiveTextMessageAsync(ClientWebSocket socket, CancellationToken cancellationToken)
+    {
+        byte[] buffer = new byte[4096];
+        using var ms = new MemoryStream();
+        while (true)
+        {
+            WebSocketReceiveResult result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), cancellationToken);
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                throw new InvalidOperationException($"Unexpected close: {result.CloseStatus}");
+            }
+
+            ms.Write(buffer, 0, result.Count);
+            if (result.EndOfMessage)
+            {
+                return Encoding.UTF8.GetString(ms.ToArray());
+            }
+        }
+    }
+
+    private static async Task<FaceTrackingFrame?> WaitForFrameAsync(FrameMailbox mailbox, TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        while (!cts.IsCancellationRequested)
+        {
+            if (mailbox.TryReadLatest(out FaceTrackingFrame? frame) && frame is not null)
+            {
+                return frame;
+            }
+
+            try
+            {
+                await Task.Delay(10, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+
+        return null;
+    }
+}

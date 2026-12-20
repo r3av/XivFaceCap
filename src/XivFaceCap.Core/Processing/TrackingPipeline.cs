@@ -1,0 +1,283 @@
+using System.Numerics;
+using XivFaceCap.Core.Model;
+using XivFaceCap.Core.Profiles;
+
+namespace XivFaceCap.Core.Processing;
+
+/// <summary>
+/// Full per-tick signal-conditioning and pose-delta pipeline implementing <see cref="ITrackingPipeline"/>.
+/// </summary>
+public sealed class TrackingPipeline : ITrackingPipeline
+{
+    private const float HalfPi = MathF.PI * 0.5f;
+
+    private static readonly BlendShapeId[] SmileAndBrowChannels =
+    [
+        BlendShapeId.MouthSmileLeft,
+        BlendShapeId.MouthSmileRight,
+        BlendShapeId.BrowInnerUp,
+        BlendShapeId.BrowOuterUpLeft,
+        BlendShapeId.BrowOuterUpRight,
+        BlendShapeId.BrowDownLeft,
+        BlendShapeId.BrowDownRight,
+    ];
+
+    private readonly NeutralCalibrator _calibrator = new();
+    private readonly FaceSignalFilter _signalFilter = new();
+    private readonly PoseDeltaSolver _solver = new();
+
+    private readonly float[] _fadeWeights = new float[BlendShapeNames.Count];
+    private readonly float[] _calibratedWeights = new float[BlendShapeNames.Count];
+    private readonly float[] _filteredWeights = new float[BlendShapeNames.Count];
+    private readonly float[] _prevCalibratedWeights = new float[BlendShapeNames.Count];
+    private readonly float[] _prevFilteredWeights = new float[BlendShapeNames.Count];
+
+    private MacroSettings _settings = MacroSettings.Default;
+    private FaceTrackingFrame? _lastActiveFrame;
+    private float _fadeElapsedSeconds;
+    private bool _hasPrevFrame;
+
+    public TrackingPipeline(RigPoseProfile? profile = null, MacroSettings? settings = null)
+    {
+        SetProfile(profile);
+        UpdateSettings(settings ?? MacroSettings.Default);
+    }
+
+    public void SetProfile(RigPoseProfile? profile)
+    {
+        _solver.SetProfile(profile);
+    }
+
+    public void UpdateSettings(MacroSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        _settings = settings.Clamp();
+    }
+
+    public void BeginCalibration(double durationSeconds = 1.5)
+    {
+        _calibrator.Begin(durationSeconds);
+    }
+
+    public void ResetCalibration()
+    {
+        _calibrator.Reset();
+    }
+
+    public void ResetFilters()
+    {
+        _signalFilter.Reset();
+        Array.Clear(_prevCalibratedWeights);
+        Array.Clear(_prevFilteredWeights);
+        _hasPrevFrame = false;
+    }
+
+    public TrackingPipelineResult Process(
+        FaceTrackingFrame? latestFrame,
+        long lastPacketUtcTicks,
+        long nowUtcTicks,
+        float deltaSeconds,
+        float actorHeadScale)
+    {
+        float safeDelta = float.IsFinite(deltaSeconds) && deltaSeconds > 0f ? deltaSeconds : 0f;
+
+        // 1. Tracking-lost detection and Freeze / FadeToNeutral fallback.
+        long timeoutTicks = TimeSpan.FromMilliseconds(_settings.TrackingLostTimeoutMs).Ticks;
+        bool isTrackingLost = latestFrame is null
+            || lastPacketUtcTicks <= 0L
+            || (nowUtcTicks - lastPacketUtcTicks) > timeoutTicks;
+
+        FaceTrackingFrame rawFrame;
+        FaceTrackingFrame sourceFrame;
+
+        if (!isTrackingLost)
+        {
+            _fadeElapsedSeconds = 0f;
+            _lastActiveFrame = latestFrame!;
+            rawFrame = latestFrame!;
+            sourceFrame = latestFrame!;
+        }
+        else
+        {
+            FaceTrackingFrame baseFrame = _lastActiveFrame ?? FaceTrackingFrame.Neutral;
+            rawFrame = latestFrame ?? baseFrame;
+
+            if (_settings.TrackingLostMode == TrackingLostMode.Freeze || _lastActiveFrame is null)
+            {
+                _fadeElapsedSeconds = 0f;
+                sourceFrame = baseFrame;
+            }
+            else
+            {
+                _fadeElapsedSeconds += safeDelta;
+                float fadeT = Math.Clamp(_fadeElapsedSeconds / _settings.FadeToNeutralSeconds, 0f, 1f);
+                if (fadeT >= 1f)
+                {
+                    sourceFrame = FaceTrackingFrame.Neutral;
+                }
+                else
+                {
+                    float retention = 1f - fadeT;
+                    ReadOnlySpan<float> baseWeights = baseFrame.Weights;
+                    for (int i = 0; i < BlendShapeNames.Count; i++)
+                    {
+                        _fadeWeights[i] = baseWeights[i] * retention;
+                    }
+
+                    Quaternion fadedHead = Quaternion.Slerp(baseFrame.HeadRotation, Quaternion.Identity, fadeT);
+                    Quaternion fadedEyeL = Quaternion.Slerp(baseFrame.LeftEyeRotation, Quaternion.Identity, fadeT);
+                    Quaternion fadedEyeR = Quaternion.Slerp(baseFrame.RightEyeRotation, Quaternion.Identity, fadeT);
+
+                    sourceFrame = FaceTrackingFrame.Create(
+                        _fadeWeights,
+                        fadedHead,
+                        fadedEyeL,
+                        fadedEyeR,
+                        baseFrame.TimestampUtcTicks,
+                        baseFrame.Source);
+                }
+            }
+        }
+
+        // 2. Neutral baseline calibration + deadzone.
+        if (_calibrator.IsCalibrating)
+        {
+            _calibrator.Sample(sourceFrame, safeDelta);
+        }
+
+        _calibrator.Apply(
+            sourceFrame.Weights,
+            sourceFrame.HeadRotation,
+            _settings.NeutralDeadzone,
+            _calibratedWeights,
+            out Quaternion calibratedHead);
+
+        // 3. Adaptive One Euro smoothing.
+        _signalFilter.Filter(
+            _calibratedWeights,
+            calibratedHead,
+            sourceFrame.LeftEyeRotation,
+            sourceFrame.RightEyeRotation,
+            _settings.Smoothing,
+            safeDelta,
+            _filteredWeights,
+            out Quaternion filteredHead,
+            out Quaternion filteredEyeL,
+            out Quaternion filteredEyeR);
+
+        float smoothingIn = 0f;
+        float smoothingOut = 0f;
+        if (_hasPrevFrame)
+        {
+            smoothingIn = ComputeMaxAbsDelta(_calibratedWeights, _prevCalibratedWeights);
+            smoothingOut = ComputeMaxAbsDelta(_filteredWeights, _prevFilteredWeights);
+        }
+
+        Array.Copy(_calibratedWeights, _prevCalibratedWeights, BlendShapeNames.Count);
+        Array.Copy(_filteredWeights, _prevFilteredWeights, BlendShapeNames.Count);
+        _hasPrevFrame = true;
+
+        // 4. Eye blink linking to prevent far-eye flutter during head yaw turns.
+        EyeBlinkLinker.Apply(
+            _filteredWeights,
+            filteredHead,
+            _settings.BlinkLinkMode,
+            _settings.BlinkLinkYawDegrees,
+            out float headYawDegrees);
+
+        // 5. Macro slider shaping with live IN -> OUT indicators.
+        int jawOpenIndex = (int)BlendShapeId.JawOpen;
+        float mouthOpenIn = _filteredWeights[jawOpenIndex];
+        float mouthOpenOut = ApplyThresholdRemap(mouthOpenIn, _settings.MouthOpenThreshold);
+        _filteredWeights[jawOpenIndex] = mouthOpenOut;
+
+        int blinkLeftIndex = (int)BlendShapeId.EyeBlinkLeft;
+        int blinkRightIndex = (int)BlendShapeId.EyeBlinkRight;
+        float eyeBlinkIn = MathF.Max(_filteredWeights[blinkLeftIndex], _filteredWeights[blinkRightIndex]);
+        _filteredWeights[blinkLeftIndex] = Math.Clamp(_filteredWeights[blinkLeftIndex] + _settings.EyeBlinkOffset, 0f, 1f);
+        _filteredWeights[blinkRightIndex] = Math.Clamp(_filteredWeights[blinkRightIndex] + _settings.EyeBlinkOffset, 0f, 1f);
+        float eyeBlinkOut = MathF.Max(_filteredWeights[blinkLeftIndex], _filteredWeights[blinkRightIndex]);
+
+        float smileBrowIn = 0f;
+        float smileBrowOut = 0f;
+        float sensitivity = _settings.SmileBrowSensitivity;
+        for (int i = 0; i < SmileAndBrowChannels.Length; i++)
+        {
+            int index = (int)SmileAndBrowChannels[i];
+            float before = _filteredWeights[index];
+            if (before > smileBrowIn)
+            {
+                smileBrowIn = before;
+            }
+
+            float after = Math.Clamp(before * sensitivity, 0f, 1f);
+            _filteredWeights[index] = after;
+            if (after > smileBrowOut)
+            {
+                smileBrowOut = after;
+            }
+        }
+
+        float headAngleIn = PoseDeltaSolver.QuaternionToRotationVector(filteredHead).Length();
+        float headFollowIn = Math.Clamp(headAngleIn / HalfPi, 0f, 1f);
+        Quaternion shapedHead = Quaternion.Normalize(
+            Quaternion.Slerp(Quaternion.Identity, filteredHead, _settings.HeadBodyFollow));
+        float headAngleOut = PoseDeltaSolver.QuaternionToRotationVector(shapedHead).Length();
+        float headFollowOut = Math.Clamp(headAngleOut / HalfPi, 0f, 1f);
+
+        // 6. Build conditioned frame and solve local bone pose deltas.
+        FaceTrackingFrame conditionedFrame = FaceTrackingFrame.Create(
+            _filteredWeights,
+            shapedHead,
+            filteredEyeL,
+            filteredEyeR,
+            sourceFrame.TimestampUtcTicks,
+            sourceFrame.Source);
+
+        IReadOnlyList<BoneDelta> boneDeltas = _solver.Solve(_filteredWeights, actorHeadScale);
+
+        return new TrackingPipelineResult(
+            RawFrame: rawFrame,
+            ConditionedFrame: conditionedFrame,
+            BoneDeltas: boneDeltas,
+            IsTrackingLost: isTrackingLost,
+            IsCalibrating: _calibrator.IsCalibrating,
+            CalibrationProgress: _calibrator.Progress,
+            MouthOpenIn: mouthOpenIn,
+            MouthOpenOut: mouthOpenOut,
+            EyeBlinkIn: eyeBlinkIn,
+            EyeBlinkOut: eyeBlinkOut,
+            SmileBrowIn: smileBrowIn,
+            SmileBrowOut: smileBrowOut,
+            SmoothingIn: smoothingIn,
+            SmoothingOut: smoothingOut,
+            HeadFollowIn: headFollowIn,
+            HeadFollowOut: headFollowOut,
+            HeadYawDegrees: headYawDegrees);
+    }
+
+    private static float ApplyThresholdRemap(float value, float threshold)
+    {
+        if (value <= threshold || threshold >= 1f)
+        {
+            return 0f;
+        }
+
+        return Math.Clamp((value - threshold) / (1f - threshold), 0f, 1f);
+    }
+
+    private static float ComputeMaxAbsDelta(ReadOnlySpan<float> current, ReadOnlySpan<float> previous)
+    {
+        float maxDelta = 0f;
+        for (int i = 0; i < current.Length; i++)
+        {
+            float delta = MathF.Abs(current[i] - previous[i]);
+            if (delta > maxDelta)
+            {
+                maxDelta = delta;
+            }
+        }
+
+        return float.IsFinite(maxDelta) ? Math.Clamp(maxDelta, 0f, 1f) : 0f;
+    }
+}
