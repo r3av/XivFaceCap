@@ -1,5 +1,5 @@
-using System.Numerics;
-using Dalamud.Bindings.ImGui;
+using System.Diagnostics;
+using Dalamud.Game.ClientState.Keys;
 using Dalamud.Game.Command;
 using Dalamud.Interface.Windowing;
 using Dalamud.IoC;
@@ -23,16 +23,26 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private const string TemplateProfileFileName = "dawntrail_base_template.json";
 
     private readonly WindowSystem _windowSystem = new("XivFaceCap");
+    private readonly SemaphoreSlim _sourceLock = new(1, 1);
 
     private GposeActorService? _gposeActorService;
     private SkeletonScanner? _skeletonScanner;
+    private PoseHookService? _poseHookService;
+    private BrioIpcBridge? _brioIpcBridge;
     private TrackingPipeline? _trackingPipeline;
     private IFaceTrackingSource? _activeSource;
+    private TrackingPipelineResult? _latestPipelineResult;
+    private NetworkDiagnostics? _networkDiagnostics;
     private DebugTab? _debugTab;
-    private XivFaceCapDebugWindow? _debugWindow;
+    private OnboardingWizard? _onboardingWizard;
+    private MainWindow? _mainWindow;
+    private IReadOnlyList<ProfileListEntry> _availableProfiles = [];
     private string _profilesDirectory = string.Empty;
+    private string _webTrackerDirectory = string.Empty;
+    private bool _calibrateHotkeyWasDown;
+    private bool _freezeHotkeyWasDown;
     private bool _uiRegistered;
-    private bool _disposed;
+    private int _disposed;
 
     [PluginService]
     private IDalamudPluginInterface PluginInterface { get; set; } = null!;
@@ -59,6 +69,12 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private IDataManager DataManager { get; set; } = null!;
 
     [PluginService]
+    private IGameInteropProvider GameInteropProvider { get; set; } = null!;
+
+    [PluginService]
+    private IKeyState KeyState { get; set; } = null!;
+
+    [PluginService]
     private IPluginLog Log { get; set; } = null!;
 
     public Configuration Configuration { get; private set; } = new();
@@ -74,27 +90,19 @@ public sealed class Plugin : IAsyncDalamudPlugin
         Directory.CreateDirectory(_profilesDirectory);
         EnsureTemplateProfileCopied(assemblyDir, _profilesDirectory);
 
-        string webTrackerDir = ResolveWebTrackerDirectory(assemblyDir);
+        _webTrackerDirectory = ResolveWebTrackerDirectory(assemblyDir);
 
         _gposeActorService = new GposeActorService(ClientState, TargetManager, ObjectTable, PlayerState);
         _skeletonScanner = new SkeletonScanner(DataManager, Log);
+        _poseHookService = new PoseHookService(GameInteropProvider, Log);
+        _brioIpcBridge = new BrioIpcBridge(PluginInterface, ObjectTable, TargetManager, Log);
+        _networkDiagnostics = new NetworkDiagnostics();
 
+        ReloadProfiles();
         RigPoseProfile? initialProfile = TryLoadActiveProfile(_profilesDirectory, Configuration.ActiveProfileId);
         _trackingPipeline = new TrackingPipeline(initialProfile, Configuration.MacroSettings);
 
-        _activeSource = CreateTrackingSource(Configuration, webTrackerDir);
-        if (_activeSource is not null)
-        {
-            try
-            {
-                await _activeSource.StartAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                Log.Error(ex, "Failed to start tracking source {SourceKind}.", _activeSource.SourceKind);
-            }
-        }
-
+        await RestartTrackingSourceAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
         _debugTab = new DebugTab(
@@ -104,19 +112,60 @@ public sealed class Plugin : IAsyncDalamudPlugin
             GetConnectionStatus,
             _profilesDirectory,
             OnProfileExported);
-        _debugWindow = new XivFaceCapDebugWindow(_debugTab);
+
+        var callbacks = new MainWindowCallbacks(
+            SaveConfiguration: SaveConfiguration,
+            RestartTrackingSourceAsync: () => RestartTrackingSourceAsync(CancellationToken.None),
+            TriggerCalibrate: TriggerCalibrate,
+            ResetCalibration: ResetCalibration,
+            ToggleFreezePose: ToggleFreezePose,
+            SelectProfileById: SelectProfileById,
+            ReloadProfiles: ReloadProfiles,
+            OpenProfilesFolder: OpenProfilesFolder,
+            OpenWebTrackerInBrowser: OpenWebTrackerInBrowser,
+            GetAvailableProfiles: GetAvailableProfiles,
+            GetConnectionStatus: GetConnectionStatus,
+            GetLatestPipelineResult: GetLatestPipelineResult,
+            IsLiveHookEnabled: () => _poseHookService?.IsEnabled ?? false,
+            SetLiveHookEnabled: SetLiveHookEnabled,
+            IsJawOnlyTestMode: () => _poseHookService?.JawOnlyTestMode ?? false,
+            SetJawOnlyTestMode: SetJawOnlyTestMode,
+            IsPoseLocked: () => _poseHookService?.IsPoseLocked ?? false,
+            IsGposeLookAtCameraActive: () => _poseHookService?.IsGposeLookAtCameraActive ?? false,
+            GetBrioConflict: GetBrioConflict,
+            IsBrioAvailable: () => _brioIpcBridge?.IsAvailable ?? false,
+            GetBrioStatusMessage: () => _brioIpcBridge?.StatusMessage ?? "Brio IPC not initialized.",
+            FreezeBrioActor: FreezeBrioActor,
+            BakeToBrio: BakeToBrio);
+
+        _onboardingWizard = new OnboardingWizard(
+            Configuration,
+            _gposeActorService,
+            _skeletonScanner,
+            _networkDiagnostics,
+            _profilesDirectory,
+            callbacks);
+
+        _mainWindow = new MainWindow(
+            Configuration,
+            _gposeActorService,
+            _skeletonScanner,
+            _debugTab,
+            _networkDiagnostics,
+            _onboardingWizard,
+            callbacks);
 
         await Framework.RunOnFrameworkThread(() =>
         {
-            if (_disposed || _debugWindow is null)
+            if (Volatile.Read(ref _disposed) != 0 || _mainWindow is null)
             {
                 return;
             }
 
-            _windowSystem.AddWindow(_debugWindow);
+            _windowSystem.AddWindow(_mainWindow);
             CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
             {
-                HelpMessage = "Toggle the XivFaceCap debug window.",
+                HelpMessage = "Toggle the XivFaceCap window.",
             });
 
             PluginInterface.UiBuilder.Draw += _windowSystem.Draw;
@@ -127,19 +176,20 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }).ConfigureAwait(false);
 
         Log.Information(
-            "XivFaceCap Wave 2 loaded (source: {SourceKind}, profiles: {ProfilesDir}).",
+            "XivFaceCap loaded (source: {SourceKind}, hook: {HookReady}, brio: {BrioReady}, profiles: {ProfileCount}).",
             Configuration.ActiveSource,
-            _profilesDirectory);
+            _poseHookService.IsHookInitialized,
+            _brioIpcBridge.IsAvailable,
+            _availableProfiles.Count);
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         _skeletonScanner?.CancelAutoBootstrap();
 
         if (_uiRegistered)
@@ -154,33 +204,27 @@ public sealed class Plugin : IAsyncDalamudPlugin
             }
         }
 
-        IFaceTrackingSource? source = _activeSource;
-        _activeSource = null;
-        if (source is not null)
-        {
-            try
-            {
-                await source.StopAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(ex, "Error while stopping tracking source {SourceKind}.", source.SourceKind);
-            }
+        _poseHookService?.Dispose();
+        _poseHookService = null;
 
-            try
-            {
-                await source.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Log.Warning(ex, "Error while disposing tracking source {SourceKind}.", source.SourceKind);
-            }
+        await _sourceLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await StopAndDisposeSourceAsync().ConfigureAwait(false);
         }
+        finally
+        {
+            _sourceLock.Release();
+        }
+
+        _brioIpcBridge?.Dispose();
+        _brioIpcBridge = null;
 
         _skeletonScanner?.Dispose();
         _skeletonScanner = null;
 
-        Log.Information("XivFaceCap Wave 2 disposed.");
+        _sourceLock.Dispose();
+        Log.Information("XivFaceCap disposed.");
     }
 
     private void UnregisterUiAndHandlers()
@@ -201,52 +245,378 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     private void OnFrameworkUpdate(IFramework framework)
     {
-        if (_gposeActorService is null || _skeletonScanner is null)
+        if (Volatile.Read(ref _disposed) != 0
+            || _gposeActorService is null
+            || _skeletonScanner is null
+            || _trackingPipeline is null
+            || _poseHookService is null)
         {
             return;
         }
 
+        PollHotkeys();
+
+        float deltaSeconds = (float)framework.UpdateDelta.TotalSeconds;
         ResolvedGposeActor? actor = _gposeActorService.GetTargetActor();
-        _skeletonScanner.TickAutoBootstrap(actor, (float)framework.UpdateDelta.TotalSeconds);
+        _skeletonScanner.TickAutoBootstrap(actor, deltaSeconds);
+
+        IFaceTrackingSource? source = Volatile.Read(ref _activeSource);
+        FaceTrackingFrame? latestFrame = null;
+        long lastPacketUtcTicks = 0L;
+        if (source is not null)
+        {
+            source.Mailbox.TryReadLatest(out latestFrame);
+            lastPacketUtcTicks = source.Mailbox.LastPacketUtcTicks;
+        }
+
+        float actorHeadScale = ResolveActorHeadScale(actor);
+        _trackingPipeline.UpdateSettings(Configuration.MacroSettings);
+        TrackingPipelineResult result = _trackingPipeline.Process(
+            latestFrame,
+            lastPacketUtcTicks,
+            DateTime.UtcNow.Ticks,
+            deltaSeconds,
+            actorHeadScale);
+        Volatile.Write(ref _latestPipelineResult, result);
+
+        bool suspendForBootstrap = _skeletonScanner.BootstrapStatus.State == AutoBootstrapState.Running;
+        _poseHookService.UpdateFrameState(
+            _gposeActorService.IsGPosing,
+            actor,
+            result.BoneDeltas,
+            result.ConditionedFrame.HeadRotation,
+            result.ConditionedFrame.LeftEyeRotation,
+            result.ConditionedFrame.RightEyeRotation,
+            suspendForBootstrap);
+    }
+
+    private void PollHotkeys()
+    {
+        if (IsHotkeyTriggered(Configuration.CalibrateHotkey, ref _calibrateHotkeyWasDown))
+        {
+            TriggerCalibrate();
+        }
+
+        if (IsHotkeyTriggered(Configuration.FreezePoseHotkey, ref _freezeHotkeyWasDown))
+        {
+            ToggleFreezePose();
+        }
+    }
+
+    private bool IsHotkeyTriggered(HotkeyBinding binding, ref bool wasDown)
+    {
+        if (binding.VirtualKey == 0 || !KeyState.IsVirtualKeyValid(binding.VirtualKey))
+        {
+            wasDown = false;
+            return false;
+        }
+
+        bool keyDown = KeyState[(VirtualKey)binding.VirtualKey];
+        bool ctrlDown = KeyState[VirtualKey.CONTROL] || KeyState[VirtualKey.LCONTROL] || KeyState[VirtualKey.RCONTROL];
+        bool shiftDown = KeyState[VirtualKey.SHIFT] || KeyState[VirtualKey.LSHIFT] || KeyState[VirtualKey.RSHIFT];
+        bool altDown = KeyState[VirtualKey.MENU] || KeyState[VirtualKey.LMENU] || KeyState[VirtualKey.RMENU];
+
+        bool match = keyDown
+            && (ctrlDown == binding.Ctrl)
+            && (shiftDown == binding.Shift)
+            && (altDown == binding.Alt);
+
+        bool triggered = match && !wasDown;
+        wasDown = match;
+        return triggered;
+    }
+
+    private float ResolveActorHeadScale(ResolvedGposeActor? actor)
+    {
+        if (actor is null)
+        {
+            return 1.0f;
+        }
+
+        SkeletonScanSnapshot? snapshot = _skeletonScanner?.LastSnapshot;
+        if (snapshot is not null
+            && snapshot.Actor.ObjectId == actor.EntityId
+            && float.IsFinite(snapshot.Actor.HeadScale)
+            && snapshot.Actor.HeadScale > 0.05f)
+        {
+            return snapshot.Actor.HeadScale;
+        }
+
+        return float.IsFinite(actor.Metadata.HeadScale) && actor.Metadata.HeadScale > 0.05f
+            ? actor.Metadata.HeadScale
+            : 1.0f;
     }
 
     private void OnCommand(string command, string arguments)
     {
-        _debugWindow?.Toggle();
+        _mainWindow?.Toggle();
     }
 
     private void OnOpenUi()
     {
-        if (_debugWindow is not null)
+        if (_mainWindow is not null)
         {
-            _debugWindow.IsOpen = true;
+            _mainWindow.IsOpen = true;
         }
     }
 
-    private FaceTrackingFrame GetLatestFrame()
+    private void SaveConfiguration()
     {
-        return _activeSource?.Mailbox.ReadLatestOrNeutral() ?? FaceTrackingFrame.Neutral;
-    }
-
-    private TrackingConnectionStatus GetConnectionStatus()
-    {
-        return _activeSource is not null
-            ? _activeSource.GetStatus(DateTime.UtcNow.Ticks)
-            : new TrackingConnectionStatus(TrackingConnectionState.Stopped, "No tracking source active.", 0.0, 0L);
-    }
-
-    private void OnProfileExported(RigPoseProfile profile)
-    {
-        _trackingPipeline?.SetProfile(profile);
-        Configuration.ActiveProfileId = profile.Id;
-
+        _trackingPipeline?.UpdateSettings(Configuration.MacroSettings);
         try
         {
             Configuration.Save(PluginInterface);
         }
         catch (Exception ex)
         {
-            Log.Warning(ex, "Failed to save configuration after exporting profile '{ProfileId}'.", profile.Id);
+            Log.Warning(ex, "Failed to save XivFaceCap configuration.");
+        }
+    }
+
+    private async Task RestartTrackingSourceAsync(CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        await _sourceLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            await StopAndDisposeSourceAsync().ConfigureAwait(false);
+
+            IFaceTrackingSource? newSource = CreateTrackingSource(Configuration, _webTrackerDirectory);
+            Volatile.Write(ref _activeSource, newSource);
+
+            if (newSource is not null)
+            {
+                try
+                {
+                    await newSource.StartAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Log.Error(ex, "Failed to start tracking source {SourceKind}.", newSource.SourceKind);
+                }
+            }
+        }
+        finally
+        {
+            _sourceLock.Release();
+        }
+    }
+
+    private async Task StopAndDisposeSourceAsync()
+    {
+        IFaceTrackingSource? source = Interlocked.Exchange(ref _activeSource, null);
+        if (source is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await source.StopAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Error while stopping tracking source {SourceKind}.", source.SourceKind);
+        }
+
+        try
+        {
+            await source.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Error while disposing tracking source {SourceKind}.", source.SourceKind);
+        }
+    }
+
+    private void TriggerCalibrate()
+    {
+        _trackingPipeline?.BeginCalibration(1.5);
+    }
+
+    private void ResetCalibration()
+    {
+        _trackingPipeline?.ResetCalibration();
+    }
+
+    private void ToggleFreezePose()
+    {
+        _poseHookService?.TogglePoseLock();
+    }
+
+    private void SetLiveHookEnabled(bool enabled)
+    {
+        if (_poseHookService is not null)
+        {
+            _poseHookService.IsEnabled = enabled;
+        }
+    }
+
+    private void SetJawOnlyTestMode(bool jawOnly)
+    {
+        if (_poseHookService is not null)
+        {
+            _poseHookService.JawOnlyTestMode = jawOnly;
+        }
+    }
+
+    private (bool HasConflict, string Message) GetBrioConflict(ResolvedGposeActor? actor)
+    {
+        if (_brioIpcBridge is null)
+        {
+            return (false, string.Empty);
+        }
+
+        return _brioIpcBridge.HasPotentialConflict(actor, out string message)
+            ? (true, message)
+            : (false, string.Empty);
+    }
+
+    private BrioActionResult FreezeBrioActor(ResolvedGposeActor actor)
+    {
+        return _brioIpcBridge is not null
+            ? _brioIpcBridge.FreezeActor(actor)
+            : new BrioActionResult(false, "Brio IPC bridge is not initialized.");
+    }
+
+    private BrioActionResult BakeToBrio(ResolvedGposeActor actor)
+    {
+        return _brioIpcBridge is not null
+            ? _brioIpcBridge.BakeExpressionToBrio(actor)
+            : new BrioActionResult(false, "Brio IPC bridge is not initialized.");
+    }
+
+    private FaceTrackingFrame GetLatestFrame()
+    {
+        return Volatile.Read(ref _activeSource)?.Mailbox.ReadLatestOrNeutral() ?? FaceTrackingFrame.Neutral;
+    }
+
+    private TrackingConnectionStatus GetConnectionStatus()
+    {
+        IFaceTrackingSource? source = Volatile.Read(ref _activeSource);
+        return source is not null
+            ? source.GetStatus(DateTime.UtcNow.Ticks)
+            : new TrackingConnectionStatus(TrackingConnectionState.Stopped, "No tracking source active.", 0.0, 0L);
+    }
+
+    private TrackingPipelineResult? GetLatestPipelineResult()
+    {
+        return Volatile.Read(ref _latestPipelineResult);
+    }
+
+    private IReadOnlyList<ProfileListEntry> GetAvailableProfiles()
+    {
+        return Volatile.Read(ref _availableProfiles);
+    }
+
+    private void ReloadProfiles()
+    {
+        var entries = new List<ProfileListEntry>();
+        if (Directory.Exists(_profilesDirectory))
+        {
+            foreach (string filePath in Directory.EnumerateFiles(_profilesDirectory, "*.json"))
+            {
+                try
+                {
+                    RigPoseProfile profile = ProfileSerializer.LoadFromFile(filePath);
+                    int entryCount = 0;
+                    foreach (List<BoneDeltaEntry> list in profile.Entries.Values)
+                    {
+                        entryCount += list.Count;
+                    }
+
+                    entries.Add(new ProfileListEntry(
+                        profile.Id,
+                        string.IsNullOrWhiteSpace(profile.Name) ? profile.Id : profile.Name,
+                        profile.RaceId,
+                        profile.TribeId,
+                        profile.Gender,
+                        profile.HeadId,
+                        entryCount));
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex, "Skipping invalid profile file '{ProfilePath}'.", filePath);
+                }
+            }
+        }
+
+        entries.Sort(static (a, b) =>
+        {
+            int byName = string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            return byName != 0 ? byName : string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase);
+        });
+
+        Volatile.Write(ref _availableProfiles, entries);
+    }
+
+    private void SelectProfileById(string profileId)
+    {
+        RigPoseProfile? loaded = TryLoadActiveProfile(_profilesDirectory, profileId);
+        if (loaded is null)
+        {
+            return;
+        }
+
+        _trackingPipeline?.SetProfile(loaded);
+        Configuration.ActiveProfileId = loaded.Id;
+        SaveConfiguration();
+    }
+
+    private void OnProfileExported(RigPoseProfile profile)
+    {
+        ReloadProfiles();
+        _trackingPipeline?.SetProfile(profile);
+        Configuration.ActiveProfileId = profile.Id;
+        SaveConfiguration();
+    }
+
+    private void OpenProfilesFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(_profilesDirectory);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = _profilesDirectory,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to open profiles folder '{ProfilesDir}'.", _profilesDirectory);
+        }
+    }
+
+    private void OpenWebTrackerInBrowser()
+    {
+        int port = Configuration.WebTrackerPort;
+        if (Volatile.Read(ref _activeSource) is WebSocketTrackerServer ws && ws.BoundPort > 0)
+        {
+            port = ws.BoundPort;
+        }
+
+        string url = $"http://127.0.0.1:{port}/";
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = url,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to launch webcam tracker URL '{Url}'.", url);
         }
     }
 
@@ -350,28 +720,5 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
 
         return localCandidate;
-    }
-
-    private sealed class XivFaceCapDebugWindow : Window
-    {
-        private readonly DebugTab _debugTab;
-
-        public XivFaceCapDebugWindow(DebugTab debugTab)
-            : base("XivFaceCap Debug###XivFaceCapDebug")
-        {
-            _debugTab = debugTab;
-            Size = new Vector2(680f, 560f);
-            SizeCondition = ImGuiCond.FirstUseEver;
-            SizeConstraints = new WindowSizeConstraints
-            {
-                MinimumSize = new Vector2(480f, 360f),
-                MaximumSize = new Vector2(1920f, 1440f),
-            };
-        }
-
-        public override void Draw()
-        {
-            _debugTab.Draw();
-        }
     }
 }
