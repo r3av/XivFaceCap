@@ -1,0 +1,19 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <Version>0.1.0.0</Version>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <RootNamespace>XivFaceCap.Plugin</RootNamespace>
+    <AssemblyName>XivFaceCap.Plugin</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\XivFaceCap.Core\XivFaceCap.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Profiles\dawntrail_base_template.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+</Project>

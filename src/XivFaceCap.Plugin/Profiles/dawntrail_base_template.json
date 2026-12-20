@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "dawntrail_base_template",
+  "name": "Dawntrail Base Template",
+  "raceId": 0,
+  "tribeId": 0,
+  "gender": 0,
+  "headId": 0,
+  "referenceHeadScale": 1.0,
+  "source": "template",
+  "createdUtc": "2026-01-01T00:00:00Z",
+  "entries": {}
+}

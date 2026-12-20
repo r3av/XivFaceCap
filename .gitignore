@@ -1,0 +1,25 @@
+# Secrets / local environment overrides
+.env
+.env.*
+!.env.example
+
+# Build outputs
+bin/
+obj/
+packages.lock.json
+TestResults/
+*.trx
+
+# IDEs & OS files
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.DotSettings.user
+.DS_Store
+Thumbs.db
+
+# Local user-specific profile dumps
+profiles/*.local.json
+src/XivFaceCap.Plugin/Profiles/*.local.json
