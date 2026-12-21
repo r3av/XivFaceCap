@@ -263,7 +263,17 @@ public sealed class TrackingPipeline : ITrackingPipeline
             headYawDegrees = -headYawDegrees;
         }
 
-        // 7. Build conditioned frame and solve local bone pose deltas.
+        // 7. Optional per-axis head rotation inversion.
+        if (_settings.InvertPitch || _settings.InvertYaw || _settings.InvertRoll)
+        {
+            shapedHead = ApplyAxisInversion(shapedHead, _settings.InvertPitch, _settings.InvertYaw, _settings.InvertRoll);
+            if (_settings.InvertYaw)
+            {
+                headYawDegrees = -headYawDegrees;
+            }
+        }
+
+        // 8. Build conditioned frame and solve local bone pose deltas.
         FaceTrackingFrame conditionedFrame = FaceTrackingFrame.Create(
             _filteredWeights,
             shapedHead,
@@ -292,6 +302,80 @@ public sealed class TrackingPipeline : ITrackingPipeline
             HeadFollowIn: headFollowIn,
             HeadFollowOut: headFollowOut,
             HeadYawDegrees: headYawDegrees);
+    }
+
+    public static (float PitchDegrees, float YawDegrees, float RollDegrees) ExtractPitchYawRollDegrees(Quaternion q)
+    {
+        (float pitchRad, float yawRad, float rollRad) = ExtractPitchYawRollRadians(q);
+        const float radToDeg = 180f / MathF.PI;
+        return (pitchRad * radToDeg, yawRad * radToDeg, rollRad * radToDeg);
+    }
+
+    public static Quaternion ApplyAxisInversion(Quaternion q, bool invertPitch, bool invertYaw, bool invertRoll)
+    {
+        if (!invertPitch && !invertYaw && !invertRoll)
+        {
+            return q;
+        }
+
+        (float pitchRad, float yawRad, float rollRad) = ExtractPitchYawRollRadians(q);
+        if (invertPitch)
+        {
+            pitchRad = -pitchRad;
+        }
+
+        if (invertYaw)
+        {
+            yawRad = -yawRad;
+        }
+
+        if (invertRoll)
+        {
+            rollRad = -rollRad;
+        }
+
+        return Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(yawRad, pitchRad, rollRad));
+    }
+
+    private static (float PitchRad, float YawRad, float RollRad) ExtractPitchYawRollRadians(Quaternion q)
+    {
+        if (!float.IsFinite(q.X) || !float.IsFinite(q.Y) || !float.IsFinite(q.Z) || !float.IsFinite(q.W))
+        {
+            return (0f, 0f, 0f);
+        }
+
+        float lenSq = q.LengthSquared();
+        if (!float.IsFinite(lenSq) || lenSq < QuaternionEpsilonSquared)
+        {
+            return (0f, 0f, 0f);
+        }
+
+        Quaternion u = Quaternion.Normalize(q);
+        // Intrinsic YXZ decomposition matching System.Numerics.Quaternion.CreateFromYawPitchRoll(yaw, pitch, roll).
+        float sinPitch = Math.Clamp(2f * ((u.W * u.X) - (u.Y * u.Z)), -1f, 1f);
+        float pitch = MathF.Asin(sinPitch);
+
+        float yaw;
+        float roll;
+        if (MathF.Abs(sinPitch) < 0.9999f)
+        {
+            float r02 = 2f * ((u.X * u.Z) + (u.W * u.Y));
+            float r22 = 1f - (2f * ((u.X * u.X) + (u.Y * u.Y)));
+            yaw = MathF.Atan2(r02, r22);
+
+            float r10 = 2f * ((u.X * u.Y) + (u.W * u.Z));
+            float r11 = 1f - (2f * ((u.X * u.X) + (u.Z * u.Z)));
+            roll = MathF.Atan2(r10, r11);
+        }
+        else
+        {
+            float negR20 = -2f * ((u.X * u.Z) - (u.W * u.Y));
+            float r00 = 1f - (2f * ((u.Y * u.Y) + (u.Z * u.Z)));
+            yaw = MathF.Atan2(negR20, r00);
+            roll = 0f;
+        }
+
+        return (pitch, yaw, roll);
     }
 
     public static Quaternion MirrorQuaternion(Quaternion q)

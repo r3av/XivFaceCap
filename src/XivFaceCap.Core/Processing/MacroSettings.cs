@@ -34,7 +34,10 @@ public sealed record MacroSettings(
     int TrackingLostTimeoutMs = 500,
     float FadeToNeutralSeconds = 0.5f,
     float NeutralDeadzone = 0.02f,
-    bool MirrorMode = false)
+    bool MirrorMode = false,
+    bool InvertPitch = false,
+    bool InvertYaw = false,
+    bool InvertRoll = false)
 {
     public static MacroSettings Default { get; } = new();
 
@@ -52,7 +55,10 @@ public sealed record MacroSettings(
             TrackingLostTimeoutMs: Math.Clamp(TrackingLostTimeoutMs, 100, 5000),
             FadeToNeutralSeconds: ClampFinite(FadeToNeutralSeconds, 0.05f, 5.0f, Default.FadeToNeutralSeconds),
             NeutralDeadzone: ClampFinite(NeutralDeadzone, 0.0f, 0.25f, Default.NeutralDeadzone),
-            MirrorMode: MirrorMode);
+            MirrorMode: MirrorMode,
+            InvertPitch: InvertPitch,
+            InvertYaw: InvertYaw,
+            InvertRoll: InvertRoll);
     }
 
     private static float ClampFinite(float value, float min, float max, float fallback)

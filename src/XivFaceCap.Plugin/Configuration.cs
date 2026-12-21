@@ -45,13 +45,29 @@ public sealed class StreamRigConfiguration
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 2;
+    public int Version { get; set; } = 3;
 
     public bool MirrorMode { get; set; } = true;
+
+    public bool InvertPitch { get; set; }
+
+    public bool InvertYaw { get; set; }
+
+    public bool InvertRoll { get; set; }
 
     public TrackingSourceKind ActiveSource { get; set; } = TrackingSourceKind.BrowserWebcam;
 
     public string PhoneIpAddress { get; set; } = string.Empty;
+
+    public int VTubeStudioIosPhonePort { get; set; } = 21412;
+
+    public int VTubeStudioIosListenPort { get; set; } = 11125;
+
+    public string VTubeStudioDesktopHost { get; set; } = "127.0.0.1";
+
+    public int VTubeStudioDesktopPort { get; set; } = 8001;
+
+    public string VTubeStudioAuthToken { get; set; } = string.Empty;
 
     public int IFacialMocapPort { get; set; } = 49983;
 

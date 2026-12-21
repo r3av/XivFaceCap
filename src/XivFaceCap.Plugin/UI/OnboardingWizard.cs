@@ -146,16 +146,33 @@ public sealed class OnboardingWizard
 
         ImGui.Spacing();
 
-        if (_configuration.ActiveSource == TrackingSourceKind.IFacialMocap)
+        if (_configuration.ActiveSource == TrackingSourceKind.VTubeStudioIos)
         {
             string phoneIp = _configuration.PhoneIpAddress;
             ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted("Phone IP Address:");
-            ImGui.SameLine(160f);
+            ImGui.TextUnformatted("iPhone IP Address:");
+            ImGui.SameLine(176f);
             ImGui.SetNextItemWidth(190f);
             if (ImGui.InputText("##wizPhoneIp", ref phoneIp, PhoneIpMaxLength))
             {
                 _configuration.PhoneIpAddress = phoneIp;
+            }
+
+            if (ImGui.IsItemDeactivatedAfterEdit())
+            {
+                _callbacks.SaveConfiguration();
+            }
+        }
+        else if (_configuration.ActiveSource == TrackingSourceKind.VTubeStudioDesktop)
+        {
+            string host = _configuration.VTubeStudioDesktopHost;
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("VTS Desktop Host:");
+            ImGui.SameLine(176f);
+            ImGui.SetNextItemWidth(190f);
+            if (ImGui.InputText("##wizVtsHost", ref host, PhoneIpMaxLength))
+            {
+                _configuration.VTubeStudioDesktopHost = host;
             }
 
             if (ImGui.IsItemDeactivatedAfterEdit())
@@ -220,11 +237,15 @@ public sealed class OnboardingWizard
     {
         switch (_configuration.ActiveSource)
         {
+            case TrackingSourceKind.VTubeStudioIos:
+                DrawPortRow("iPhone VTS Port:", "##wizVtsIosPhonePort", _configuration.VTubeStudioIosPhonePort, value => _configuration.VTubeStudioIosPhonePort = value);
+                DrawPortRow("PC Listen UDP Port:", "##wizVtsIosListenPort", _configuration.VTubeStudioIosListenPort, value => _configuration.VTubeStudioIosListenPort = value);
+                break;
+            case TrackingSourceKind.VTubeStudioDesktop:
+                DrawPortRow("VTS API Port:", "##wizVtsDesktopPort", _configuration.VTubeStudioDesktopPort, value => _configuration.VTubeStudioDesktopPort = value);
+                break;
             case TrackingSourceKind.BrowserWebcam:
                 DrawPortRow("Web Tracker Port:", "##wizWebPort", _configuration.WebTrackerPort, value => _configuration.WebTrackerPort = value);
-                break;
-            case TrackingSourceKind.IFacialMocap:
-                DrawPortRow("iFacialMocap UDP Port:", "##wizMocapPort", _configuration.IFacialMocapPort, value => _configuration.IFacialMocapPort = value);
                 break;
             case TrackingSourceKind.VmcOsc:
                 DrawPortRow("VMC OSC UDP Port:", "##wizVmcPort", _configuration.VmcOscPort, value => _configuration.VmcOscPort = value);

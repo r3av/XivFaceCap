@@ -343,4 +343,61 @@ public sealed class TrackingPipelineTests
         Assert.Equal(0.1f, mirrored.ConditionedFrame[BlendShapeId.MouthSmileLeft], 4);
         Assert.Equal(0.4f, mirrored.ConditionedFrame[BlendShapeId.MouthSmileRight], 4);
     }
+
+    [Fact]
+    public void ExtractPitchYawRollDegrees_RoundTripsCreateFromYawPitchRoll()
+    {
+        const float degToRad = MathF.PI / 180f;
+        Quaternion q = Quaternion.CreateFromYawPitchRoll(25f * degToRad, -18f * degToRad, 12f * degToRad);
+
+        (float pitch, float yaw, float roll) = TrackingPipeline.ExtractPitchYawRollDegrees(q);
+
+        Assert.Equal(-18f, pitch, 2);
+        Assert.Equal(25f, yaw, 2);
+        Assert.Equal(12f, roll, 2);
+
+        // Gimbal lock edge case (+90 deg pitch).
+        Quaternion gimbal = Quaternion.CreateFromYawPitchRoll(0f, 90f * degToRad, 0f);
+        (float gPitch, _, _) = TrackingPipeline.ExtractPitchYawRollDegrees(gimbal);
+        Assert.Equal(90f, gPitch, 2);
+    }
+
+    [Fact]
+    public void Process_AxisInversionFlags_InvertSelectedAxesOnly()
+    {
+        const float degToRad = MathF.PI / 180f;
+        var settings = new MacroSettings(
+            MouthOpenThreshold: 0f,
+            Smoothing: 0f,
+            NeutralDeadzone: 0f,
+            BlinkLinkMode: BlinkLinkMode.Off,
+            MirrorMode: false,
+            InvertPitch: true,
+            InvertYaw: true,
+            InvertRoll: false);
+
+        MacroSettings clamped = settings.Clamp();
+        Assert.True(clamped.InvertPitch);
+        Assert.True(clamped.InvertYaw);
+        Assert.False(clamped.InvertRoll);
+
+        var pipeline = new TrackingPipeline(settings: clamped);
+        Quaternion head = Quaternion.CreateFromYawPitchRoll(20f * degToRad, 15f * degToRad, 10f * degToRad);
+        long now = TimeSpan.TicksPerSecond * 10;
+        FaceTrackingFrame frame = FaceTrackingFrame.Create(
+            new float[BlendShapeNames.Count],
+            head,
+            Quaternion.Identity,
+            Quaternion.Identity,
+            now,
+            TrackingSourceKind.VTubeStudioIos);
+
+        TrackingPipelineResult result = pipeline.Process(frame, now, now, 1f / 60f, 1.0f);
+        (float pitch, float yaw, float roll) = TrackingPipeline.ExtractPitchYawRollDegrees(result.ConditionedFrame.HeadRotation);
+
+        Assert.Equal(-15f, pitch, 2);
+        Assert.Equal(-20f, yaw, 2);
+        Assert.Equal(10f, roll, 2);
+        Assert.Equal(-20f, result.HeadYawDegrees, 2);
+    }
 }

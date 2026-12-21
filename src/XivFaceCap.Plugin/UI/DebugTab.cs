@@ -32,6 +32,9 @@ public sealed class DebugTab
     private readonly Func<TrackingConnectionStatus> _getConnectionStatus;
     private readonly string _profilesDirectory;
     private readonly Action<RigPoseProfile>? _onProfileExported;
+    private readonly Func<XivFaceCap.Core.Processing.TrackingPipelineResult?>? _getLatestPipelineResult;
+    private readonly Func<string>? _getActiveHookStage;
+    private readonly Func<int>? _getLastAppliedBoneCount;
 
     private readonly Dictionary<int, string> _boneNameByIndex = new();
     private readonly List<ScannedBoneInfo> _filteredBones = new();
@@ -55,7 +58,10 @@ public sealed class DebugTab
         Func<FaceTrackingFrame> getLatestFrame,
         Func<TrackingConnectionStatus> getConnectionStatus,
         string profilesDirectory,
-        Action<RigPoseProfile>? onProfileExported = null)
+        Action<RigPoseProfile>? onProfileExported = null,
+        Func<XivFaceCap.Core.Processing.TrackingPipelineResult?>? getLatestPipelineResult = null,
+        Func<string>? getActiveHookStage = null,
+        Func<int>? getLastAppliedBoneCount = null)
     {
         _gposeActorService = gposeActorService ?? throw new ArgumentNullException(nameof(gposeActorService));
         _skeletonScanner = skeletonScanner ?? throw new ArgumentNullException(nameof(skeletonScanner));
@@ -63,6 +69,9 @@ public sealed class DebugTab
         _getConnectionStatus = getConnectionStatus ?? throw new ArgumentNullException(nameof(getConnectionStatus));
         _profilesDirectory = profilesDirectory ?? throw new ArgumentNullException(nameof(profilesDirectory));
         _onProfileExported = onProfileExported;
+        _getLatestPipelineResult = getLatestPipelineResult;
+        _getActiveHookStage = getActiveHookStage;
+        _getLastAppliedBoneCount = getLastAppliedBoneCount;
     }
 
     public void Draw()
@@ -121,6 +130,15 @@ public sealed class DebugTab
         {
             ImGui.SameLine();
             UiHelpers.ColoredText(StatusColors.Muted, $"- {connectionStatus.Message}");
+        }
+
+        if (_getActiveHookStage is not null || _getLastAppliedBoneCount is not null)
+        {
+            string hookStage = _getActiveHookStage?.Invoke() ?? "Unavailable";
+            int appliedBones = _getLastAppliedBoneCount?.Invoke() ?? 0;
+            UiHelpers.ColoredText(
+                StatusColors.Muted,
+                string.Create(CultureInfo.InvariantCulture, $"Hook: {hookStage} | Applied Bones: {appliedBones}"));
         }
 
         if (actor is null)
@@ -405,9 +423,28 @@ public sealed class DebugTab
         ImGui.Checkbox("Hide Zero (< 0.01)", ref _hideZeroBlendShapes);
 
         UiHelpers.ColoredText(StatusColors.Muted, $"Source: {frame.Source}");
+        (float rawPitch, float rawYaw, float rawRoll) = XivFaceCap.Core.Processing.TrackingPipeline.ExtractPitchYawRollDegrees(frame.HeadRotation);
         UiHelpers.ColoredText(
             StatusColors.Muted,
-            $"Head: {UiHelpers.FormatQuaternion(frame.HeadRotation)} | LeftEye: {UiHelpers.FormatQuaternion(frame.LeftEyeRotation)} | RightEye: {UiHelpers.FormatQuaternion(frame.RightEyeRotation)}");
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Raw Head: P {rawPitch:+0.0;-0.0;0.0}° | Y {rawYaw:+0.0;-0.0;0.0}° | R {rawRoll:+0.0;-0.0;0.0}°  {UiHelpers.FormatQuaternion(frame.HeadRotation)}"));
+
+        XivFaceCap.Core.Processing.TrackingPipelineResult? pipelineResult = _getLatestPipelineResult?.Invoke();
+        if (pipelineResult is not null)
+        {
+            (float outPitch, float outYaw, float outRoll) = XivFaceCap.Core.Processing.TrackingPipeline.ExtractPitchYawRollDegrees(
+                pipelineResult.ConditionedFrame.HeadRotation);
+            UiHelpers.ColoredText(
+                StatusColors.Muted,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Output Head: P {outPitch:+0.0;-0.0;0.0}° | Y {outYaw:+0.0;-0.0;0.0}° | R {outRoll:+0.0;-0.0;0.0}°  {UiHelpers.FormatQuaternion(pipelineResult.ConditionedFrame.HeadRotation)}"));
+        }
+
+        UiHelpers.ColoredText(
+            StatusColors.Muted,
+            $"LeftEye: {UiHelpers.FormatQuaternion(frame.LeftEyeRotation)} | RightEye: {UiHelpers.FormatQuaternion(frame.RightEyeRotation)}");
 
         _visibleBlendShapes.Clear();
         bool hasFilter = !string.IsNullOrWhiteSpace(_blendShapeFilter);

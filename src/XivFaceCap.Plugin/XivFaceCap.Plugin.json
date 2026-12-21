@@ -3,7 +3,7 @@
   "Name": "XivFaceCap",
   "InternalName": "XivFaceCap.Plugin",
   "Punchline": "Lightweight ARKit / webcam VTuber face capture for GPose and CharaView.",
-  "Description": "Captures facial expressions from an iPhone (iFacialMocap), VMC OSC sender, or browser MediaPipe webcam tracker, normalizes them to the 52 Apple ARKit blendshapes, and applies pose-delta transforms in GPose (with optional CharaView corner overlay).",
+  "Description": "Captures facial expressions from VTube Studio (iOS TrueDepth UDP or Desktop WebSocket API), VMC OSC senders, or the browser MediaPipe webcam tracker, normalizes them to the 52 Apple ARKit blendshapes, and applies pose-delta transforms in GPose (with optional CharaView corner overlay).",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
   "Tags": [

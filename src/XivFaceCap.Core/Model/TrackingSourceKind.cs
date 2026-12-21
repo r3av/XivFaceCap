@@ -9,4 +9,6 @@ public enum TrackingSourceKind
     IFacialMocap = 1,
     VmcOsc = 2,
     BrowserWebcam = 3,
+    VTubeStudioIos = 4,
+    VTubeStudioDesktop = 5,
 }

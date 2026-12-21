@@ -1428,11 +1428,7 @@ public sealed unsafe class SkeletonScanner : IDisposable
 
     private static bool IsGenuineFacialBone(string boneName)
     {
-        return boneName.StartsWith("j_f_", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(boneName, "j_f_face", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(boneName, "j_f_eye_l", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(boneName, "j_f_eye_r", StringComparison.OrdinalIgnoreCase)
-            && !boneName.StartsWith("j_f_noanim_", StringComparison.OrdinalIgnoreCase);
+        return DawntrailFacialBones.IsGenuineExpressionBone(boneName);
     }
 
     private static bool MatchesBoneRegion(string boneName, BoneRegionFilter filter)

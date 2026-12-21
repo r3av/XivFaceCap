@@ -44,6 +44,10 @@ public sealed record MainWindowCallbacks(
     Action<bool> SetJawOnlyTestMode,
     Func<bool> IsPoseLocked,
     Func<bool> IsGposeLookAtCameraActive,
+    Func<bool> IsActiveProfileLegacyDirty,
+    Action ClearVTubeStudioAuthToken,
+    Func<string> GetActiveHookStage,
+    Func<int> GetLastAppliedBoneCount,
     Func<ResolvedGposeActor?, (bool HasConflict, string Message)> GetBrioConflict,
     Func<bool> IsBrioAvailable,
     Func<string> GetBrioStatusMessage,
@@ -225,6 +229,8 @@ public sealed class MainWindow : Window
     {
         return configuration.ActiveSource switch
         {
+            TrackingSourceKind.VTubeStudioIos => configuration.VTubeStudioIosListenPort,
+            TrackingSourceKind.VTubeStudioDesktop => configuration.VTubeStudioDesktopPort,
             TrackingSourceKind.IFacialMocap => configuration.IFacialMocapPort,
             TrackingSourceKind.VmcOsc => configuration.VmcOscPort,
             TrackingSourceKind.BrowserWebcam => configuration.WebTrackerPort,
@@ -308,29 +314,50 @@ public sealed class MainWindow : Window
 
     internal static void DrawSourceRadioSelector(Configuration configuration, Action onSourceChanged)
     {
-        if (ImGui.RadioButton("Browser Webcam", configuration.ActiveSource == TrackingSourceKind.BrowserWebcam))
+        if (ImGui.BeginTable("##sourceSelectorGrid", 2, ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.SizingStretchSame, Vector2.Zero, 0f))
         {
-            configuration.ActiveSource = TrackingSourceKind.BrowserWebcam;
-            onSourceChanged();
-        }
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            if (ImGui.RadioButton("VTube Studio (iOS)", configuration.ActiveSource == TrackingSourceKind.VTubeStudioIos))
+            {
+                configuration.ActiveSource = TrackingSourceKind.VTubeStudioIos;
+                onSourceChanged();
+            }
 
-        ImGui.SameLine();
-        if (ImGui.RadioButton("iPhone (iFacialMocap)", configuration.ActiveSource == TrackingSourceKind.IFacialMocap))
-        {
-            configuration.ActiveSource = TrackingSourceKind.IFacialMocap;
-            onSourceChanged();
-        }
+            ImGui.TableNextColumn();
+            if (ImGui.RadioButton("VTube Studio (Desktop)", configuration.ActiveSource == TrackingSourceKind.VTubeStudioDesktop))
+            {
+                configuration.ActiveSource = TrackingSourceKind.VTubeStudioDesktop;
+                onSourceChanged();
+            }
 
-        ImGui.SameLine();
-        if (ImGui.RadioButton("VMC OSC", configuration.ActiveSource == TrackingSourceKind.VmcOsc))
-        {
-            configuration.ActiveSource = TrackingSourceKind.VmcOsc;
-            onSourceChanged();
+            ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            if (ImGui.RadioButton("Browser Webcam", configuration.ActiveSource == TrackingSourceKind.BrowserWebcam))
+            {
+                configuration.ActiveSource = TrackingSourceKind.BrowserWebcam;
+                onSourceChanged();
+            }
+
+            ImGui.TableNextColumn();
+            if (ImGui.RadioButton("VMC OSC", configuration.ActiveSource == TrackingSourceKind.VmcOsc))
+            {
+                configuration.ActiveSource = TrackingSourceKind.VmcOsc;
+                onSourceChanged();
+            }
+
+            ImGui.EndTable();
         }
     }
 
     internal static void ClampActiveSourceInputs(Configuration configuration)
     {
+        configuration.VTubeStudioIosPhonePort = Math.Clamp(configuration.VTubeStudioIosPhonePort, MinPort, MaxPort);
+        configuration.VTubeStudioIosListenPort = Math.Clamp(configuration.VTubeStudioIosListenPort, MinPort, MaxPort);
+        configuration.VTubeStudioDesktopPort = Math.Clamp(configuration.VTubeStudioDesktopPort, MinPort, MaxPort);
+        configuration.VTubeStudioDesktopHost = string.IsNullOrWhiteSpace(configuration.VTubeStudioDesktopHost)
+            ? VTubeStudioDesktopProvider.DefaultHost
+            : configuration.VTubeStudioDesktopHost.Trim();
         configuration.IFacialMocapPort = Math.Clamp(configuration.IFacialMocapPort, MinPort, MaxPort);
         configuration.VmcOscPort = Math.Clamp(configuration.VmcOscPort, MinPort, MaxPort);
         configuration.WebTrackerPort = Math.Clamp(configuration.WebTrackerPort, MinPort, MaxPort);
@@ -537,6 +564,29 @@ public sealed class MainWindow : Window
         ImGui.SameLine();
         UiHelpers.HelpMarker("When enabled, turning or winking behaves like looking into a mirror (pitch stays natural; yaw, roll, eye gaze, and left/right expressions mirror).");
 
+        bool invertPitch = _configuration.InvertPitch;
+        if (ImGui.Checkbox("Invert Pitch", ref invertPitch))
+        {
+            _configuration.InvertPitch = invertPitch;
+            _callbacks.SaveConfiguration();
+        }
+
+        ImGui.SameLine();
+        bool invertYaw = _configuration.InvertYaw;
+        if (ImGui.Checkbox("Invert Yaw", ref invertYaw))
+        {
+            _configuration.InvertYaw = invertYaw;
+            _callbacks.SaveConfiguration();
+        }
+
+        ImGui.SameLine();
+        bool invertRoll = _configuration.InvertRoll;
+        if (ImGui.Checkbox("Invert Roll", ref invertRoll))
+        {
+            _configuration.InvertRoll = invertRoll;
+            _callbacks.SaveConfiguration();
+        }
+
         bool jawOnly = _callbacks.IsJawOnlyTestMode();
         if (ImGui.Checkbox("Jaw-Only Test Mode (j_f_ago)", ref jawOnly))
         {
@@ -579,6 +629,7 @@ public sealed class MainWindow : Window
         IReadOnlyList<ProfileListEntry> profiles = _callbacks.GetAvailableProfiles();
         ProfileListEntry? activeEntry = FindActiveProfileEntry(profiles, _configuration.ActiveProfileId);
         bool hasLoadedExpressions = activeEntry is { EntryCount: > 0 };
+        bool legacyDirty = _callbacks.IsActiveProfileLegacyDirty();
 
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted("Profile:");
@@ -623,7 +674,14 @@ public sealed class MainWindow : Window
         AutoBootstrapStatus status = _skeletonScanner.BootstrapStatus;
         bool isRunning = status.State == AutoBootstrapState.Running;
 
-        if (!hasLoadedExpressions)
+        if (legacyDirty)
+        {
+            ImGui.Spacing();
+            DrawWarningBanner(
+                "legacyProfileWarn",
+                "Active profile contains legacy non-facial bones (e.g., head/neck). XivFaceCap is ignoring them automatically for safety, but please click \"Re-scan Face (5 sec)\" in GPose for clean bone matching.");
+        }
+        else if (!hasLoadedExpressions)
         {
             ImGui.Spacing();
             DrawWarningBanner(
@@ -1023,24 +1081,73 @@ public sealed class MainWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
 
-        string phoneIp = _configuration.PhoneIpAddress;
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("Phone IP (iFacialMocap):");
-        ImGui.SameLine(196f);
-        ImGui.SetNextItemWidth(180f);
-        if (ImGui.InputText("##connPhoneIp", ref phoneIp, PhoneIpMaxLength))
+        switch (_configuration.ActiveSource)
         {
-            _configuration.PhoneIpAddress = phoneIp;
-        }
+            case TrackingSourceKind.VTubeStudioIos:
+                {
+                    string phoneIp = _configuration.PhoneIpAddress;
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("iPhone IP Address:");
+                    ImGui.SameLine(196f);
+                    ImGui.SetNextItemWidth(180f);
+                    if (ImGui.InputText("##connPhoneIp", ref phoneIp, PhoneIpMaxLength))
+                    {
+                        _configuration.PhoneIpAddress = phoneIp;
+                    }
 
-        if (ImGui.IsItemDeactivatedAfterEdit())
-        {
-            _callbacks.SaveConfiguration();
-        }
+                    if (ImGui.IsItemDeactivatedAfterEdit())
+                    {
+                        _callbacks.SaveConfiguration();
+                    }
 
-        DrawPortInput("Web Tracker Port:", "##connWebPort", () => _configuration.WebTrackerPort, value => _configuration.WebTrackerPort = value);
-        DrawPortInput("iFacialMocap UDP Port:", "##connMocapPort", () => _configuration.IFacialMocapPort, value => _configuration.IFacialMocapPort = value);
-        DrawPortInput("VMC OSC UDP Port:", "##connVmcPort", () => _configuration.VmcOscPort, value => _configuration.VmcOscPort = value);
+                    DrawPortInput("iPhone VTS Port:", "##connVtsIosPhonePort", () => _configuration.VTubeStudioIosPhonePort, value => _configuration.VTubeStudioIosPhonePort = value);
+                    DrawPortInput("PC Listen UDP Port:", "##connVtsIosListenPort", () => _configuration.VTubeStudioIosListenPort, value => _configuration.VTubeStudioIosListenPort = value);
+                    break;
+                }
+            case TrackingSourceKind.VTubeStudioDesktop:
+                {
+                    string vtsHost = _configuration.VTubeStudioDesktopHost;
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("VTS Desktop Host:");
+                    ImGui.SameLine(196f);
+                    ImGui.SetNextItemWidth(180f);
+                    if (ImGui.InputText("##connVtsHost", ref vtsHost, PhoneIpMaxLength))
+                    {
+                        _configuration.VTubeStudioDesktopHost = vtsHost;
+                    }
+
+                    if (ImGui.IsItemDeactivatedAfterEdit())
+                    {
+                        _callbacks.SaveConfiguration();
+                    }
+
+                    DrawPortInput("VTS API Port:", "##connVtsDesktopPort", () => _configuration.VTubeStudioDesktopPort, value => _configuration.VTubeStudioDesktopPort = value);
+
+                    bool hasToken = !string.IsNullOrWhiteSpace(_configuration.VTubeStudioAuthToken);
+                    ImGui.AlignTextToFramePadding();
+                    ImGui.TextUnformatted("Auth Token:");
+                    ImGui.SameLine(196f);
+                    UiHelpers.ColoredText(
+                        hasToken ? StatusColors.Connected : StatusColors.Muted,
+                        hasToken ? "Saved (auto-auth enabled)" : "None (click Allow in VTS)");
+                    if (hasToken)
+                    {
+                        ImGui.SameLine();
+                        if (ImGui.SmallButton("Clear Token"))
+                        {
+                            _callbacks.ClearVTubeStudioAuthToken();
+                        }
+                    }
+
+                    break;
+                }
+            case TrackingSourceKind.BrowserWebcam:
+                DrawPortInput("Web Tracker Port:", "##connWebPort", () => _configuration.WebTrackerPort, value => _configuration.WebTrackerPort = value);
+                break;
+            case TrackingSourceKind.VmcOsc:
+                DrawPortInput("VMC OSC UDP Port:", "##connVmcPort", () => _configuration.VmcOscPort, value => _configuration.VmcOscPort = value);
+                break;
+        }
 
         ImGui.Spacing();
         bool isRestarting = Volatile.Read(ref _isRestarting);

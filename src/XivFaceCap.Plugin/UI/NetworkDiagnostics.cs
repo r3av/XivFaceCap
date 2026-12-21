@@ -97,6 +97,8 @@ public sealed class NetworkDiagnostics
     {
         return source switch
         {
+            TrackingSourceKind.VTubeStudioIos => BuildVTubeStudioIosHint(status, activePort),
+            TrackingSourceKind.VTubeStudioDesktop => BuildVTubeStudioDesktopHint(status, activePort),
             TrackingSourceKind.BrowserWebcam => BuildBrowserWebcamHint(status, activePort),
             TrackingSourceKind.IFacialMocap => BuildIFacialMocapHint(status, activePort),
             TrackingSourceKind.VmcOsc => BuildVmcOscHint(status, activePort),
@@ -116,6 +118,39 @@ public sealed class NetworkDiagnostics
         }
 
         return null;
+    }
+
+    private string BuildVTubeStudioIosHint(TrackingConnectionStatus status, int listenPort)
+    {
+        string? lanIp = GetPreferredLanIp();
+        string pcNote = lanIp is not null ? $" ({lanIp})" : string.Empty;
+
+        return status.State switch
+        {
+            TrackingConnectionState.Connected =>
+                $"Receiving raw 52-blendshape TrueDepth data from VTube Studio iOS on UDP port {listenPort}.",
+            TrackingConnectionState.Faulted =>
+                $"Could not bind UDP port {listenPort}. Ensure no other app is using it and allow inbound UDP {listenPort} in Windows Firewall.",
+            TrackingConnectionState.Stopped =>
+                $"In VTube Studio iOS Settings (1st tab, bottom), enable \"3rd Party PC Clients\", enter your iPhone IP above, and click Apply & Start.",
+            _ =>
+                $"Waiting on UDP {listenPort}{pcNote}. In VTube Studio iOS: Settings -> 3rd Party PC Clients -> ON, verify your iPhone IP matches above, keep iPhone & PC on the same Wi-Fi/LAN, allow inbound UDP {listenPort} in Windows Firewall, and enable iOS Local Network permission.",
+        };
+    }
+
+    private static string BuildVTubeStudioDesktopHint(TrackingConnectionStatus status, int apiPort)
+    {
+        return status.State switch
+        {
+            TrackingConnectionState.Connected =>
+                $"Connected to VTube Studio Desktop Public API on port {apiPort}. (Tip: VTS iOS Direct UDP provides all 52 raw ARKit blendshapes instead of summarized parameters.)",
+            TrackingConnectionState.Faulted =>
+                $"Could not connect to VTube Studio Desktop API on port {apiPort}. Verify Host/Port and try Apply & Restart.",
+            TrackingConnectionState.Stopped =>
+                $"In VTube Studio Desktop Settings (gear tab), enable \"Start API\" on port {apiPort}, then click Apply & Start and click Allow on the popup inside VTS.",
+            _ =>
+                $"In VTube Studio Desktop: Settings -> Start API (port {apiPort}). On first connect, click \"Allow\" on the popup inside VTube Studio so XivFaceCap can save its token.",
+        };
     }
 
     private static string BuildBrowserWebcamHint(TrackingConnectionStatus status, int activePort)

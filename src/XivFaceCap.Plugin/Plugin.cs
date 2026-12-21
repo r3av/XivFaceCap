@@ -33,6 +33,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private IFaceTrackingSource? _activeSource;
     private TrackingPipelineResult? _latestPipelineResult;
     private RigPoseProfile? _lastAutoActivatedProfile;
+    private bool _activeProfileNeedsRescan;
     private NetworkDiagnostics? _networkDiagnostics;
     private DebugTab? _debugTab;
     private OnboardingWizard? _onboardingWizard;
@@ -73,6 +74,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private IGameInteropProvider GameInteropProvider { get; set; } = null!;
 
     [PluginService]
+    private ISigScanner SigScanner { get; set; } = null!;
+
+    [PluginService]
     private IKeyState KeyState { get; set; } = null!;
 
     [PluginService]
@@ -85,14 +89,51 @@ public sealed class Plugin : IAsyncDalamudPlugin
         cancellationToken.ThrowIfCancellationRequested();
 
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        bool configDirty = false;
         if (Configuration.Version < 2)
         {
             Configuration.MirrorMode = true;
             Configuration.Version = 2;
-            SaveConfiguration();
+            configDirty = true;
         }
 
-        Configuration.MacroSettings = (Configuration.MacroSettings with { MirrorMode = Configuration.MirrorMode }).Clamp();
+        if (Configuration.Version < 3)
+        {
+            if (Configuration.ActiveSource == TrackingSourceKind.IFacialMocap)
+            {
+                Configuration.ActiveSource = TrackingSourceKind.VTubeStudioIos;
+            }
+
+            if (Configuration.VTubeStudioIosPhonePort is < 1 or > 65535)
+            {
+                Configuration.VTubeStudioIosPhonePort = VTubeStudioIosProvider.DefaultPhonePort;
+            }
+
+            if (Configuration.VTubeStudioIosListenPort is < 1 or > 65535)
+            {
+                Configuration.VTubeStudioIosListenPort = VTubeStudioIosProvider.DefaultListenPort;
+            }
+
+            if (string.IsNullOrWhiteSpace(Configuration.VTubeStudioDesktopHost))
+            {
+                Configuration.VTubeStudioDesktopHost = VTubeStudioDesktopProvider.DefaultHost;
+            }
+
+            if (Configuration.VTubeStudioDesktopPort is < 1 or > 65535)
+            {
+                Configuration.VTubeStudioDesktopPort = VTubeStudioDesktopProvider.DefaultPort;
+            }
+
+            Configuration.VTubeStudioAuthToken ??= string.Empty;
+            Configuration.Version = 3;
+            configDirty = true;
+        }
+
+        Configuration.MacroSettings = BuildSyncedMacroSettings();
+        if (configDirty)
+        {
+            SaveConfiguration();
+        }
 
         string assemblyDir = PluginInterface.AssemblyLocation.DirectoryName ?? AppContext.BaseDirectory;
         _profilesDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "profiles");
@@ -103,12 +144,13 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
         _gposeActorService = new GposeActorService(ClientState, TargetManager, ObjectTable, PlayerState);
         _skeletonScanner = new SkeletonScanner(DataManager, Log);
-        _poseHookService = new PoseHookService(GameInteropProvider, Log);
+        _poseHookService = new PoseHookService(GameInteropProvider, SigScanner, Log);
         _brioIpcBridge = new BrioIpcBridge(PluginInterface, ObjectTable, TargetManager, Log);
         _networkDiagnostics = new NetworkDiagnostics();
 
         ReloadProfiles();
         RigPoseProfile? initialProfile = TryLoadActiveProfile(_profilesDirectory, Configuration.ActiveProfileId);
+        Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(initialProfile));
         _trackingPipeline = new TrackingPipeline(initialProfile, Configuration.MacroSettings);
 
         await RestartTrackingSourceAsync(cancellationToken).ConfigureAwait(false);
@@ -120,7 +162,10 @@ public sealed class Plugin : IAsyncDalamudPlugin
             GetLatestFrame,
             GetConnectionStatus,
             _profilesDirectory,
-            OnProfileExported);
+            OnProfileExported,
+            GetLatestPipelineResult,
+            () => _poseHookService?.ActiveHookStage ?? "Unavailable",
+            () => _poseHookService?.LastAppliedBoneCount ?? 0);
 
         var callbacks = new MainWindowCallbacks(
             SaveConfiguration: SaveConfiguration,
@@ -141,6 +186,10 @@ public sealed class Plugin : IAsyncDalamudPlugin
             SetJawOnlyTestMode: SetJawOnlyTestMode,
             IsPoseLocked: () => _poseHookService?.IsPoseLocked ?? false,
             IsGposeLookAtCameraActive: () => _poseHookService?.IsGposeLookAtCameraActive ?? false,
+            IsActiveProfileLegacyDirty: () => Volatile.Read(ref _activeProfileNeedsRescan),
+            ClearVTubeStudioAuthToken: ClearVTubeStudioAuthToken,
+            GetActiveHookStage: () => _poseHookService?.ActiveHookStage ?? "Unavailable",
+            GetLastAppliedBoneCount: () => _poseHookService?.LastAppliedBoneCount ?? 0,
             GetBrioConflict: GetBrioConflict,
             IsBrioAvailable: () => _brioIpcBridge?.IsAvailable ?? false,
             GetBrioStatusMessage: () => _brioIpcBridge?.StatusMessage ?? "Brio IPC not initialized.",
@@ -276,6 +325,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             && !ReferenceEquals(generated, _lastAutoActivatedProfile))
         {
             _lastAutoActivatedProfile = generated;
+            Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(generated));
             _trackingPipeline.SetProfile(generated);
             _ = PersistGeneratedProfileAsync(generated);
         }
@@ -290,7 +340,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
 
         float actorHeadScale = ResolveActorHeadScale(actor);
-        MacroSettings syncedSettings = (Configuration.MacroSettings with { MirrorMode = Configuration.MirrorMode }).Clamp();
+        MacroSettings syncedSettings = BuildSyncedMacroSettings();
         Configuration.MacroSettings = syncedSettings;
         _trackingPipeline.UpdateSettings(syncedSettings);
         TrackingPipelineResult result = _trackingPipeline.Process(
@@ -384,7 +434,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     private void SaveConfiguration()
     {
-        Configuration.MacroSettings = (Configuration.MacroSettings with { MirrorMode = Configuration.MirrorMode }).Clamp();
+        Configuration.MacroSettings = BuildSyncedMacroSettings();
         _trackingPipeline?.UpdateSettings(Configuration.MacroSettings);
         try
         {
@@ -394,6 +444,17 @@ public sealed class Plugin : IAsyncDalamudPlugin
         {
             Log.Warning(ex, "Failed to save XivFaceCap configuration.");
         }
+    }
+
+    private MacroSettings BuildSyncedMacroSettings()
+    {
+        return (Configuration.MacroSettings with
+        {
+            MirrorMode = Configuration.MirrorMode,
+            InvertPitch = Configuration.InvertPitch,
+            InvertYaw = Configuration.InvertYaw,
+            InvertRoll = Configuration.InvertRoll,
+        }).Clamp();
     }
 
     private Task PersistGeneratedProfileAsync(RigPoseProfile profile)
@@ -447,7 +508,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
             await StopAndDisposeSourceAsync().ConfigureAwait(false);
 
-            IFaceTrackingSource? newSource = CreateTrackingSource(Configuration, _webTrackerDirectory);
+            IFaceTrackingSource? newSource = CreateTrackingSource(Configuration, _webTrackerDirectory, OnVTubeStudioAuthTokenIssued);
             Volatile.Write(ref _activeSource, newSource);
 
             if (newSource is not null)
@@ -585,11 +646,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 try
                 {
                     RigPoseProfile profile = ProfileSerializer.LoadFromFile(filePath);
-                    int entryCount = 0;
-                    foreach (List<BoneDeltaEntry> list in profile.Entries.Values)
-                    {
-                        entryCount += list.Count;
-                    }
+                    int entryCount = DawntrailFacialBones.CountGenuineExpressionEntries(profile);
 
                     entries.Add(new ProfileListEntry(
                         profile.Id,
@@ -624,6 +681,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return;
         }
 
+        Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(loaded));
         _trackingPipeline?.SetProfile(loaded);
         Configuration.ActiveProfileId = loaded.Id;
         SaveConfiguration();
@@ -632,9 +690,36 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private void OnProfileExported(RigPoseProfile profile)
     {
         ReloadProfiles();
+        Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(profile));
         _trackingPipeline?.SetProfile(profile);
         Configuration.ActiveProfileId = profile.Id;
         SaveConfiguration();
+    }
+
+    private void ClearVTubeStudioAuthToken()
+    {
+        Configuration.VTubeStudioAuthToken = string.Empty;
+        SaveConfiguration();
+    }
+
+    private void OnVTubeStudioAuthTokenIssued(string token)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(token))
+        {
+            return;
+        }
+
+        _ = Framework.RunOnFrameworkThread(() =>
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            Configuration.VTubeStudioAuthToken = token;
+            SaveConfiguration();
+            Log.Information("Saved VTube Studio Desktop API authentication token.");
+        });
     }
 
     private void OpenProfilesFolder()
@@ -677,12 +762,27 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
     }
 
-    private static IFaceTrackingSource? CreateTrackingSource(Configuration configuration, string webTrackerDir)
+    private static IFaceTrackingSource? CreateTrackingSource(
+        Configuration configuration,
+        string webTrackerDir,
+        Action<string> onVtsTokenIssued)
     {
         return configuration.ActiveSource switch
         {
+            TrackingSourceKind.VTubeStudioIos => new VTubeStudioIosProvider(
+                configuration.PhoneIpAddress,
+                configuration.VTubeStudioIosListenPort,
+                configuration.VTubeStudioIosPhonePort),
+            TrackingSourceKind.VTubeStudioDesktop => new VTubeStudioDesktopProvider(
+                configuration.VTubeStudioDesktopHost,
+                configuration.VTubeStudioDesktopPort,
+                configuration.VTubeStudioAuthToken,
+                onVtsTokenIssued),
             TrackingSourceKind.BrowserWebcam => new WebSocketTrackerServer(configuration.WebTrackerPort, webTrackerDir),
-            TrackingSourceKind.IFacialMocap => new IFacialMocapProvider(configuration.PhoneIpAddress, configuration.IFacialMocapPort),
+            TrackingSourceKind.IFacialMocap => new VTubeStudioIosProvider(
+                configuration.PhoneIpAddress,
+                configuration.VTubeStudioIosListenPort,
+                configuration.VTubeStudioIosPhonePort),
             TrackingSourceKind.VmcOsc => new VmcOscProvider(configuration.VmcOscPort),
             _ => null,
         };
