@@ -26,7 +26,6 @@ public sealed class OnboardingWizard
     private readonly GposeActorService _gposeActorService;
     private readonly SkeletonScanner _skeletonScanner;
     private readonly NetworkDiagnostics _networkDiagnostics;
-    private readonly string _profilesDirectory;
     private readonly MainWindowCallbacks _callbacks;
 
     private int _step;
@@ -58,7 +57,6 @@ public sealed class OnboardingWizard
         _gposeActorService = gposeActorService;
         _skeletonScanner = skeletonScanner;
         _networkDiagnostics = networkDiagnostics;
-        _profilesDirectory = profilesDirectory;
         _callbacks = callbacks;
     }
 
@@ -263,7 +261,8 @@ public sealed class OnboardingWizard
         ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
         ImGui.TextWrapped(
             "FFXIV characters use race- and head-specific facial bones instead of Apple ARKit sliders. " +
-            "This 5-second scan briefly cycles built-in expressions (smile, blink, frown, open mouth) in GPose so XivFaceCap can learn your character's face automatically.");
+            "This 5-second scan briefly cycles built-in expressions (smile, blink, frown, open mouth) in GPose so XivFaceCap can learn your character's face automatically. " +
+            "Make sure GPose Motion Freeze (Spacebar) and Brio Actor Freeze are OFF during the scan.");
         ImGui.PopStyleColor();
         ImGui.Spacing();
 
@@ -517,30 +516,17 @@ public sealed class OnboardingWizard
     {
         AutoBootstrapStatus status = _skeletonScanner.BootstrapStatus;
         if (status.State != AutoBootstrapState.Completed
-            || status.GeneratedProfile is not { } profile
+            || status.GeneratedProfile is not { Entries.Count: > 0 } profile
             || ReferenceEquals(profile, _lastAutoExportedProfile))
         {
             return;
         }
 
         _lastAutoExportedProfile = profile;
-        try
-        {
-            _skeletonScanner.ExportProfileToDirectory(profile, _profilesDirectory);
-            _callbacks.ReloadProfiles();
-            _configuration.ActiveProfileId = profile.Id;
-            _callbacks.SelectProfileById(profile.Id);
-            _callbacks.SaveConfiguration();
-            _profileError = string.Empty;
-            _profileNotice = string.Create(
-                CultureInfo.InvariantCulture,
-                $"Saved and selected your face scan '{profile.Id}' ({profile.Entries.Count} expressions).");
-        }
-        catch (Exception ex)
-        {
-            _profileNotice = string.Empty;
-            _profileError = $"Failed to save face scan: {ex.Message}";
-        }
+        _profileError = string.Empty;
+        _profileNotice = string.Create(
+            CultureInfo.InvariantCulture,
+            $"Saved and activated your face scan '{profile.Id}' ({profile.Entries.Count} expressions).");
     }
 
     private void CompleteWizard(Action onCompleted)

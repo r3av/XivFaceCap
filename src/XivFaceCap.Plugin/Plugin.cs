@@ -32,6 +32,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private TrackingPipeline? _trackingPipeline;
     private IFaceTrackingSource? _activeSource;
     private TrackingPipelineResult? _latestPipelineResult;
+    private RigPoseProfile? _lastAutoActivatedProfile;
     private NetworkDiagnostics? _networkDiagnostics;
     private DebugTab? _debugTab;
     private OnboardingWizard? _onboardingWizard;
@@ -84,6 +85,14 @@ public sealed class Plugin : IAsyncDalamudPlugin
         cancellationToken.ThrowIfCancellationRequested();
 
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        if (Configuration.Version < 2)
+        {
+            Configuration.MirrorMode = true;
+            Configuration.Version = 2;
+            SaveConfiguration();
+        }
+
+        Configuration.MacroSettings = (Configuration.MacroSettings with { MirrorMode = Configuration.MirrorMode }).Clamp();
 
         string assemblyDir = PluginInterface.AssemblyLocation.DirectoryName ?? AppContext.BaseDirectory;
         _profilesDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "profiles");
@@ -262,6 +271,15 @@ public sealed class Plugin : IAsyncDalamudPlugin
         ResolvedGposeActor? actor = _gposeActorService.GetTargetActor();
         _skeletonScanner.TickAutoBootstrap(actor, deltaSeconds);
 
+        AutoBootstrapStatus bootstrapStatus = _skeletonScanner.BootstrapStatus;
+        if (bootstrapStatus is { State: AutoBootstrapState.Completed, GeneratedProfile: { Entries.Count: > 0 } generated }
+            && !ReferenceEquals(generated, _lastAutoActivatedProfile))
+        {
+            _lastAutoActivatedProfile = generated;
+            _trackingPipeline.SetProfile(generated);
+            _ = PersistGeneratedProfileAsync(generated);
+        }
+
         IFaceTrackingSource? source = Volatile.Read(ref _activeSource);
         FaceTrackingFrame? latestFrame = null;
         long lastPacketUtcTicks = 0L;
@@ -272,7 +290,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
 
         float actorHeadScale = ResolveActorHeadScale(actor);
-        _trackingPipeline.UpdateSettings(Configuration.MacroSettings);
+        MacroSettings syncedSettings = (Configuration.MacroSettings with { MirrorMode = Configuration.MirrorMode }).Clamp();
+        Configuration.MacroSettings = syncedSettings;
+        _trackingPipeline.UpdateSettings(syncedSettings);
         TrackingPipelineResult result = _trackingPipeline.Process(
             latestFrame,
             lastPacketUtcTicks,
@@ -281,7 +301,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             actorHeadScale);
         Volatile.Write(ref _latestPipelineResult, result);
 
-        bool suspendForBootstrap = _skeletonScanner.BootstrapStatus.State == AutoBootstrapState.Running;
+        bool suspendForBootstrap = bootstrapStatus.State == AutoBootstrapState.Running;
         _poseHookService.UpdateFrameState(
             _gposeActorService.IsGPosing,
             actor,
@@ -364,6 +384,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     private void SaveConfiguration()
     {
+        Configuration.MacroSettings = (Configuration.MacroSettings with { MirrorMode = Configuration.MirrorMode }).Clamp();
         _trackingPipeline?.UpdateSettings(Configuration.MacroSettings);
         try
         {
@@ -373,6 +394,40 @@ public sealed class Plugin : IAsyncDalamudPlugin
         {
             Log.Warning(ex, "Failed to save XivFaceCap configuration.");
         }
+    }
+
+    private Task PersistGeneratedProfileAsync(RigPoseProfile profile)
+    {
+        return Task.Run(async () =>
+        {
+            try
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _skeletonScanner is null)
+                {
+                    return;
+                }
+
+                string savedPath = _skeletonScanner.ExportProfileToDirectory(profile, _profilesDirectory);
+                ReloadProfiles();
+
+                await Framework.RunOnFrameworkThread(() =>
+                {
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        return;
+                    }
+
+                    Configuration.ActiveProfileId = profile.Id;
+                    SaveConfiguration();
+                }).ConfigureAwait(false);
+
+                Log.Information("Saved auto-bootstrapped profile '{ProfileId}' to '{SavedPath}'.", profile.Id, savedPath);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "Failed to persist auto-bootstrapped profile '{ProfileId}'.", profile.Id);
+            }
+        });
     }
 
     private async Task RestartTrackingSourceAsync(CancellationToken cancellationToken)

@@ -22,6 +22,32 @@ public sealed class TrackingPipeline : ITrackingPipeline
         BlendShapeId.BrowDownRight,
     ];
 
+    private static readonly (BlendShapeId Left, BlendShapeId Right)[] LeftRightBlendShapePairs =
+    [
+        (BlendShapeId.BrowDownLeft, BlendShapeId.BrowDownRight),
+        (BlendShapeId.BrowOuterUpLeft, BlendShapeId.BrowOuterUpRight),
+        (BlendShapeId.CheekSquintLeft, BlendShapeId.CheekSquintRight),
+        (BlendShapeId.EyeBlinkLeft, BlendShapeId.EyeBlinkRight),
+        (BlendShapeId.EyeLookDownLeft, BlendShapeId.EyeLookDownRight),
+        (BlendShapeId.EyeLookInLeft, BlendShapeId.EyeLookInRight),
+        (BlendShapeId.EyeLookOutLeft, BlendShapeId.EyeLookOutRight),
+        (BlendShapeId.EyeLookUpLeft, BlendShapeId.EyeLookUpRight),
+        (BlendShapeId.EyeSquintLeft, BlendShapeId.EyeSquintRight),
+        (BlendShapeId.EyeWideLeft, BlendShapeId.EyeWideRight),
+        (BlendShapeId.JawLeft, BlendShapeId.JawRight),
+        (BlendShapeId.MouthDimpleLeft, BlendShapeId.MouthDimpleRight),
+        (BlendShapeId.MouthFrownLeft, BlendShapeId.MouthFrownRight),
+        (BlendShapeId.MouthLeft, BlendShapeId.MouthRight),
+        (BlendShapeId.MouthLowerDownLeft, BlendShapeId.MouthLowerDownRight),
+        (BlendShapeId.MouthPressLeft, BlendShapeId.MouthPressRight),
+        (BlendShapeId.MouthSmileLeft, BlendShapeId.MouthSmileRight),
+        (BlendShapeId.MouthStretchLeft, BlendShapeId.MouthStretchRight),
+        (BlendShapeId.MouthUpperUpLeft, BlendShapeId.MouthUpperUpRight),
+        (BlendShapeId.NoseSneerLeft, BlendShapeId.NoseSneerRight),
+    ];
+
+    private const float QuaternionEpsilonSquared = 1e-12f;
+
     private readonly NeutralCalibrator _calibrator = new();
     private readonly FaceSignalFilter _signalFilter = new();
     private readonly PoseDeltaSolver _solver = new();
@@ -225,7 +251,19 @@ public sealed class TrackingPipeline : ITrackingPipeline
         float headAngleOut = PoseDeltaSolver.QuaternionToRotationVector(shapedHead).Length();
         float headFollowOut = Math.Clamp(headAngleOut / HalfPi, 0f, 1f);
 
-        // 6. Build conditioned frame and solve local bone pose deltas.
+        // 6. Optional horizontal Mirror Mode (after calibration & smoothing so toggling is instant and preserves baseline).
+        if (_settings.MirrorMode)
+        {
+            MirrorBlendShapes(_filteredWeights);
+            shapedHead = MirrorQuaternion(shapedHead);
+            Quaternion mirroredEyeL = MirrorQuaternion(filteredEyeR);
+            Quaternion mirroredEyeR = MirrorQuaternion(filteredEyeL);
+            filteredEyeL = mirroredEyeL;
+            filteredEyeR = mirroredEyeR;
+            headYawDegrees = -headYawDegrees;
+        }
+
+        // 7. Build conditioned frame and solve local bone pose deltas.
         FaceTrackingFrame conditionedFrame = FaceTrackingFrame.Create(
             _filteredWeights,
             shapedHead,
@@ -254,6 +292,40 @@ public sealed class TrackingPipeline : ITrackingPipeline
             HeadFollowIn: headFollowIn,
             HeadFollowOut: headFollowOut,
             HeadYawDegrees: headYawDegrees);
+    }
+
+    public static Quaternion MirrorQuaternion(Quaternion q)
+    {
+        if (!float.IsFinite(q.X) || !float.IsFinite(q.Y) || !float.IsFinite(q.Z) || !float.IsFinite(q.W))
+        {
+            return Quaternion.Identity;
+        }
+
+        float lenSq = q.LengthSquared();
+        if (!float.IsFinite(lenSq) || lenSq < QuaternionEpsilonSquared)
+        {
+            return Quaternion.Identity;
+        }
+
+        Quaternion unit = Quaternion.Normalize(q);
+        // Reflect across YZ plane (X -> -X): preserves pitch (X), negates yaw (Y) and roll (Z).
+        return Quaternion.Normalize(new Quaternion(unit.X, -unit.Y, -unit.Z, unit.W));
+    }
+
+    public static void MirrorBlendShapes(Span<float> weights)
+    {
+        if (weights.Length != BlendShapeNames.Count)
+        {
+            throw new ArgumentException($"Expected exactly {BlendShapeNames.Count} blendshape weights, got {weights.Length}.", nameof(weights));
+        }
+
+        for (int i = 0; i < LeftRightBlendShapePairs.Length; i++)
+        {
+            (BlendShapeId leftId, BlendShapeId rightId) = LeftRightBlendShapePairs[i];
+            int leftIdx = (int)leftId;
+            int rightIdx = (int)rightId;
+            (weights[leftIdx], weights[rightIdx]) = (weights[rightIdx], weights[leftIdx]);
+        }
     }
 
     private static float ApplyThresholdRemap(float value, float threshold)

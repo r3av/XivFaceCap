@@ -188,7 +188,7 @@ public sealed class MainWindow : Window
         {
             if (ImGui.BeginTabItem("Live", ImGuiTabItemFlags.None))
             {
-                DrawLiveTab(pipelineResult);
+                DrawLiveTab(actor, pipelineResult);
                 ImGui.EndTabItem();
             }
 
@@ -516,7 +516,7 @@ public sealed class MainWindow : Window
         }
     }
 
-    private void DrawLiveTab(TrackingPipelineResult? pipelineResult)
+    private void DrawLiveTab(ResolvedGposeActor? actor, TrackingPipelineResult? pipelineResult)
     {
         ImGui.Spacing();
 
@@ -525,6 +525,17 @@ public sealed class MainWindow : Window
         {
             _callbacks.SetLiveHookEnabled(liveHookEnabled);
         }
+
+        bool mirrorMode = _configuration.MirrorMode;
+        if (ImGui.Checkbox("Mirror Mode (Character mirrors you)", ref mirrorMode))
+        {
+            _configuration.MirrorMode = mirrorMode;
+            _configuration.MacroSettings = (_configuration.MacroSettings with { MirrorMode = mirrorMode }).Clamp();
+            _callbacks.SaveConfiguration();
+        }
+
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("When enabled, turning or winking behaves like looking into a mirror (pitch stays natural; yaw, roll, eye gaze, and left/right expressions mirror).");
 
         bool jawOnly = _callbacks.IsJawOnlyTestMode();
         if (ImGui.Checkbox("Jaw-Only Test Mode (j_f_ago)", ref jawOnly))
@@ -536,7 +547,7 @@ public sealed class MainWindow : Window
         UiHelpers.HelpMarker("Limits live pose writes to the jaw bone (j_f_ago) for safe incremental orientation and hook verification.");
 
         ImGui.Spacing();
-        DrawProfileSelectorRow();
+        DrawProfileSelectorRow(actor);
 
         ImGui.Spacing();
         ImGui.Separator();
@@ -563,9 +574,11 @@ public sealed class MainWindow : Window
         DrawHotkeysSection();
     }
 
-    private void DrawProfileSelectorRow()
+    private void DrawProfileSelectorRow(ResolvedGposeActor? actor)
     {
         IReadOnlyList<ProfileListEntry> profiles = _callbacks.GetAvailableProfiles();
+        ProfileListEntry? activeEntry = FindActiveProfileEntry(profiles, _configuration.ActiveProfileId);
+        bool hasLoadedExpressions = activeEntry is { EntryCount: > 0 };
 
         ImGui.AlignTextToFramePadding();
         ImGui.TextUnformatted("Profile:");
@@ -606,6 +619,77 @@ public sealed class MainWindow : Window
             _onboardingWizard.Reset();
             _forceWizard = true;
         }
+
+        AutoBootstrapStatus status = _skeletonScanner.BootstrapStatus;
+        bool isRunning = status.State == AutoBootstrapState.Running;
+
+        if (!hasLoadedExpressions)
+        {
+            ImGui.Spacing();
+            DrawWarningBanner(
+                "emptyProfileWarn",
+                "Active profile has 0 facial expression mappings. Head tracking still works, but mouth, jaw, blinking, and smiles require running \"Scan Face (5 sec)\" in GPose with GPose Motion Freeze (Spacebar) OFF.");
+        }
+
+        ImGui.Spacing();
+        string scanButtonLabel = hasLoadedExpressions ? "Re-scan Face (5 sec)" : "Scan Face (5 sec)";
+        ImGui.BeginDisabled(actor is null || isRunning);
+        if (ImGui.Button($"{scanButtonLabel}###liveScanFaceBtn", Vector2.Zero) && actor is not null)
+        {
+            _skeletonScanner.StartAutoBootstrap(actor);
+        }
+
+        ImGui.EndDisabled();
+        if (actor is null)
+        {
+            ImGui.SameLine();
+            UiHelpers.ColoredText(StatusColors.Muted, "Enter GPose and select a character to scan.");
+        }
+        else if (isRunning)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button("Cancel Scan###liveCancelScanBtn", Vector2.Zero))
+            {
+                _skeletonScanner.CancelAutoBootstrap();
+            }
+        }
+
+        if (status.State is AutoBootstrapState.Running or AutoBootstrapState.Completed)
+        {
+            float progress = status.TotalSteps > 0
+                ? Math.Clamp((float)status.CompletedSteps / status.TotalSteps, 0f, 1f)
+                : (status.State == AutoBootstrapState.Completed ? 1f : 0f);
+            string overlay = status.TotalSteps > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"{status.CompletedSteps} / {status.TotalSteps}")
+                : status.State.ToString();
+            ImGui.ProgressBar(progress, new Vector2(-1f, 0f), overlay);
+        }
+
+        if (status.State != AutoBootstrapState.Idle && !string.IsNullOrWhiteSpace(status.Message))
+        {
+            Vector4 color = status.State switch
+            {
+                AutoBootstrapState.Running => StatusColors.Listening,
+                AutoBootstrapState.Completed => StatusColors.Connected,
+                AutoBootstrapState.Failed => StatusColors.Error,
+                AutoBootstrapState.Cancelled => StatusColors.Warning,
+                _ => StatusColors.Muted,
+            };
+            UiHelpers.StatusPill(status.Message, color);
+        }
+    }
+
+    private static ProfileListEntry? FindActiveProfileEntry(IReadOnlyList<ProfileListEntry> profiles, string activeProfileId)
+    {
+        for (int i = 0; i < profiles.Count; i++)
+        {
+            if (string.Equals(profiles[i].Id, activeProfileId, StringComparison.OrdinalIgnoreCase))
+            {
+                return profiles[i];
+            }
+        }
+
+        return null;
     }
 
     private void DrawMacroSliders(TrackingPipelineResult? result)

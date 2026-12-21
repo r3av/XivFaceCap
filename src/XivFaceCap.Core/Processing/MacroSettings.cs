@@ -33,7 +33,8 @@ public sealed record MacroSettings(
     TrackingLostMode TrackingLostMode = TrackingLostMode.FadeToNeutral,
     int TrackingLostTimeoutMs = 500,
     float FadeToNeutralSeconds = 0.5f,
-    float NeutralDeadzone = 0.02f)
+    float NeutralDeadzone = 0.02f,
+    bool MirrorMode = false)
 {
     public static MacroSettings Default { get; } = new();
 
@@ -50,7 +51,8 @@ public sealed record MacroSettings(
             TrackingLostMode: Enum.IsDefined(TrackingLostMode) ? TrackingLostMode : Default.TrackingLostMode,
             TrackingLostTimeoutMs: Math.Clamp(TrackingLostTimeoutMs, 100, 5000),
             FadeToNeutralSeconds: ClampFinite(FadeToNeutralSeconds, 0.05f, 5.0f, Default.FadeToNeutralSeconds),
-            NeutralDeadzone: ClampFinite(NeutralDeadzone, 0.0f, 0.25f, Default.NeutralDeadzone));
+            NeutralDeadzone: ClampFinite(NeutralDeadzone, 0.0f, 0.25f, Default.NeutralDeadzone),
+            MirrorMode: MirrorMode);
     }
 
     private static float ClampFinite(float value, float min, float max, float fallback)

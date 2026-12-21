@@ -332,22 +332,89 @@ public sealed unsafe class PoseHookService : IDisposable
             }
 
             int totalApplied = 0;
-            for (int i = 0; i < partialCount; i++)
+            bool headAppliedOnRoot = false;
+            int headBoneIndexInRoot = -1;
+            hkArray<hkQsTransformf>* rootModelPose = null;
+
+            hkaPose* rootPose = skeleton->PartialSkeletons[0].GetHavokPose(0);
+            if (rootPose != null && rootPose->Skeleton != null)
             {
-                hkaPose* pose = skeleton->PartialSkeletons[i].GetHavokPose(0);
-                if (pose == null)
+                Dictionary<string, int>? rootBoneMap = GetOrBuildBoneIndexMap(rootPose->Skeleton);
+                if (hasHead && rootBoneMap is not null && rootBoneMap.TryGetValue(HeadBoneName, out int headIdx))
+                {
+                    headBoneIndexInRoot = headIdx;
+                    headAppliedOnRoot = true;
+                }
+
+                if (!hasModelDeltas)
+                {
+                    totalApplied += WriteFaceDeltasInternal(rootPose, snapshot.LocalDeltas);
+                }
+                else
+                {
+                    ReadOnlySpan<BoneDelta> rootCombined = BuildPartialPoseDeltas(rootPose, in snapshot, hasHead, hasLeftEye, hasRightEye);
+                    totalApplied += WriteFaceDeltasInternal(rootPose, rootCombined);
+                }
+
+                if (headAppliedOnRoot)
+                {
+                    rootModelPose = rootPose->ModelInSync != 0
+                        ? &rootPose->ModelPose
+                        : rootPose->GetSyncedPoseModelSpace();
+                    if (rootModelPose == null
+                        || rootModelPose->Data == null
+                        || rootModelPose->Length <= 0
+                        || rootModelPose->Length > MaxBonesPerPartialSkeleton)
+                    {
+                        rootModelPose = null;
+                    }
+                }
+            }
+
+            for (int i = 1; i < partialCount; i++)
+            {
+                PartialSkeleton* partial = &skeleton->PartialSkeletons[i];
+                hkaPose* pose = partial->GetHavokPose(0);
+                if (pose == null || pose->Skeleton == null)
                 {
                     continue;
                 }
 
-                if (!hasModelDeltas)
+                bool shouldReparentToHead = headAppliedOnRoot
+                    && rootPose != null
+                    && rootModelPose != null
+                    && IsHeadAttachedSingleRootPartial(partial, pose->Skeleton, rootPose->Skeleton, rootModelPose->Length, headBoneIndexInRoot);
+
+                if (shouldReparentToHead)
+                {
+                    // Build eye/face deltas before reparenting the partial root so eye rotations remain face-relative.
+                    ReadOnlySpan<BoneDelta> combined = hasLeftEye || hasRightEye
+                        ? BuildPartialPoseDeltas(pose, in snapshot, hasHead: false, hasLeftEye, hasRightEye)
+                        : snapshot.LocalDeltas;
+
+                    bool reparented = ReparentPartialRoot(pose, partial->ConnectedBoneIndex, &rootModelPose->Data[partial->ConnectedParentBoneIndex]);
+                    if (combined.Length > 0)
+                    {
+                        totalApplied += WriteFaceDeltasInternal(pose, combined);
+                    }
+                    else if (reparented)
+                    {
+                        pose->ModelInSync = 0;
+                        pose->SyncModelSpace();
+                    }
+
+                    continue;
+                }
+
+                bool applyHeadHere = !headAppliedOnRoot && hasHead;
+                if (!applyHeadHere && !hasLeftEye && !hasRightEye)
                 {
                     totalApplied += WriteFaceDeltasInternal(pose, snapshot.LocalDeltas);
                     continue;
                 }
 
-                ReadOnlySpan<BoneDelta> combined = BuildPartialPoseDeltas(pose, in snapshot, hasHead, hasLeftEye, hasRightEye);
-                totalApplied += WriteFaceDeltasInternal(pose, combined);
+                ReadOnlySpan<BoneDelta> fallbackCombined = BuildPartialPoseDeltas(pose, in snapshot, applyHeadHere, hasLeftEye, hasRightEye);
+                totalApplied += WriteFaceDeltasInternal(pose, fallbackCombined);
             }
 
             Volatile.Write(ref _lastAppliedBoneCount, totalApplied);
@@ -374,21 +441,45 @@ public sealed unsafe class PoseHookService : IDisposable
             return 0;
         }
 
-        hkArray<hkQsTransformf>* localPose = targetPose->LocalInSync != 0
-            ? &targetPose->LocalPose
-            : targetPose->GetSyncedPoseLocalSpace();
-        if (localPose == null || localPose->Data == null || localPose->Length <= 0 || localPose->Length > MaxBonesPerPartialSkeleton)
-        {
-            localPose = &targetPose->LocalPose;
-        }
-
-        if (localPose->Data == null || localPose->Length <= 0 || localPose->Length > MaxBonesPerPartialSkeleton)
+        int boneCount = targetPose->Skeleton->Bones.Length;
+        if (boneCount <= 0 || boneCount > MaxBonesPerPartialSkeleton)
         {
             return 0;
         }
 
-        int poseLength = localPose->Length;
+        bool hasAnyMatch = false;
+        for (int i = 0; i < deltas.Length; i++)
+        {
+            ref readonly BoneDelta probe = ref deltas[i];
+            if (!string.IsNullOrEmpty(probe.BoneName)
+                && boneMap.TryGetValue(probe.BoneName, out int probeIdx)
+                && (uint)probeIdx < (uint)boneCount)
+            {
+                hasAnyMatch = true;
+                break;
+            }
+        }
+
+        if (!hasAnyMatch)
+        {
+            return 0;
+        }
+
+        hkArray<hkQsTransformf>* localPose = TryAccessWritableLocalPoseArray(targetPose, boneCount);
+        bool usePerBoneAccessor = localPose == null && hkaPose.Addresses.AccessBoneLocalSpace.Value != nint.Zero;
+        if (localPose == null && !usePerBoneAccessor)
+        {
+            localPose = &targetPose->LocalPose;
+            if (localPose->Data == null || localPose->Length <= 0 || localPose->Length > MaxBonesPerPartialSkeleton)
+            {
+                return 0;
+            }
+
+            targetPose->LocalInSync = 1;
+        }
+
         int appliedCount = 0;
+        int poseLength = localPose != null ? localPose->Length : boneCount;
 
         for (int i = 0; i < deltas.Length; i++)
         {
@@ -403,7 +494,13 @@ public sealed unsafe class PoseHookService : IDisposable
                 continue;
             }
 
-            hkQsTransformf* transform = &localPose->Data[boneIndex];
+            hkQsTransformf* transform = localPose != null
+                ? &localPose->Data[boneIndex]
+                : targetPose->AccessBoneLocalSpace(boneIndex);
+            if (transform == null)
+            {
+                continue;
+            }
 
             Vector3 baseTrans = IsFinite(transform->Translation.X, transform->Translation.Y, transform->Translation.Z)
                 ? new Vector3(transform->Translation.X, transform->Translation.Y, transform->Translation.Z)
@@ -438,12 +535,125 @@ public sealed unsafe class PoseHookService : IDisposable
 
         if (appliedCount > 0)
         {
-            targetPose->LocalInSync = 1;
             targetPose->ModelInSync = 0;
             targetPose->SyncModelSpace();
         }
 
         return appliedCount;
+    }
+
+    private static hkArray<hkQsTransformf>* TryAccessWritableLocalPoseArray(hkaPose* targetPose, int expectedLength)
+    {
+        if (hkaPose.Addresses.AccessSyncedPoseLocalSpace.Value != nint.Zero)
+        {
+            hkArray<hkQsTransformf>* accessed = targetPose->AccessSyncedPoseLocalSpace();
+            if (accessed != null
+                && accessed->Data != null
+                && accessed->Length >= expectedLength
+                && accessed->Length <= MaxBonesPerPartialSkeleton)
+            {
+                return accessed;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsHeadAttachedSingleRootPartial(
+        PartialSkeleton* partial,
+        hkaSkeleton* childSkeleton,
+        hkaSkeleton* rootSkeleton,
+        int rootModelPoseLength,
+        int headBoneIndexInRoot)
+    {
+        if (partial == null || childSkeleton == null || rootSkeleton == null || headBoneIndexInRoot < 0)
+        {
+            return false;
+        }
+
+        int connectedBone = partial->ConnectedBoneIndex;
+        int connectedParent = partial->ConnectedParentBoneIndex;
+        if ((uint)connectedBone >= (uint)childSkeleton->Bones.Length
+            || (uint)connectedParent >= (uint)rootModelPoseLength
+            || childSkeleton->ParentIndices.Data == null
+            || childSkeleton->ParentIndices.Length != childSkeleton->Bones.Length
+            || rootSkeleton->ParentIndices.Data == null
+            || rootSkeleton->ParentIndices.Length <= connectedParent)
+        {
+            return false;
+        }
+
+        if (childSkeleton->ParentIndices.Data[connectedBone] != -1)
+        {
+            return false;
+        }
+
+        int cursor = connectedParent;
+        int hops = 0;
+        int rootLen = rootSkeleton->ParentIndices.Length;
+        while (cursor >= 0 && cursor < rootLen && hops < rootLen)
+        {
+            if (cursor == headBoneIndexInRoot)
+            {
+                return true;
+            }
+
+            cursor = rootSkeleton->ParentIndices.Data[cursor];
+            hops++;
+        }
+
+        return false;
+    }
+
+    private static bool ReparentPartialRoot(hkaPose* pose, int connectedBoneIndex, hkQsTransformf* parentModelTransform)
+    {
+        if (pose == null || pose->Skeleton == null || parentModelTransform == null)
+        {
+            return false;
+        }
+
+        int boneCount = pose->Skeleton->Bones.Length;
+        if ((uint)connectedBoneIndex >= (uint)boneCount || boneCount > MaxBonesPerPartialSkeleton)
+        {
+            return false;
+        }
+
+        hkQsTransformf* target = null;
+        hkArray<hkQsTransformf>* localPose = TryAccessWritableLocalPoseArray(pose, boneCount);
+        if (localPose != null)
+        {
+            target = &localPose->Data[connectedBoneIndex];
+        }
+        else if (hkaPose.Addresses.AccessBoneLocalSpace.Value != nint.Zero)
+        {
+            target = pose->AccessBoneLocalSpace(connectedBoneIndex);
+        }
+        else if (pose->LocalPose.Data != null && (uint)connectedBoneIndex < (uint)pose->LocalPose.Length)
+        {
+            target = &pose->LocalPose.Data[connectedBoneIndex];
+            pose->LocalInSync = 1;
+        }
+
+        if (target == null)
+        {
+            return false;
+        }
+
+        if (IsFinite(parentModelTransform->Translation.X, parentModelTransform->Translation.Y, parentModelTransform->Translation.Z))
+        {
+            target->Translation = parentModelTransform->Translation;
+        }
+
+        Quaternion parentRot = SanitizeQuaternion(
+            parentModelTransform->Rotation.X,
+            parentModelTransform->Rotation.Y,
+            parentModelTransform->Rotation.Z,
+            parentModelTransform->Rotation.W);
+        target->Rotation.X = parentRot.X;
+        target->Rotation.Y = parentRot.Y;
+        target->Rotation.Z = parentRot.Z;
+        target->Rotation.W = parentRot.W;
+        return true;
     }
 
     private Dictionary<string, int>? GetOrBuildBoneIndexMap(hkaSkeleton* hkaSkel)

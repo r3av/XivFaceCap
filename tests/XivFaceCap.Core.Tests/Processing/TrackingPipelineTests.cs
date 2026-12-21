@@ -161,4 +161,186 @@ public sealed class TrackingPipelineTests
         TrackingPipelineResult after = pipeline.Process(openFrame, t0, t0, 1f / 60f, 1.0f);
         Assert.Equal(0.45f, after.ConditionedFrame[BlendShapeId.JawOpen], 4);
     }
+
+    [Fact]
+    public void MacroSettings_Clamp_PreservesMirrorMode()
+    {
+        Assert.False(MacroSettings.Default.MirrorMode);
+        Assert.True((MacroSettings.Default with { MirrorMode = true }).Clamp().MirrorMode);
+        Assert.False((MacroSettings.Default with { MirrorMode = false }).Clamp().MirrorMode);
+    }
+
+    [Fact]
+    public void Process_MirrorModeOff_PassesThroughAsymmetricChannelsAndRotations()
+    {
+        var settings = new MacroSettings(
+            MouthOpenThreshold: 0f,
+            Smoothing: 0f,
+            NeutralDeadzone: 0f,
+            BlinkLinkMode: BlinkLinkMode.Off,
+            MirrorMode: false);
+
+        var pipeline = new TrackingPipeline(settings: settings);
+
+        float[] weights = new float[BlendShapeNames.Count];
+        weights[(int)BlendShapeId.EyeBlinkLeft] = 0.7f;
+        weights[(int)BlendShapeId.EyeBlinkRight] = 0.1f;
+        weights[(int)BlendShapeId.MouthSmileLeft] = 0.8f;
+        weights[(int)BlendShapeId.JawLeft] = 0.6f;
+
+        Quaternion head = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.4f);
+        Quaternion eyeL = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.2f);
+        Quaternion eyeR = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -0.3f);
+        long now = TimeSpan.TicksPerSecond * 10;
+        FaceTrackingFrame frame = FaceTrackingFrame.Create(weights, head, eyeL, eyeR, now, TrackingSourceKind.BrowserWebcam);
+
+        TrackingPipelineResult result = pipeline.Process(frame, now, now, 1f / 60f, 1.0f);
+
+        Assert.Equal(0.7f, result.ConditionedFrame[BlendShapeId.EyeBlinkLeft], 4);
+        Assert.Equal(0.1f, result.ConditionedFrame[BlendShapeId.EyeBlinkRight], 4);
+        Assert.Equal(0.8f, result.ConditionedFrame[BlendShapeId.MouthSmileLeft], 4);
+        Assert.Equal(0.0f, result.ConditionedFrame[BlendShapeId.MouthSmileRight], 4);
+        Assert.Equal(0.6f, result.ConditionedFrame[BlendShapeId.JawLeft], 4);
+        Assert.Equal(0.0f, result.ConditionedFrame[BlendShapeId.JawRight], 4);
+        Assert.True(MathF.Abs(Quaternion.Dot(result.ConditionedFrame.HeadRotation, head)) > 0.9999f);
+        Assert.True(MathF.Abs(Quaternion.Dot(result.ConditionedFrame.LeftEyeRotation, eyeL)) > 0.9999f);
+        Assert.True(MathF.Abs(Quaternion.Dot(result.ConditionedFrame.RightEyeRotation, eyeR)) > 0.9999f);
+        Assert.True(result.HeadYawDegrees > 0f);
+    }
+
+    [Fact]
+    public void Process_MirrorModeOn_MirrorsHeadEyesAndAllLeftRightBlendShapePairs()
+    {
+        var settings = new MacroSettings(
+            MouthOpenThreshold: 0f,
+            Smoothing: 0f,
+            NeutralDeadzone: 0f,
+            BlinkLinkMode: BlinkLinkMode.Off,
+            MirrorMode: true);
+
+        var pipeline = new TrackingPipeline(settings: settings);
+
+        (BlendShapeId Left, BlendShapeId Right)[] pairs =
+        [
+            (BlendShapeId.BrowDownLeft, BlendShapeId.BrowDownRight),
+            (BlendShapeId.BrowOuterUpLeft, BlendShapeId.BrowOuterUpRight),
+            (BlendShapeId.CheekSquintLeft, BlendShapeId.CheekSquintRight),
+            (BlendShapeId.EyeBlinkLeft, BlendShapeId.EyeBlinkRight),
+            (BlendShapeId.EyeLookDownLeft, BlendShapeId.EyeLookDownRight),
+            (BlendShapeId.EyeLookInLeft, BlendShapeId.EyeLookInRight),
+            (BlendShapeId.EyeLookOutLeft, BlendShapeId.EyeLookOutRight),
+            (BlendShapeId.EyeLookUpLeft, BlendShapeId.EyeLookUpRight),
+            (BlendShapeId.EyeSquintLeft, BlendShapeId.EyeSquintRight),
+            (BlendShapeId.EyeWideLeft, BlendShapeId.EyeWideRight),
+            (BlendShapeId.JawLeft, BlendShapeId.JawRight),
+            (BlendShapeId.MouthDimpleLeft, BlendShapeId.MouthDimpleRight),
+            (BlendShapeId.MouthFrownLeft, BlendShapeId.MouthFrownRight),
+            (BlendShapeId.MouthLeft, BlendShapeId.MouthRight),
+            (BlendShapeId.MouthLowerDownLeft, BlendShapeId.MouthLowerDownRight),
+            (BlendShapeId.MouthPressLeft, BlendShapeId.MouthPressRight),
+            (BlendShapeId.MouthSmileLeft, BlendShapeId.MouthSmileRight),
+            (BlendShapeId.MouthStretchLeft, BlendShapeId.MouthStretchRight),
+            (BlendShapeId.MouthUpperUpLeft, BlendShapeId.MouthUpperUpRight),
+            (BlendShapeId.NoseSneerLeft, BlendShapeId.NoseSneerRight),
+        ];
+
+        BlendShapeId[] midline =
+        [
+            BlendShapeId.BrowInnerUp,
+            BlendShapeId.CheekPuff,
+            BlendShapeId.JawForward,
+            BlendShapeId.JawOpen,
+            BlendShapeId.MouthClose,
+            BlendShapeId.MouthFunnel,
+            BlendShapeId.MouthPucker,
+            BlendShapeId.MouthRollLower,
+            BlendShapeId.MouthRollUpper,
+            BlendShapeId.MouthShrugLower,
+            BlendShapeId.MouthShrugUpper,
+            BlendShapeId.TongueOut,
+        ];
+
+        float[] weights = new float[BlendShapeNames.Count];
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            weights[(int)pairs[i].Left] = 0.2f + (i * 0.01f);
+            weights[(int)pairs[i].Right] = 0.7f - (i * 0.01f);
+        }
+
+        for (int i = 0; i < midline.Length; i++)
+        {
+            weights[(int)midline[i]] = 0.3f + (i * 0.02f);
+        }
+
+        Quaternion eyeL = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.25f);
+        Quaternion eyeR = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -0.35f);
+        Quaternion headYaw = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.5f);
+        long now = TimeSpan.TicksPerSecond * 10;
+        FaceTrackingFrame frame = FaceTrackingFrame.Create(weights, headYaw, eyeL, eyeR, now, TrackingSourceKind.BrowserWebcam);
+
+        TrackingPipelineResult result = pipeline.Process(frame, now, now, 1f / 60f, 1.0f);
+
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            Assert.Equal(weights[(int)pairs[i].Right], result.ConditionedFrame[pairs[i].Left], 4);
+            Assert.Equal(weights[(int)pairs[i].Left], result.ConditionedFrame[pairs[i].Right], 4);
+        }
+
+        for (int i = 0; i < midline.Length; i++)
+        {
+            Assert.Equal(weights[(int)midline[i]], result.ConditionedFrame[midline[i]], 4);
+        }
+
+        Quaternion expectedHead = Quaternion.CreateFromAxisAngle(Vector3.UnitY, -0.5f);
+        Quaternion expectedEyeL = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 0.35f);
+        Quaternion expectedEyeR = Quaternion.CreateFromAxisAngle(Vector3.UnitY, -0.25f);
+        Assert.True(MathF.Abs(Quaternion.Dot(result.ConditionedFrame.HeadRotation, expectedHead)) > 0.9999f);
+        Assert.True(MathF.Abs(Quaternion.Dot(result.ConditionedFrame.LeftEyeRotation, expectedEyeL)) > 0.9999f);
+        Assert.True(MathF.Abs(Quaternion.Dot(result.ConditionedFrame.RightEyeRotation, expectedEyeR)) > 0.9999f);
+        Assert.Equal(-EyeBlinkLinker.ExtractYawDegrees(headYaw), result.HeadYawDegrees, 2);
+    }
+
+    [Fact]
+    public void MirrorQuaternion_PreservesPitchAndNegatesYawAndRoll()
+    {
+        Quaternion pitch = Quaternion.CreateFromAxisAngle(Vector3.UnitX, 0.35f);
+        Quaternion yaw = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.45f);
+        Quaternion roll = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 0.55f);
+
+        Assert.True(MathF.Abs(Quaternion.Dot(TrackingPipeline.MirrorQuaternion(pitch), pitch)) > 0.9999f);
+        Assert.True(MathF.Abs(Quaternion.Dot(TrackingPipeline.MirrorQuaternion(yaw), Quaternion.CreateFromAxisAngle(Vector3.UnitY, -0.45f))) > 0.9999f);
+        Assert.True(MathF.Abs(Quaternion.Dot(TrackingPipeline.MirrorQuaternion(roll), Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -0.55f))) > 0.9999f);
+    }
+
+    [Fact]
+    public void Process_TogglingMirrorModeAfterCalibration_PreservesCalibrationBaseline()
+    {
+        var baseSettings = new MacroSettings(
+            MouthOpenThreshold: 0f,
+            Smoothing: 0f,
+            NeutralDeadzone: 0f,
+            BlinkLinkMode: BlinkLinkMode.Off,
+            MirrorMode: false);
+
+        var pipeline = new TrackingPipeline(settings: baseSettings);
+        pipeline.BeginCalibration(0.5);
+
+        float[] restWeights = new float[BlendShapeNames.Count];
+        restWeights[(int)BlendShapeId.MouthSmileLeft] = 0.2f;
+        long t0 = TimeSpan.TicksPerSecond;
+        FaceTrackingFrame restFrame = FaceTrackingFrame.Create(restWeights, Quaternion.Identity, Quaternion.Identity, Quaternion.Identity, t0, TrackingSourceKind.BrowserWebcam);
+
+        pipeline.Process(restFrame, t0, t0, 0.5f, 1.0f);
+
+        float[] activeWeights = new float[BlendShapeNames.Count];
+        activeWeights[(int)BlendShapeId.MouthSmileLeft] = 0.6f; // calibrated = 0.4
+        activeWeights[(int)BlendShapeId.MouthSmileRight] = 0.1f; // calibrated = 0.1
+        FaceTrackingFrame activeFrame = FaceTrackingFrame.Create(activeWeights, Quaternion.Identity, Quaternion.Identity, Quaternion.Identity, t0, TrackingSourceKind.BrowserWebcam);
+
+        pipeline.UpdateSettings(baseSettings with { MirrorMode = true });
+        TrackingPipelineResult mirrored = pipeline.Process(activeFrame, t0, t0, 1f / 60f, 1.0f);
+
+        Assert.Equal(0.1f, mirrored.ConditionedFrame[BlendShapeId.MouthSmileLeft], 4);
+        Assert.Equal(0.4f, mirrored.ConditionedFrame[BlendShapeId.MouthSmileRight], 4);
+    }
 }
