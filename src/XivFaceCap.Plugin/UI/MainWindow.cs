@@ -165,6 +165,7 @@ public sealed class MainWindow : Window
             MinimumSize = new Vector2(460f, 440f),
             MaximumSize = new Vector2(1920f, 1440f),
         };
+        RespectCloseHotkey = false;
     }
 
     public override void Draw()

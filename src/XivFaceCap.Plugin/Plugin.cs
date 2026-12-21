@@ -168,6 +168,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 HelpMessage = "Toggle the XivFaceCap window.",
             });
 
+            PluginInterface.UiBuilder.DisableGposeUiHide = true;
             PluginInterface.UiBuilder.Draw += _windowSystem.Draw;
             PluginInterface.UiBuilder.OpenMainUi += OnOpenUi;
             PluginInterface.UiBuilder.OpenConfigUi += OnOpenUi;
@@ -236,6 +237,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
         _uiRegistered = false;
         Framework.Update -= OnFrameworkUpdate;
+        PluginInterface.UiBuilder.DisableGposeUiHide = false;
         PluginInterface.UiBuilder.Draw -= _windowSystem.Draw;
         PluginInterface.UiBuilder.OpenMainUi -= OnOpenUi;
         PluginInterface.UiBuilder.OpenConfigUi -= OnOpenUi;
