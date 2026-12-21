@@ -1,0 +1,104 @@
+name: Publish Dalamud Custom Repository
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dalamud-repo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Hydrate Dalamud API 15 dev assemblies
+        run: |
+          mkdir -p "$HOME/.xlcore/dalamud/Hooks/dev"
+          curl -fsSL -o /tmp/dalamud-latest.zip "https://raw.githubusercontent.com/goatcorp/dalamud-distrib/main/latest.zip"
+          unzip -oq /tmp/dalamud-latest.zip -d "$HOME/.xlcore/dalamud/Hooks/dev"
+          rm -f /tmp/dalamud-latest.zip
+
+      - name: Restore, build Release, and test
+        run: |
+          dotnet restore XivFaceCap.sln
+          dotnet build XivFaceCap.sln -c Release --no-restore
+          dotnet test XivFaceCap.sln -c Release --no-build
+
+      - name: Verify packaged plugin zip
+        run: |
+          ZIP_PATH="src/XivFaceCap.Plugin/bin/x64/Release/XivFaceCap.Plugin/latest.zip"
+          test -f "$ZIP_PATH"
+          unzip -l "$ZIP_PATH"
+          for required in \
+            "XivFaceCap.Plugin.dll" \
+            "XivFaceCap.Core.dll" \
+            "XivFaceCap.Plugin.json" \
+            "Profiles/dawntrail_base_template.json" \
+            "web-tracker/index.html" \
+            "web-tracker/tracker.js"; do
+            unzip -l "$ZIP_PATH" | grep -Fq "$required" || { echo "Missing $required in $ZIP_PATH"; exit 1; }
+          done
+
+      - name: Upload latest.zip to rolling GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ZIP_PATH="src/XivFaceCap.Plugin/bin/x64/Release/XivFaceCap.Plugin/latest.zip"
+          MANIFEST_PATH="src/XivFaceCap.Plugin/bin/x64/Release/XivFaceCap.Plugin/XivFaceCap.Plugin.json"
+          VERSION="$(jq -r '.AssemblyVersion' "$MANIFEST_PATH")"
+          NOTES="Automated Dalamud API 15 build from commit \`${GITHUB_SHA::7}\` (v${VERSION})."
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "$ZIP_PATH" --clobber
+            gh release edit latest --title "XivFaceCap Latest (v${VERSION})" --notes "$NOTES"
+          else
+            gh release create latest "$ZIP_PATH" \
+              --title "XivFaceCap Latest (v${VERSION})" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA"
+          fi
+
+      - name: Generate pluginmaster.json and publish dist branch
+        run: |
+          MANIFEST_PATH="src/XivFaceCap.Plugin/bin/x64/Release/XivFaceCap.Plugin/XivFaceCap.Plugin.json"
+          DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/download/latest/latest.zip"
+          NOW_EPOCH="$(date +%s)"
+
+          mkdir -p /tmp/dalamud-dist
+          jq --arg url "$DOWNLOAD_URL" --argjson ts "$NOW_EPOCH" '
+            [
+              . + {
+                "IsHide": false,
+                "IsTestingExclusive": false,
+                "DownloadCount": 0,
+                "LastUpdate": $ts,
+                "DownloadLinkInstall": $url,
+                "DownloadLinkUpdate": $url,
+                "DownloadLinkTesting": $url
+              }
+            ]
+          ' "$MANIFEST_PATH" > /tmp/dalamud-dist/pluginmaster.json
+
+          cat /tmp/dalamud-dist/pluginmaster.json
+
+          git -C /tmp/dalamud-dist init -b dist
+          git -C /tmp/dalamud-dist config user.name "github-actions[bot]"
+          git -C /tmp/dalamud-dist config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C /tmp/dalamud-dist add pluginmaster.json
+          git -C /tmp/dalamud-dist commit -m "chore(dist): publish pluginmaster.json for ${GITHUB_SHA::7}"
+          git -C /tmp/dalamud-dist remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git -C /tmp/dalamud-dist push --force origin dist
