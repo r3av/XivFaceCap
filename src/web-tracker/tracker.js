@@ -96,6 +96,7 @@ const ui = {
   wsUrlInput: document.getElementById("wsUrlInput"),
   startBtn: document.getElementById("startBtn"),
   stopBtn: document.getElementById("stopBtn"),
+  popOutBtn: document.getElementById("popOutBtn"),
   video: document.getElementById("cameraVideo"),
   headQuatReadout: document.getElementById("headQuatReadout"),
   packetStats: document.getElementById("packetStats"),
@@ -114,6 +115,8 @@ const state = {
   reconnectAttempt: 0,
   reconnectTimerId: null,
   rafId: null,
+  bgWorker: null,
+  bgWorkerUrl: null,
   lastVideoCurrentTime: -1,
   lastVideoTimestampMs: 0,
   fpsFrameCount: 0,
@@ -779,7 +782,68 @@ function stopRafLoop() {
   }
 }
 
-function detectionLoop() {
+function startBackgroundWorker() {
+  if (state.bgWorker) {
+    return;
+  }
+  try {
+    const workerCode = "let t=setInterval(()=>postMessage(0),33);onmessage=()=>{clearInterval(t);};";
+    const blob = new Blob([workerCode], { type: "application/javascript" });
+    const url = URL.createObjectURL(blob);
+    const worker = new Worker(url);
+    worker.onmessage = () => {
+      if (!state.isTracking) {
+        stopBackgroundWorker();
+        return;
+      }
+      processVideoFrame(true);
+    };
+    state.bgWorker = worker;
+    state.bgWorkerUrl = url;
+  } catch (err) {
+    console.warn("Unable to start background Web Worker timer:", err);
+  }
+}
+
+function stopBackgroundWorker() {
+  if (state.bgWorker) {
+    try {
+      state.bgWorker.postMessage(0);
+      state.bgWorker.terminate();
+    } catch {
+      // Ignore worker shutdown errors.
+    }
+    state.bgWorker = null;
+  }
+  if (state.bgWorkerUrl) {
+    try {
+      URL.revokeObjectURL(state.bgWorkerUrl);
+    } catch {
+      // Ignore revoke errors.
+    }
+    state.bgWorkerUrl = null;
+  }
+}
+
+function updateLoopMode() {
+  if (!state.isTracking) {
+    stopRafLoop();
+    stopBackgroundWorker();
+    return;
+  }
+
+  if (document.hidden) {
+    stopRafLoop();
+    startBackgroundWorker();
+  } else {
+    stopBackgroundWorker();
+    if (state.rafId === null) {
+      state.rafId = window.requestAnimationFrame(detectionLoop);
+    }
+  }
+}
+
+function processVideoFrame(allowDuplicateVideoTime) {
   if (!state.isTracking) {
     return;
   }
@@ -788,45 +852,64 @@ function detectionLoop() {
   const landmarker = state.faceLandmarker;
 
   if (
-    landmarker &&
-    video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
-    video.videoWidth > 0 &&
-    video.videoHeight > 0 &&
-    video.currentTime !== state.lastVideoCurrentTime
+    !landmarker ||
+    video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+    video.videoWidth <= 0 ||
+    video.videoHeight <= 0
   ) {
-    state.lastVideoCurrentTime = video.currentTime;
-
-    // Strictly monotonic integer millisecond timestamp for MediaPipe detectForVideo.
-    const rawNow = Math.trunc(performance.now());
-    const timestampMs = rawNow > state.lastVideoTimestampMs ? rawNow : state.lastVideoTimestampMs + 1;
-    state.lastVideoTimestampMs = timestampMs;
-
-    try {
-      const result = landmarker.detectForVideo(video, timestampMs);
-      updateFps(performance.now());
-
-      const faceBlendShapes = result && result.faceBlendshapes && result.faceBlendshapes[0];
-      const faceMatrix =
-        result && result.facialTransformationMatrixes && result.facialTransformationMatrixes[0];
-
-      if (faceBlendShapes && Array.isArray(faceBlendShapes.categories) && faceBlendShapes.categories.length > 0) {
-        const bs = extractBlendShapes(faceBlendShapes.categories);
-        const headQuat = faceMatrix && faceMatrix.data
-          ? matrix4x4ColumnMajorToQuaternion(faceMatrix.data)
-          : [0, 0, 0, 1];
-
-        sendTrackingFrame(bs, headQuat);
-        updateLiveReadout(true, bs, headQuat, timestampMs);
-      } else {
-        updateLiveReadout(false, null, IDENTITY_QUAT, timestampMs);
-      }
-    } catch (err) {
-      console.error("FaceLandmarker inference error:", err);
-      showBanner(`Tracking inference error: ${err instanceof Error ? err.message : String(err)}`, "error");
-    }
+    return;
   }
 
-  state.rafId = window.requestAnimationFrame(detectionLoop);
+  if (!allowDuplicateVideoTime && video.currentTime === state.lastVideoCurrentTime) {
+    return;
+  }
+  state.lastVideoCurrentTime = video.currentTime;
+
+  // Strictly monotonic integer millisecond timestamp for MediaPipe detectForVideo.
+  const rawNow = Math.trunc(performance.now());
+  const timestampMs = rawNow > state.lastVideoTimestampMs ? rawNow : state.lastVideoTimestampMs + 1;
+  state.lastVideoTimestampMs = timestampMs;
+
+  try {
+    const result = landmarker.detectForVideo(video, timestampMs);
+    updateFps(performance.now());
+
+    const faceBlendShapes = result && result.faceBlendshapes && result.faceBlendshapes[0];
+    const faceMatrix =
+      result && result.facialTransformationMatrixes && result.facialTransformationMatrixes[0];
+
+    if (faceBlendShapes && Array.isArray(faceBlendShapes.categories) && faceBlendShapes.categories.length > 0) {
+      const bs = extractBlendShapes(faceBlendShapes.categories);
+      const headQuat = faceMatrix && faceMatrix.data
+        ? matrix4x4ColumnMajorToQuaternion(faceMatrix.data)
+        : [0, 0, 0, 1];
+
+      sendTrackingFrame(bs, headQuat);
+      updateLiveReadout(true, bs, headQuat, timestampMs);
+    } else {
+      updateLiveReadout(false, null, IDENTITY_QUAT, timestampMs);
+    }
+  } catch (err) {
+    console.error("FaceLandmarker inference error:", err);
+    showBanner(`Tracking inference error: ${err instanceof Error ? err.message : String(err)}`, "error");
+  }
+}
+
+function detectionLoop() {
+  state.rafId = null;
+  if (!state.isTracking) {
+    return;
+  }
+
+  if (document.hidden) {
+    startBackgroundWorker();
+    return;
+  }
+
+  processVideoFrame(false);
+  if (state.isTracking && !document.hidden) {
+    state.rafId = window.requestAnimationFrame(detectionLoop);
+  }
 }
 
 function updateButtons() {
@@ -927,14 +1010,14 @@ async function startTracking() {
   }
 
   connectWebSocket();
-  stopRafLoop();
-  state.rafId = window.requestAnimationFrame(detectionLoop);
+  updateLoopMode();
 }
 
 function stopTracking() {
   state.activeRunToken += 1;
   state.isTracking = false;
   stopRafLoop();
+  stopBackgroundWorker();
   closeWebSocket();
   stopCameraStream();
   setPill(ui.wsPill, ui.wsStatus, "Disconnected", "idle");
@@ -956,6 +1039,7 @@ async function handleCameraChange() {
   const token = ++state.activeRunToken;
   const newDeviceId = ui.cameraSelect.value;
   stopRafLoop();
+  stopBackgroundWorker();
   stopCameraStream();
 
   let stream;
@@ -998,7 +1082,7 @@ async function handleCameraChange() {
 
   setPill(ui.camPill, ui.camStatus, "Active", "ok");
   state.lastVideoCurrentTime = -1;
-  state.rafId = window.requestAnimationFrame(detectionLoop);
+  updateLoopMode();
 }
 
 function init() {
@@ -1033,6 +1117,28 @@ function init() {
   ui.stopBtn.addEventListener("click", () => {
     clearBanner();
     stopTracking();
+  });
+
+  ui.popOutBtn.addEventListener("click", () => {
+    const popup = window.open(
+      window.location.href,
+      "xivfacecap_web_tracker",
+      "width=460,height=680,popup=yes"
+    );
+    if (popup) {
+      if (state.isTracking) {
+        clearBanner();
+        stopTracking();
+      }
+      showBanner("Opened tracker in a dedicated window. Leave the pop-out unminimized behind FFXIV for full 60 FPS.", "info");
+      popup.focus();
+    } else {
+      showBanner("Popup was blocked by your browser. Allow popups for 127.0.0.1 and try again.", "warn");
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    updateLoopMode();
   });
 
   if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === "function") {

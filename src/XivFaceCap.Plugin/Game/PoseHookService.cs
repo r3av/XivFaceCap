@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Event;
@@ -30,6 +31,11 @@ public sealed unsafe class PoseHookService : IDisposable
     private const float MinQuaternionLengthSquared = 1e-12f;
     private const float NonIdentityVectorLengthSquared = 1e-8f;
 
+    private static readonly ActivePoseSnapshot EmptySnapshot = new([], Quaternion.Identity, Quaternion.Identity, Quaternion.Identity);
+
+    [ThreadStatic]
+    private static List<BoneDelta>? t_hookScratchDeltas;
+
     private readonly IGameInteropProvider _gameInteropProvider;
     private readonly IPluginLog _log;
     private readonly Lock _cacheLock = new();
@@ -37,7 +43,7 @@ public sealed unsafe class PoseHookService : IDisposable
     private readonly List<BoneDelta> _scratchDeltas = [];
 
     private Hook<FinishAnimationDelegate>? _finishAnimationHook;
-    private BoneDelta[] _activeDeltas = [];
+    private ActivePoseSnapshot _activeSnapshot = EmptySnapshot;
     private nint _targetCharacterBaseAddress;
     private bool _isEnabled;
     private bool _jawOnlyTestMode;
@@ -163,6 +169,10 @@ public sealed unsafe class PoseHookService : IDisposable
 
         _scratchDeltas.Clear();
 
+        Quaternion modelHead = Quaternion.Identity;
+        Quaternion modelLeftEye = Quaternion.Identity;
+        Quaternion modelRightEye = Quaternion.Identity;
+
         if (JawOnlyTestMode)
         {
             if (liveDeltas is not null)
@@ -191,13 +201,13 @@ public sealed unsafe class PoseHookService : IDisposable
                 }
             }
 
-            ComposeRotationIfNonIdentity(_scratchDeltas, HeadBoneName, headRotation);
-            ComposeRotationIfNonIdentity(_scratchDeltas, LeftEyeBoneName, leftEyeRotation);
-            ComposeRotationIfNonIdentity(_scratchDeltas, RightEyeBoneName, rightEyeRotation);
+            modelHead = SanitizeQuaternion(headRotation);
+            modelLeftEye = SanitizeQuaternion(leftEyeRotation);
+            modelRightEye = SanitizeQuaternion(rightEyeRotation);
         }
 
-        BoneDelta[] snapshot = _scratchDeltas.Count == 0 ? [] : _scratchDeltas.ToArray();
-        Volatile.Write(ref _activeDeltas, snapshot);
+        BoneDelta[] localDeltas = _scratchDeltas.Count == 0 ? [] : _scratchDeltas.ToArray();
+        Volatile.Write(ref _activeSnapshot, new ActivePoseSnapshot(localDeltas, modelHead, modelLeftEye, modelRightEye));
     }
 
     public void SetPoseLocked(bool locked)
@@ -220,7 +230,7 @@ public sealed unsafe class PoseHookService : IDisposable
 
     public IReadOnlyList<BoneDelta> GetActiveDeltasSnapshot()
     {
-        return Volatile.Read(ref _activeDeltas);
+        return Volatile.Read(ref _activeSnapshot).LocalDeltas;
     }
 
     public void WriteFaceDeltas(hkaPose* targetPose, ReadOnlySpan<BoneDelta> deltas)
@@ -247,7 +257,7 @@ public sealed unsafe class PoseHookService : IDisposable
         Volatile.Write(ref _targetCharacterBaseAddress, nint.Zero);
         Volatile.Write(ref _isGposeLookAtCameraActive, false);
         Volatile.Write(ref _lastAppliedBoneCount, 0);
-        Volatile.Write(ref _activeDeltas, []);
+        Volatile.Write(ref _activeSnapshot, EmptySnapshot);
 
         Hook<FinishAnimationDelegate>? hook = Volatile.Read(ref _finishAnimationHook);
         if (hook is not null)
@@ -302,8 +312,13 @@ public sealed unsafe class PoseHookService : IDisposable
                 return;
             }
 
-            BoneDelta[] activeDeltas = Volatile.Read(ref _activeDeltas);
-            if (activeDeltas.Length == 0)
+            ActivePoseSnapshot snapshot = Volatile.Read(ref _activeSnapshot);
+            bool hasHead = IsNonIdentity(snapshot.HeadRotationModelSpace);
+            bool hasLeftEye = IsNonIdentity(snapshot.LeftEyeRotationModelSpace);
+            bool hasRightEye = IsNonIdentity(snapshot.RightEyeRotationModelSpace);
+            bool hasModelDeltas = hasHead || hasLeftEye || hasRightEye;
+
+            if (snapshot.LocalDeltas.Length == 0 && !hasModelDeltas)
             {
                 Volatile.Write(ref _lastAppliedBoneCount, 0);
                 return;
@@ -325,7 +340,14 @@ public sealed unsafe class PoseHookService : IDisposable
                     continue;
                 }
 
-                totalApplied += WriteFaceDeltasInternal(pose, activeDeltas);
+                if (!hasModelDeltas)
+                {
+                    totalApplied += WriteFaceDeltasInternal(pose, snapshot.LocalDeltas);
+                    continue;
+                }
+
+                ReadOnlySpan<BoneDelta> combined = BuildPartialPoseDeltas(pose, in snapshot, hasHead, hasLeftEye, hasRightEye);
+                totalApplied += WriteFaceDeltasInternal(pose, combined);
             }
 
             Volatile.Write(ref _lastAppliedBoneCount, totalApplied);
@@ -593,5 +615,88 @@ public sealed unsafe class PoseHookService : IDisposable
         return float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z) && float.IsFinite(w);
     }
 
+    private ReadOnlySpan<BoneDelta> BuildPartialPoseDeltas(
+        hkaPose* targetPose,
+        in ActivePoseSnapshot snapshot,
+        bool hasHead,
+        bool hasLeftEye,
+        bool hasRightEye)
+    {
+        List<BoneDelta> combined = t_hookScratchDeltas ??= [];
+        combined.Clear();
+        combined.AddRange(snapshot.LocalDeltas);
+
+        if (targetPose == null || targetPose->Skeleton == null)
+        {
+            return CollectionsMarshal.AsSpan(combined);
+        }
+
+        Dictionary<string, int>? boneMap = GetOrBuildBoneIndexMap(targetPose->Skeleton);
+        if (boneMap is null || boneMap.Count == 0)
+        {
+            return CollectionsMarshal.AsSpan(combined);
+        }
+
+        hkArray<hkQsTransformf>* modelPose = targetPose->ModelInSync != 0
+            ? &targetPose->ModelPose
+            : targetPose->GetSyncedPoseModelSpace();
+        if (modelPose == null || modelPose->Data == null || modelPose->Length <= 0 || modelPose->Length > MaxBonesPerPartialSkeleton)
+        {
+            modelPose = &targetPose->ModelPose;
+        }
+
+        if (modelPose->Data == null || modelPose->Length <= 0 || modelPose->Length > MaxBonesPerPartialSkeleton)
+        {
+            return CollectionsMarshal.AsSpan(combined);
+        }
+
+        if (hasHead)
+        {
+            AppendModelSpaceRotation(combined, boneMap, modelPose, HeadBoneName, snapshot.HeadRotationModelSpace);
+        }
+
+        if (hasLeftEye)
+        {
+            AppendModelSpaceRotation(combined, boneMap, modelPose, LeftEyeBoneName, snapshot.LeftEyeRotationModelSpace);
+        }
+
+        if (hasRightEye)
+        {
+            AppendModelSpaceRotation(combined, boneMap, modelPose, RightEyeBoneName, snapshot.RightEyeRotationModelSpace);
+        }
+
+        return CollectionsMarshal.AsSpan(combined);
+    }
+
+    private static void AppendModelSpaceRotation(
+        List<BoneDelta> combined,
+        Dictionary<string, int> boneMap,
+        hkArray<hkQsTransformf>* modelPose,
+        string boneName,
+        Quaternion modelDelta)
+    {
+        if (!boneMap.TryGetValue(boneName, out int boneIndex) || (uint)boneIndex >= (uint)modelPose->Length)
+        {
+            return;
+        }
+
+        hkQsTransformf* modelTransform = &modelPose->Data[boneIndex];
+        Quaternion qModel = SanitizeQuaternion(
+            modelTransform->Rotation.X,
+            modelTransform->Rotation.Y,
+            modelTransform->Rotation.Z,
+            modelTransform->Rotation.W);
+
+        // Q'_model = modelDelta * Q_model  =>  q'_local = q_local * (Q_model^-1 * modelDelta * Q_model)
+        Quaternion deltaLocal = SanitizeQuaternion(Quaternion.Inverse(qModel) * modelDelta * qModel);
+        ComposeRotationIfNonIdentity(combined, boneName, deltaLocal);
+    }
+
     private readonly record struct SkeletonCacheKey(nint SkeletonAddress, int BoneCount);
+
+    private sealed record ActivePoseSnapshot(
+        BoneDelta[] LocalDeltas,
+        Quaternion HeadRotationModelSpace,
+        Quaternion LeftEyeRotationModelSpace,
+        Quaternion RightEyeRotationModelSpace);
 }

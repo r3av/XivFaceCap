@@ -20,7 +20,7 @@ public sealed class OnboardingWizard
     private const int MaxPort = 65535;
     private const int StepCount = 3;
 
-    private static readonly string[] StepLabels = ["1. Pick Source", "2. Race / Profile", "3. Calibrate"];
+    private static readonly string[] StepLabels = ["1. Pick Source", "2. Teach Face", "3. Calibrate"];
 
     private readonly Configuration _configuration;
     private readonly GposeActorService _gposeActorService;
@@ -258,6 +258,15 @@ public sealed class OnboardingWizard
         ResolvedGposeActor? actor = _gposeActorService.GetTargetActor();
         SkeletonScanSnapshot? snapshot = _skeletonScanner.LastSnapshot;
 
+        ImGui.TextUnformatted("Teach XivFaceCap Your Character's Face");
+        ImGui.Spacing();
+        ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
+        ImGui.TextWrapped(
+            "FFXIV characters use race- and head-specific facial bones instead of Apple ARKit sliders. " +
+            "This 5-second scan briefly cycles built-in expressions (smile, blink, frown, open mouth) in GPose so XivFaceCap can learn your character's face automatically.");
+        ImGui.PopStyleColor();
+        ImGui.Spacing();
+
         UiHelpers.StatusPill(
             isGPosing ? "In GPose" : "Not in GPose",
             isGPosing ? StatusColors.Connected : StatusColors.Muted);
@@ -268,7 +277,7 @@ public sealed class OnboardingWizard
         {
             UiHelpers.ColoredText(
                 StatusColors.Warning,
-                "Enter GPose and target your character to detect race/head metadata and run the 5-second auto-bootstrap profiler.");
+                "Enter GPose and select your character, then click \"Scan My Character's Face (5 sec)\" below.");
         }
         else
         {
@@ -277,7 +286,7 @@ public sealed class OnboardingWizard
                 ? snapshot.Actor.HeadScale
                 : meta.HeadScale;
 
-            ImGui.TextUnformatted($"Target Actor: {actor.Name}");
+            ImGui.TextUnformatted($"Target Character: {actor.Name}");
             UiHelpers.ColoredText(
                 StatusColors.Muted,
                 string.Create(
@@ -286,27 +295,38 @@ public sealed class OnboardingWizard
         }
 
         ImGui.Spacing();
-        DrawBestProfileMatchSection(actor);
+        bool hasSavedScan = DrawBestProfileMatchSection(actor);
 
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
 
-        DrawAutoBootstrapSection(actor);
+        DrawAutoBootstrapSection(actor, hasSavedScan);
     }
 
-    private void DrawBestProfileMatchSection(ResolvedGposeActor? actor)
+    private bool DrawBestProfileMatchSection(ResolvedGposeActor? actor)
     {
-        ImGui.TextUnformatted("Matched Rig Profile");
         IReadOnlyList<ProfileListEntry> profiles = _callbacks.GetAvailableProfiles();
-        if (profiles.Count == 0)
+        var savedScans = new List<ProfileListEntry>(profiles.Count);
+        for (int i = 0; i < profiles.Count; i++)
         {
-            UiHelpers.ColoredText(StatusColors.Muted, "No profiles found yet. Use the 5s Auto-Bootstrap Profiler below to generate one.");
-            return;
+            if (profiles[i].EntryCount > 0)
+            {
+                savedScans.Add(profiles[i]);
+            }
         }
 
-        (ProfileListEntry best, string matchLabel, Vector4 matchColor) = FindBestProfileMatch(profiles, actor?.Metadata);
+        if (savedScans.Count == 0)
+        {
+            UiHelpers.ColoredText(
+                StatusColors.Warning,
+                "No saved face scan yet. Without one, only head movement works — blinks, mouth, and smiles need the 5-second scan below.");
+            return false;
+        }
 
+        (ProfileListEntry best, string matchLabel, Vector4 matchColor) = FindBestProfileMatch(savedScans, actor?.Metadata);
+
+        ImGui.TextUnformatted("Saved face scan found");
         ImGui.TextUnformatted($"{best.Name} ({best.Id})");
         ImGui.SameLine();
         UiHelpers.StatusPill(matchLabel, matchColor);
@@ -314,31 +334,31 @@ public sealed class OnboardingWizard
             StatusColors.Muted,
             string.Create(
                 CultureInfo.InvariantCulture,
-                $"Race {best.RaceId} / Tribe {best.TribeId} / Sex {best.Gender} / Head {best.HeadId} · {best.EntryCount} blendshape mappings"));
+                $"Race {best.RaceId} / Tribe {best.TribeId} / Sex {best.Gender} / Head {best.HeadId} · {best.EntryCount} bone mappings"));
 
-        if (ImGui.Button("Use Matched Profile", Vector2.Zero))
+        if (ImGui.Button("Use Saved Face Scan", Vector2.Zero))
         {
             _configuration.ActiveProfileId = best.Id;
             _callbacks.SelectProfileById(best.Id);
             _callbacks.SaveConfiguration();
             _profileError = string.Empty;
-            _profileNotice = $"Selected profile '{best.Name}'.";
+            _profileNotice = $"Selected saved face scan '{best.Name}'.";
         }
+
+        return true;
     }
 
-    private void DrawAutoBootstrapSection(ResolvedGposeActor? actor)
+    private void DrawAutoBootstrapSection(ResolvedGposeActor? actor, bool hasSavedScan)
     {
         AutoBootstrapStatus status = _skeletonScanner.BootstrapStatus;
         bool isRunning = status.State == AutoBootstrapState.Running;
 
-        ImGui.TextUnformatted("5-Second Auto-Bootstrap Profiler");
-        ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
-        ImGui.TextWrapped("Samples built-in FFXIV facial expressions relative to neutral, then exports, reloads, and selects the generated profile automatically.");
-        ImGui.PopStyleColor();
-        ImGui.Spacing();
+        string buttonLabel = hasSavedScan
+            ? "Re-scan Face (5 sec)"
+            : "Scan My Character's Face (5 sec)";
 
         ImGui.BeginDisabled(actor is null || isRunning);
-        if (ImGui.Button("Run 5s Auto-Bootstrap Profiler", Vector2.Zero) && actor is not null)
+        if (ImGui.Button(buttonLabel, Vector2.Zero) && actor is not null)
         {
             _profileNotice = string.Empty;
             _profileError = string.Empty;
@@ -349,7 +369,7 @@ public sealed class OnboardingWizard
             }
             catch (Exception ex)
             {
-                _profileError = $"Failed to start auto-bootstrap: {ex.Message}";
+                _profileError = $"Failed to start face scan: {ex.Message}";
             }
         }
 
@@ -514,12 +534,12 @@ public sealed class OnboardingWizard
             _profileError = string.Empty;
             _profileNotice = string.Create(
                 CultureInfo.InvariantCulture,
-                $"Auto-saved and selected profile '{profile.Id}' ({profile.Entries.Count} blendshapes).");
+                $"Saved and selected your face scan '{profile.Id}' ({profile.Entries.Count} expressions).");
         }
         catch (Exception ex)
         {
             _profileNotice = string.Empty;
-            _profileError = $"Auto-export failed: {ex.Message}";
+            _profileError = $"Failed to save face scan: {ex.Message}";
         }
     }
 
