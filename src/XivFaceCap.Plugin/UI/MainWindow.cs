@@ -679,18 +679,18 @@ public sealed class MainWindow : Window
             ImGui.Spacing();
             DrawWarningBanner(
                 "legacyProfileWarn",
-                "Active profile contains legacy non-facial bones (e.g., head/neck). XivFaceCap is ignoring them automatically for safety, but please click \"Re-scan Face (5 sec)\" in GPose for clean bone matching.");
+                "Active profile contains legacy non-facial bones (e.g., head/neck). XivFaceCap is ignoring them automatically for safety, but please click \"Re-scan Face (7 sec)\" in GPose for clean bone matching.");
         }
         else if (!hasLoadedExpressions)
         {
             ImGui.Spacing();
             DrawWarningBanner(
                 "emptyProfileWarn",
-                "Active profile has 0 facial expression mappings. Head tracking still works, but mouth, jaw, blinking, and smiles require running \"Scan Face (5 sec)\" in GPose with GPose Motion Freeze (Spacebar) OFF.");
+                "Active profile has 0 facial expression mappings. Head tracking still works, but mouth, jaw, blinking, and smiles require running \"Scan Face (7 sec)\" in GPose with GPose Motion Freeze (Spacebar) OFF.");
         }
 
         ImGui.Spacing();
-        string scanButtonLabel = hasLoadedExpressions ? "Re-scan Face (5 sec)" : "Scan Face (5 sec)";
+        string scanButtonLabel = hasLoadedExpressions ? "Re-scan Face (7 sec)" : "Scan Face (7 sec)";
         ImGui.BeginDisabled(actor is null || isRunning);
         if (ImGui.Button($"{scanButtonLabel}###liveScanFaceBtn", Vector2.Zero) && actor is not null)
         {

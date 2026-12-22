@@ -32,6 +32,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private TrackingPipeline? _trackingPipeline;
     private IFaceTrackingSource? _activeSource;
     private TrackingPipelineResult? _latestPipelineResult;
+    private RigPoseProfile? _activeProfile;
     private RigPoseProfile? _lastAutoActivatedProfile;
     private bool _activeProfileNeedsRescan;
     private NetworkDiagnostics? _networkDiagnostics;
@@ -150,6 +151,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
         ReloadProfiles();
         RigPoseProfile? initialProfile = TryLoadActiveProfile(_profilesDirectory, Configuration.ActiveProfileId);
+        Volatile.Write(ref _activeProfile, initialProfile);
         Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(initialProfile));
         _trackingPipeline = new TrackingPipeline(initialProfile, Configuration.MacroSettings);
 
@@ -165,7 +167,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
             OnProfileExported,
             GetLatestPipelineResult,
             () => _poseHookService?.ActiveHookStage ?? "Unavailable",
-            () => _poseHookService?.LastAppliedBoneCount ?? 0);
+            () => _poseHookService?.LastAppliedBoneCount ?? 0,
+            () => Volatile.Read(ref _activeProfile),
+            () => _poseHookService?.GetActiveDeltasSnapshot() ?? []);
 
         var callbacks = new MainWindowCallbacks(
             SaveConfiguration: SaveConfiguration,
@@ -325,6 +329,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             && !ReferenceEquals(generated, _lastAutoActivatedProfile))
         {
             _lastAutoActivatedProfile = generated;
+            Volatile.Write(ref _activeProfile, generated);
             Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(generated));
             _trackingPipeline.SetProfile(generated);
             _ = PersistGeneratedProfileAsync(generated);
@@ -681,6 +686,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return;
         }
 
+        Volatile.Write(ref _activeProfile, loaded);
         Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(loaded));
         _trackingPipeline?.SetProfile(loaded);
         Configuration.ActiveProfileId = loaded.Id;
@@ -690,6 +696,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private void OnProfileExported(RigPoseProfile profile)
     {
         ReloadProfiles();
+        Volatile.Write(ref _activeProfile, profile);
         Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(profile));
         _trackingPipeline?.SetProfile(profile);
         Configuration.ActiveProfileId = profile.Id;

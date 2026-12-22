@@ -536,6 +536,10 @@ public sealed unsafe class PoseHookService : IDisposable
                 if (reparented)
                 {
                     pose->SyncModelSpace();
+                    if (hkaPose.Addresses.SyncLocalSpace.Value != nint.Zero)
+                    {
+                        pose->SyncLocalSpace();
+                    }
                 }
             }
 

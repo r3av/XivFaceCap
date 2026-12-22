@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Numerics;
+using System.Text;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -39,6 +41,47 @@ public sealed record AutoBootstrapStatus(
     RigPoseProfile? GeneratedProfile);
 
 /// <summary>
+/// Per-step diagnostic summary captured during auto-bootstrap face profiling.
+/// </summary>
+public sealed record BootstrapStepDiagnostic(
+    string StepKey,
+    string Label,
+    ushort TimelineId,
+    string ResolvedKey,
+    bool IsLipsOverride,
+    int CapturedFacialBoneCount,
+    int MovedBoneCount,
+    float MaxAngleDegrees,
+    float MaxTranslationMm,
+    IReadOnlyList<string> PopulatedShapes,
+    IReadOnlyList<string> TopMovedBones);
+
+/// <summary>
+/// Full diagnostic report from the most recent auto-bootstrap discovery/scan run.
+/// </summary>
+public sealed record BootstrapDiagnosticReport(
+    DateTimeOffset CapturedUtc,
+    string ActorSummary,
+    int TotalActionTimelineRows,
+    int FacialPoseKeyCount,
+    int SpeakKeyCount,
+    int ExpressionEmoteCount,
+    ushort BaseFacialTimelineId,
+    ushort SpeakStopTimelineId,
+    bool FrozenSpeedObserved,
+    string DiscoveryError,
+    IReadOnlyList<BootstrapStepDiagnostic> Steps);
+
+/// <summary>
+/// Discovered in-game facial expression or GPose speaking timeline available for manual preview testing.
+/// </summary>
+public sealed record DiscoveredExpressionTimeline(
+    string Label,
+    string Key,
+    ushort TimelineId,
+    bool IsLipsOverride);
+
+/// <summary>
 /// Read-only Havok skeleton scanner and non-blocking built-in expression-diff auto-bootstrapper.
 /// Raw pointer access is quarantined to this file; pose buffers are never mutated in Wave 2.
 /// </summary>
@@ -46,18 +89,24 @@ public sealed unsafe class SkeletonScanner : IDisposable
 {
     private const uint FacialSlotIndex = 2;
     private const uint LipsSlotIndex = 7;
+    private const uint ExpressionEmoteCategoryId = 3;
     private const int MaxPartialSkeletons = 64;
     private const int MaxBonesPerPartialSkeleton = 4096;
-    private const int MaxBootstrapSteps = 12;
+    private const int MaxBootstrapSteps = 20;
     private const float MinValidScale = 0.05f;
     private const float WarmupDurationSeconds = 0.15f;
-    private const float SettleDurationSeconds = 0.45f;
-    private const float PeakSampleDurationSeconds = 1.0f;
+    private const float SettleDurationSeconds = 0.35f;
+    private const float PeakSampleDurationSeconds = 1.4f;
+    private const float NormalSpeakPeakDurationSeconds = 0.9f;
     private const float MaxFrameDeltaSeconds = 0.25f;
     private const float MinDeltaAngleDegrees = 0.25f;
     private const float MinDeltaTranslationMeters = 0.0002f;
+    private const float MinJawPeakUpgradeDegrees = 2.0f;
+    private const float FrozenSpeedThreshold = 0.1f;
     private const float MinQuaternionLengthSquared = 1e-12f;
     private const float RadiansToDegrees = 180f / MathF.PI;
+    private const ushort FallbackBaseFacialTimelineId = 604;
+    private const ushort FallbackSpeakStopTimelineId = 154;
 
     private const string BaseFacialTimelineKey = "facial/pose/base";
     private const string SpeakStopTimelineKey = "speak/stop";
@@ -67,16 +116,22 @@ public sealed unsafe class SkeletonScanner : IDisposable
 
     private static readonly TimelineStepSpec[] TimelineStepSpecs =
     [
-        new("shuteyes", "Shut Eyes", ["facial/pose/bow"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, BoneRegionFilter.EyelidOnly, BlendShapeId.EyeBlinkLeft, BlendShapeId.EyeBlinkRight),
-        new("speak_shout", "Speaking (Jaw Open)", ["speak/shout_long", "speak/shout_middle", "speak/shout_short", "speak/normal_long"], LipsSlotIndex, true, true, PeakSampleDurationSeconds, ExpressionTargetKind.Single, BoneRegionFilter.JawAndLipsOnly, BlendShapeId.JawOpen, null),
-        new("smile", "Smile", ["facial/pose/smile"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, BoneRegionFilter.MouthAndCheekOnly, BlendShapeId.MouthSmileLeft, BlendShapeId.MouthSmileRight),
-        new("grin", "Grin", ["facial/pose/grin", "facial/pose/smile_st"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, BoneRegionFilter.MouthAndCheekOnly, BlendShapeId.MouthStretchLeft, BlendShapeId.MouthStretchRight),
-        new("frown", "Frown", ["facial/pose/cry"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, BoneRegionFilter.MouthAndCheekOnly, BlendShapeId.MouthFrownLeft, BlendShapeId.MouthFrownRight),
-        new("angry", "Angry", ["facial/pose/angry_st", "facial/pose/doubtful"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, BoneRegionFilter.BrowOnly, BlendShapeId.BrowDownLeft, BlendShapeId.BrowDownRight),
-        new("surprised", "Surprised", ["facial/pose/surprised"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.SurprisedComposite, BoneRegionFilter.AllFacial, BlendShapeId.BrowInnerUp, null),
-        new("beam", "Beam", ["facial/pose/satisfied"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, BoneRegionFilter.CheekOnly, BlendShapeId.CheekSquintLeft, BlendShapeId.CheekSquintRight),
-        new("pucker", "Pucker", ["facial/pose/kiss"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Single, BoneRegionFilter.MouthAndCheekOnly, BlendShapeId.MouthPucker, null),
-        new("worried", "Worried", ["facial/pose/worry"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Single, BoneRegionFilter.BrowOnly, BlendShapeId.BrowInnerUp, null),
+        new("shuteyes", "Shut Eyes", ["facial/pose/bow", "facial/pose/meditate"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, FacialBoneRegion.EyelidOnly, BlendShapeId.EyeBlinkLeft, BlendShapeId.EyeBlinkRight, 611),
+        new("wink_l", "Wink (Left)", ["facial/pose/wink_l"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.WinkAutoSide, FacialBoneRegion.EyelidOnly, BlendShapeId.EyeBlinkLeft, BlendShapeId.EyeSquintLeft, 6262),
+        new("wink_r", "Wink (Right)", ["facial/pose/wink"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.WinkAutoSide, FacialBoneRegion.EyelidOnly, BlendShapeId.EyeBlinkRight, BlendShapeId.EyeSquintRight, 621),
+        new("speak_shout", "Speaking 3 (Shout)", ["speak/shout_long", "speak/shout_middle", "speak/shout_short"], LipsSlotIndex, true, true, PeakSampleDurationSeconds, ExpressionTargetKind.Single, FacialBoneRegion.JawAndLipsOnly, BlendShapeId.JawOpen, null, 634),
+        new("speak_normal", "Speaking 2 (Normal)", ["speak/normal_long", "speak/normal_middle", "speak/normal_short"], LipsSlotIndex, true, true, NormalSpeakPeakDurationSeconds, ExpressionTargetKind.JawPeakUpgrade, FacialBoneRegion.JawAndLipsOnly, BlendShapeId.JawOpen, null, 631),
+        new("smile", "Smile / Grin", ["facial/pose/smile_st", "facial/pose/smile"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, FacialBoneRegion.MouthAndCheekOnly, BlendShapeId.MouthSmileLeft, BlendShapeId.MouthSmileRight, 606),
+        new("big_grin", "Big Grin", ["facial/pose/grin", "facial/pose/bizsmile"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, FacialBoneRegion.MouthAndCheekOnly, BlendShapeId.MouthStretchLeft, BlendShapeId.MouthStretchRight, 6226),
+        new("frown", "Sad", ["facial/pose/cry"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, FacialBoneRegion.MouthAndCheekOnly, BlendShapeId.MouthFrownLeft, BlendShapeId.MouthFrownRight, 612),
+        new("pucker", "Pucker Up", ["facial/pose/kiss"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Single, FacialBoneRegion.MouthAndCheekOnly, BlendShapeId.MouthPucker, null, 623),
+        new("surprised", "Surprised / Amazed", ["facial/pose/surprised", "facial/pose/freeze", "facial/pose/stunned"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.SurprisedComposite, FacialBoneRegion.AllFacial, BlendShapeId.BrowInnerUp, null, 618),
+        new("endure", "Endure", ["facial/pose/clench"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, FacialBoneRegion.JawAndLipsOnly, BlendShapeId.MouthPressLeft, BlendShapeId.MouthPressRight, 6253),
+        new("ponder", "Ponder", ["facial/pose/f_umm"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Single, FacialBoneRegion.JawAndLipsOnly, BlendShapeId.MouthShrugLower, null, 6261),
+        new("sneer", "Sneer", ["facial/pose/bad"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, FacialBoneRegion.NoseAndUpperLipOnly, BlendShapeId.NoseSneerLeft, BlendShapeId.NoseSneerRight, 622),
+        new("angry", "Annoyed / Furrow", ["facial/pose/angry_st", "facial/pose/spewing", "facial/pose/doubtful"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, FacialBoneRegion.BrowOnly, BlendShapeId.BrowDownLeft, BlendShapeId.BrowDownRight, 610),
+        new("worried", "Worried", ["facial/pose/worry"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Single, FacialBoneRegion.BrowOnly, BlendShapeId.BrowInnerUp, null, 620),
+        new("beam", "Beam", ["facial/pose/satisfied"], FacialSlotIndex, false, false, SettleDurationSeconds, ExpressionTargetKind.Paired, FacialBoneRegion.CheekOnly, BlendShapeId.CheekSquintLeft, BlendShapeId.CheekSquintRight, 6216),
     ];
 
     private readonly IDataManager _dataManager;
@@ -88,10 +143,18 @@ public sealed unsafe class SkeletonScanner : IDisposable
     private readonly Dictionary<string, Dictionary<string, AccumulatedBoneDelta>> _accumulatedEntries = new(StringComparer.Ordinal);
     private readonly HashSet<BlendShapeId> _populatedShapes = [];
     private readonly List<BootstrapStep> _steps = [];
+    private readonly List<BootstrapStepDiagnostic> _stepDiagnostics = [];
+    private readonly List<DiscoveredExpressionTimeline> _cachedTestTimelines = [];
+
+    private bool _timelineCacheInitialized;
+    private ushort _cachedBaseFacialTimelineId;
+    private ushort _cachedSpeakStopTimelineId;
+    private DiscoveryTelemetry _discoveryTelemetry;
 
     private nint _activeActorAddress;
     private uint _activeActorEntityId;
     private ActorFaceMetadata _activeActorMetadata = ActorFaceMetadata.Default;
+    private string _activeActorName = string.Empty;
     private ushort _baseFacialTimelineId;
     private ushort _speakStopTimelineId;
     private bool _hasSavedTimelines;
@@ -103,6 +166,8 @@ public sealed unsafe class SkeletonScanner : IDisposable
     private bool _hasBestCandidate;
     private float _bestCandidateScore;
     private float _bestCandidateTieBreak;
+    private float _bestJawOpenAngleDeg;
+    private bool _frozenSpeedObserved;
     private bool _pendingRestore;
     private int _stepIndex = -1;
     private float _stepElapsedSeconds;
@@ -118,6 +183,8 @@ public sealed unsafe class SkeletonScanner : IDisposable
     }
 
     public SkeletonScanSnapshot? LastSnapshot { get; private set; }
+
+    public BootstrapDiagnosticReport? LastDiagnostics { get; private set; }
 
     public string LastError { get; private set; } = string.Empty;
 
@@ -267,19 +334,30 @@ public sealed unsafe class SkeletonScanner : IDisposable
             return false;
         }
 
-        List<BootstrapStep> discoveredSteps = DiscoverBootstrapSteps(out ushort baseFacialTimelineId, out ushort speakStopTimelineId);
+        List<BootstrapStep> discoveredSteps = DiscoverBootstrapSteps(out ushort baseFacialTimelineId, out ushort speakStopTimelineId, out DiscoveryTelemetry telemetry);
+        _discoveryTelemetry = telemetry;
+        _activeActorName = actor.Name;
+        _activeActorMetadata = actor.Metadata with { HeadScale = ReadHeadScale(gameObject, characterBase) };
+
         if (discoveredSteps.Count == 0)
         {
-            FailBootstrap("No built-in facial expression or speaking timelines were discovered in game data.");
+            string failMessage = string.IsNullOrWhiteSpace(telemetry.DiscoveryError)
+                ? $"No built-in facial expression or speaking timelines were discovered in game data (scanned {telemetry.TotalActionTimelineRows} ActionTimeline rows, {telemetry.FacialPoseKeyCount} facial/pose, {telemetry.SpeakKeyCount} speak, {telemetry.ExpressionEmoteCount} expression emotes)."
+                : $"Timeline discovery failed: {telemetry.DiscoveryError}";
+            LastError = failMessage;
+            LastDiagnostics = BuildDiagnosticReport(telemetry, frozenSpeedObserved: false, []);
+            FailBootstrap(failMessage);
             return false;
         }
 
         ClearActiveState();
+        _discoveryTelemetry = telemetry;
         _baseFacialTimelineId = baseFacialTimelineId;
         _speakStopTimelineId = speakStopTimelineId;
         _steps.AddRange(discoveredSteps);
         _activeActorAddress = actor.Address;
         _activeActorEntityId = actor.EntityId;
+        _activeActorName = actor.Name;
         _activeActorMetadata = actor.Metadata with { HeadScale = ReadHeadScale(gameObject, characterBase) };
         CaptureReferenceEyelidRotations(skeleton);
 
@@ -314,11 +392,15 @@ public sealed unsafe class SkeletonScanner : IDisposable
             null);
 
         _log.Information(
-            "Started XivFaceCap auto-bootstrap for actor '{ActorName}' with {StepCount} steps (baseFacial={BaseId}, speakStop={StopId}).",
+            "Started XivFaceCap auto-bootstrap for actor '{ActorName}' with {StepCount} steps (baseFacial={BaseId}, speakStop={StopId}, rows={RowCount}, facialKeys={FacialCount}, speakKeys={SpeakCount}, exprEmotes={EmoteCount}).",
             actor.Name,
             _steps.Count,
             _baseFacialTimelineId,
-            _speakStopTimelineId);
+            _speakStopTimelineId,
+            telemetry.TotalActionTimelineRows,
+            telemetry.FacialPoseKeyCount,
+            telemetry.SpeakKeyCount,
+            telemetry.ExpressionEmoteCount);
         return true;
     }
 
@@ -368,6 +450,11 @@ public sealed unsafe class SkeletonScanner : IDisposable
             string currentStep = BootstrapStatus.CurrentStep;
             int completed = BootstrapStatus.CompletedSteps;
             int total = BootstrapStatus.TotalSteps;
+            if (_stepDiagnostics.Count > 0)
+            {
+                LastDiagnostics = BuildDiagnosticReport(_discoveryTelemetry, _frozenSpeedObserved, _stepDiagnostics);
+            }
+
             ClearActiveState();
             BootstrapStatus = new AutoBootstrapStatus(
                 AutoBootstrapState.Failed,
@@ -389,11 +476,6 @@ public sealed unsafe class SkeletonScanner : IDisposable
         float targetDuration = isNeutralStep ? SettleDurationSeconds : _steps[_stepIndex].DurationSeconds;
         bool shouldSampleCandidate = (isNeutralStep || isDynamicPeakStep) && _stepElapsedSeconds >= WarmupDurationSeconds;
 
-        if (!shouldSampleCandidate && _stepElapsedSeconds < targetDuration)
-        {
-            return;
-        }
-
         if (!TryGetCharacterBase(currentActor!.Address, out GameObject* gameObject, out CharacterBase* characterBase, out string error))
         {
             FailAndClear(error);
@@ -404,6 +486,17 @@ public sealed unsafe class SkeletonScanner : IDisposable
         if (character == null)
         {
             FailAndClear("Selected GPose actor is no longer a valid Character.");
+            return;
+        }
+
+        if (float.IsFinite(character->Timeline.OverallSpeed) && character->Timeline.OverallSpeed < FrozenSpeedThreshold)
+        {
+            _frozenSpeedObserved = true;
+            EnsurePlaybackSpeeds(character);
+        }
+
+        if (!shouldSampleCandidate && _stepElapsedSeconds < targetDuration)
+        {
             return;
         }
 
@@ -483,6 +576,7 @@ public sealed unsafe class SkeletonScanner : IDisposable
         }
 
         RestoreSavedTimelines(character);
+        LastDiagnostics = BuildDiagnosticReport(_discoveryTelemetry, _frozenSpeedObserved, _stepDiagnostics);
         RigPoseProfile profile = BuildGeneratedProfile();
         ProfileValidationResult validation = ProfileSerializer.Validate(profile);
 
@@ -503,7 +597,9 @@ public sealed unsafe class SkeletonScanner : IDisposable
         int shapeCount = profile.Entries.Count;
         if (shapeCount == 0)
         {
-            const string emptyMessage = "No facial movement was detected during the scan. Make sure GPose Motion Freeze (Spacebar) and Brio Actor Freeze are OFF, then try again.";
+            string emptyMessage = _frozenSpeedObserved
+                ? "No facial movement was detected because GPose Motion Freeze (Spacebar) or Brio Actor Freeze kept resetting animation speed to 0. Turn Freeze OFF and try again."
+                : "No facial movement was detected during the scan. Make sure GPose Motion Freeze (Spacebar) and Brio Actor Freeze are OFF, then check Debug -> Scan Diagnostics.";
             ClearActiveState();
             BootstrapStatus = new AutoBootstrapStatus(
                 AutoBootstrapState.Failed,
@@ -517,7 +613,9 @@ public sealed unsafe class SkeletonScanner : IDisposable
         }
 
         string summary = BuildCapturedSummary(profile);
-        string completionMessage = $"Learned {shapeCount} expressions ({summary}) in '{profile.Id}'.";
+        string completionMessage = _frozenSpeedObserved
+            ? $"Learned {shapeCount} expressions ({summary}) in '{profile.Id}' (note: GPose/Brio speed=0 was overridden during scan)."
+            : $"Learned {shapeCount} expressions ({summary}) in '{profile.Id}'.";
 
         ClearActiveState();
         BootstrapStatus = new AutoBootstrapStatus(
@@ -548,6 +646,185 @@ public sealed unsafe class SkeletonScanner : IDisposable
         return fullPath;
     }
 
+    public string FormatDiagnosticsReport()
+    {
+        BootstrapDiagnosticReport? report = LastDiagnostics;
+        if (report is null)
+        {
+            return "No auto-bootstrap diagnostic report has been captured yet.";
+        }
+
+        var sb = new StringBuilder(1024);
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"XivFaceCap Auto-Bootstrap Diagnostics ({report.CapturedUtc:O})"));
+        sb.AppendLine($"Actor: {report.ActorSummary}");
+        sb.AppendLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"Discovery: ActionTimelineRows={report.TotalActionTimelineRows}, FacialPoseKeys={report.FacialPoseKeyCount}, SpeakKeys={report.SpeakKeyCount}, ExpressionEmotes={report.ExpressionEmoteCount}, BaseFacialTL={report.BaseFacialTimelineId}, SpeakStopTL={report.SpeakStopTimelineId}"));
+        sb.AppendLine($"FrozenSpeedObserved: {report.FrozenSpeedObserved}");
+        if (!string.IsNullOrWhiteSpace(report.DiscoveryError))
+        {
+            sb.AppendLine($"DiscoveryError: {report.DiscoveryError}");
+        }
+
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"Steps ({report.Steps.Count}):"));
+        for (int i = 0; i < report.Steps.Count; i++)
+        {
+            BootstrapStepDiagnostic s = report.Steps[i];
+            string kind = s.IsLipsOverride ? "lips" : "facial";
+            string shapes = s.PopulatedShapes.Count > 0 ? string.Join(", ", s.PopulatedShapes) : "-";
+            string top = s.TopMovedBones.Count > 0 ? string.Join(", ", s.TopMovedBones) : "-";
+            sb.AppendLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"  [{s.StepKey}] {s.Label} | TL={s.TimelineId} ({s.ResolvedKey}, {kind}) | bones={s.CapturedFacialBoneCount} moved={s.MovedBoneCount} | max={s.MaxAngleDegrees:0.00}deg/{s.MaxTranslationMm:0.00}mm | shapes=[{shapes}] | top=[{top}]"));
+        }
+
+        return sb.ToString();
+    }
+
+    public IReadOnlyList<DiscoveredExpressionTimeline> GetAvailableTestTimelines()
+    {
+        EnsureTimelineCache();
+        return _cachedTestTimelines;
+    }
+
+    public bool TryPreviewTimeline(ResolvedGposeActor actor, ushort timelineId, bool isLipsOverride, out string statusMessage)
+    {
+        if (_disposed)
+        {
+            statusMessage = "Skeleton scanner is disposed.";
+            return false;
+        }
+
+        if (BootstrapStatus.State == AutoBootstrapState.Running)
+        {
+            statusMessage = "Cannot preview while auto-bootstrap scan is running.";
+            return false;
+        }
+
+        if (actor is null || actor.Address == nint.Zero)
+        {
+            statusMessage = "No valid GPose actor selected.";
+            return false;
+        }
+
+        if (!TryGetCharacterBase(actor.Address, out GameObject* gameObject, out _, out string error))
+        {
+            statusMessage = error;
+            return false;
+        }
+
+        Character* character = gameObject->IsCharacter() ? gameObject->GetAsCharacter() : null;
+        if (character == null)
+        {
+            statusMessage = "Selected GPose actor is not a Character.";
+            return false;
+        }
+
+        EnsureTimelineCache();
+        bool wasFrozen = float.IsFinite(character->Timeline.OverallSpeed) && character->Timeline.OverallSpeed < FrozenSpeedThreshold;
+        EnsurePlaybackSpeeds(character);
+
+        if (isLipsOverride)
+        {
+            character->Timeline.SetLipsOverrideTimeline(timelineId);
+            if (timelineId == 0 && _cachedSpeakStopTimelineId != 0)
+            {
+                character->Timeline.TimelineSequencer.PlayTimeline(_cachedSpeakStopTimelineId, null);
+            }
+        }
+        else if (timelineId != 0)
+        {
+            character->Timeline.TimelineSequencer.PlayTimeline(timelineId, null);
+        }
+
+        string kindLabel = isLipsOverride ? "Lips override" : "Facial timeline";
+        statusMessage = wasFrozen
+            ? $"{kindLabel} {timelineId} applied (GPose speed was 0; temporarily set to 1.0 — turn Motion Freeze OFF if it snaps back)."
+            : $"{kindLabel} {timelineId} applied.";
+        return true;
+    }
+
+    public bool TryResetPreviewTimelines(ResolvedGposeActor actor, out string statusMessage)
+    {
+        if (_disposed)
+        {
+            statusMessage = "Skeleton scanner is disposed.";
+            return false;
+        }
+
+        if (BootstrapStatus.State == AutoBootstrapState.Running)
+        {
+            statusMessage = "Cannot reset while auto-bootstrap scan is running.";
+            return false;
+        }
+
+        if (actor is null || actor.Address == nint.Zero)
+        {
+            statusMessage = "No valid GPose actor selected.";
+            return false;
+        }
+
+        if (!TryGetCharacterBase(actor.Address, out GameObject* gameObject, out _, out string error))
+        {
+            statusMessage = error;
+            return false;
+        }
+
+        Character* character = gameObject->IsCharacter() ? gameObject->GetAsCharacter() : null;
+        if (character == null)
+        {
+            statusMessage = "Selected GPose actor is not a Character.";
+            return false;
+        }
+
+        EnsureTimelineCache();
+        character->Timeline.SetLipsOverrideTimeline(0);
+        if (_cachedSpeakStopTimelineId != 0)
+        {
+            character->Timeline.TimelineSequencer.PlayTimeline(_cachedSpeakStopTimelineId, null);
+        }
+
+        if (_cachedBaseFacialTimelineId != 0)
+        {
+            character->Timeline.TimelineSequencer.PlayTimeline(_cachedBaseFacialTimelineId, null);
+        }
+
+        statusMessage = $"Reset to base facial ({_cachedBaseFacialTimelineId}) and stopped lips ({_cachedSpeakStopTimelineId}).";
+        return true;
+    }
+
+    public string InspectLiveTimelineState(ResolvedGposeActor actor)
+    {
+        if (_disposed || actor is null || actor.Address == nint.Zero)
+        {
+            return "No active GPose actor.";
+        }
+
+        if (!TryGetCharacterBase(actor.Address, out GameObject* gameObject, out CharacterBase* characterBase, out string error))
+        {
+            return $"Unavailable: {error}";
+        }
+
+        Character* character = gameObject->IsCharacter() ? gameObject->GetAsCharacter() : null;
+        if (character == null)
+        {
+            return "Selected actor is not a Character.";
+        }
+
+        float overallSpeed = character->Timeline.OverallSpeed;
+        ushort facialTimeline = character->Timeline.TimelineSequencer.GetSlotTimeline(FacialSlotIndex);
+        float facialSpeed = character->Timeline.TimelineSequencer.GetSlotSpeed(FacialSlotIndex);
+        ushort lipsOverride = character->Timeline.LipsOverride;
+        ushort lipsSlotTimeline = character->Timeline.TimelineSequencer.GetSlotTimeline(LipsSlotIndex);
+        float lipsSpeed = character->Timeline.TimelineSequencer.GetSlotSpeed(LipsSlotIndex);
+        Dictionary<BoneCaptureKey, LocalBoneTransform>? liveFacial = CaptureLiveFacialPose(characterBase);
+        int facialBoneCount = liveFacial?.Count ?? 0;
+
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"Speed {overallSpeed:0.00} | Facial TL {facialTimeline} (spd {facialSpeed:0.00}) | LipsOverride {lipsOverride} / Slot7 TL {lipsSlotTimeline} (spd {lipsSpeed:0.00}) | FacialBones {facialBoneCount}");
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -560,21 +837,45 @@ public sealed unsafe class SkeletonScanner : IDisposable
         ClearActiveState();
     }
 
-    private List<BootstrapStep> DiscoverBootstrapSteps(out ushort baseFacialTimelineId, out ushort speakStopTimelineId)
+    private void EnsureTimelineCache()
+    {
+        if (_timelineCacheInitialized)
+        {
+            return;
+        }
+
+        _ = DiscoverBootstrapSteps(out _, out _, out _);
+    }
+
+    private List<BootstrapStep> DiscoverBootstrapSteps(
+        out ushort baseFacialTimelineId,
+        out ushort speakStopTimelineId,
+        out DiscoveryTelemetry telemetry)
     {
         baseFacialTimelineId = 0;
         speakStopTimelineId = 0;
         var ordered = new List<BootstrapStep>(MaxBootstrapSteps);
+        int totalRows = 0;
+        int facialPoseKeyCount = 0;
+        int speakKeyCount = 0;
+        int expressionEmoteCount = 0;
+        string discoveryError = string.Empty;
 
         try
         {
             ExcelSheet<ActionTimeline>? timelineSheet = _dataManager.GetExcelSheet<ActionTimeline>();
             if (timelineSheet is null)
             {
+                discoveryError = "IDataManager.GetExcelSheet<ActionTimeline>() returned null.";
+                LastError = discoveryError;
+                telemetry = new DiscoveryTelemetry(0, 0, 0, 0, 0, 0, discoveryError);
                 return ordered;
             }
 
-            var rowByKeyAndSlot = new Dictionary<(string Key, uint Slot), ushort>();
+            var byRowId = new Dictionary<ushort, ActionTimelineCandidate>();
+            var byKey = new Dictionary<string, ActionTimelineCandidate>(StringComparer.Ordinal);
+            var duplicatesByKey = new Dictionary<string, List<ActionTimelineCandidate>>(StringComparer.Ordinal);
+
             foreach (ActionTimeline row in timelineSheet)
             {
                 if (row.RowId == 0 || row.RowId > ushort.MaxValue)
@@ -582,6 +883,7 @@ public sealed unsafe class SkeletonScanner : IDisposable
                     continue;
                 }
 
+                totalRows++;
                 string key = row.Key.ExtractText().Trim();
                 if (key.Length == 0)
                 {
@@ -589,49 +891,214 @@ public sealed unsafe class SkeletonScanner : IDisposable
                 }
 
                 string normalizedKey = key.ToLowerInvariant();
-                if (row.Slot == FacialSlotIndex && string.Equals(normalizedKey, BaseFacialTimelineKey, StringComparison.Ordinal))
+                if (normalizedKey.StartsWith("facial/pose/", StringComparison.Ordinal))
                 {
-                    baseFacialTimelineId = (ushort)row.RowId;
+                    facialPoseKeyCount++;
                 }
-                else if (row.Slot == LipsSlotIndex && string.Equals(normalizedKey, SpeakStopTimelineKey, StringComparison.Ordinal))
+                else if (normalizedKey.StartsWith("speak/", StringComparison.Ordinal))
                 {
-                    speakStopTimelineId = (ushort)row.RowId;
+                    speakKeyCount++;
                 }
 
-                rowByKeyAndSlot.TryAdd((normalizedKey, row.Slot), (ushort)row.RowId);
+                // Patch 7.5x Lumina ActionTimeline stores the effective timeline slot (2 = Facial, 7 = Lips)
+                // in Stance rather than Slot (Slot is 0 on these rows). Index key-first and never reject Slot == 0.
+                var candidate = new ActionTimelineCandidate((ushort)row.RowId, key, normalizedKey, row.Stance, row.Slot);
+                byRowId[candidate.RowId] = candidate;
+
+                if (!byKey.TryAdd(normalizedKey, candidate))
+                {
+                    if (!duplicatesByKey.TryGetValue(normalizedKey, out List<ActionTimelineCandidate>? dups))
+                    {
+                        dups = [byKey[normalizedKey]];
+                        duplicatesByKey[normalizedKey] = dups;
+                    }
+
+                    dups.Add(candidate);
+                }
             }
+
+            baseFacialTimelineId = ResolveTimelineCandidate(byKey, duplicatesByKey, byRowId, [BaseFacialTimelineKey], FacialSlotIndex, FallbackBaseFacialTimelineId)?.RowId ?? 0;
+            speakStopTimelineId = ResolveTimelineCandidate(byKey, duplicatesByKey, byRowId, [SpeakStopTimelineKey], LipsSlotIndex, FallbackSpeakStopTimelineId)?.RowId ?? 0;
+
+            var discoveredExpressions = new List<DiscoveredExpressionTimeline>();
+            var seenTestKeys = new HashSet<(ushort TimelineId, bool IsLipsOverride)>();
+
+            if (baseFacialTimelineId != 0 && byRowId.TryGetValue(baseFacialTimelineId, out ActionTimelineCandidate baseCandidate))
+            {
+                if (seenTestKeys.Add((baseCandidate.RowId, false)))
+                {
+                    discoveredExpressions.Add(new DiscoveredExpressionTimeline("Straight Face", baseCandidate.Key, baseCandidate.RowId, false));
+                }
+            }
+
+            AddSpeakingTestTimeline(byKey, duplicatesByKey, byRowId, "Lips 1 (Whisper)", ["speak/whisper_long", "speak/whisper_middle", "speak/whisper_short"], 628, discoveredExpressions, seenTestKeys);
+            AddSpeakingTestTimeline(byKey, duplicatesByKey, byRowId, "Lips 2 (Normal)", ["speak/normal_long", "speak/normal_middle", "speak/normal_short"], 631, discoveredExpressions, seenTestKeys);
+            AddSpeakingTestTimeline(byKey, duplicatesByKey, byRowId, "Lips 3 (Shout)", ["speak/shout_long", "speak/shout_middle", "speak/shout_short"], 634, discoveredExpressions, seenTestKeys);
+
+            ExcelSheet<Emote>? emoteSheet = _dataManager.GetExcelSheet<Emote>();
+            if (emoteSheet is not null)
+            {
+                var emoteList = new List<DiscoveredExpressionTimeline>();
+                foreach (Emote emote in emoteSheet)
+                {
+                    if (emote.EmoteCategory.RowId != ExpressionEmoteCategoryId || emote.ActionTimeline.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    uint rawTimelineId = emote.ActionTimeline[0].RowId;
+                    if (rawTimelineId == 0 || rawTimelineId > ushort.MaxValue)
+                    {
+                        continue;
+                    }
+
+                    ushort tlId = (ushort)rawTimelineId;
+                    string emoteName = emote.Name.ExtractText().Trim();
+                    string tlKey = byRowId.TryGetValue(tlId, out ActionTimelineCandidate foundTl) ? foundTl.Key : $"row:{tlId}";
+                    if (emoteName.Length == 0)
+                    {
+                        emoteName = tlKey;
+                    }
+
+                    expressionEmoteCount++;
+                    if (seenTestKeys.Add((tlId, false)))
+                    {
+                        emoteList.Add(new DiscoveredExpressionTimeline(emoteName, tlKey, tlId, false));
+                    }
+                }
+
+                emoteList.Sort(static (a, b) => string.Compare(a.Label, b.Label, StringComparison.OrdinalIgnoreCase));
+                discoveredExpressions.AddRange(emoteList);
+            }
+
+            _cachedTestTimelines.Clear();
+            _cachedTestTimelines.AddRange(discoveredExpressions);
+            _cachedBaseFacialTimelineId = baseFacialTimelineId;
+            _cachedSpeakStopTimelineId = speakStopTimelineId;
+            _timelineCacheInitialized = true;
 
             for (int i = 0; i < TimelineStepSpecs.Length && ordered.Count < MaxBootstrapSteps; i++)
             {
                 TimelineStepSpec spec = TimelineStepSpecs[i];
-                for (int j = 0; j < spec.CandidateKeys.Length; j++)
+                ActionTimelineCandidate? resolved = ResolveTimelineCandidate(
+                    byKey,
+                    duplicatesByKey,
+                    byRowId,
+                    spec.CandidateKeys,
+                    spec.ExpectedSlot,
+                    spec.FallbackTimelineId);
+
+                if (resolved.HasValue)
                 {
-                    string candidateKey = spec.CandidateKeys[j].ToLowerInvariant();
-                    if (rowByKeyAndSlot.TryGetValue((candidateKey, spec.ExpectedSlot), out ushort timelineId))
-                    {
-                        ordered.Add(new BootstrapStep(
-                            spec.Key,
-                            spec.Label,
-                            timelineId,
-                            spec.ExpectedSlot,
-                            spec.IsLipsOverride,
-                            spec.IsDynamicPeak,
-                            spec.DurationSeconds,
-                            spec.TargetKind,
-                            spec.RegionFilter,
-                            spec.PrimaryShape,
-                            spec.SecondaryShape));
-                        break;
-                    }
+                    ordered.Add(new BootstrapStep(
+                        spec.Key,
+                        spec.Label,
+                        resolved.Value.RowId,
+                        resolved.Value.Key,
+                        spec.ExpectedSlot,
+                        spec.IsLipsOverride,
+                        spec.IsDynamicPeak,
+                        spec.DurationSeconds,
+                        spec.TargetKind,
+                        spec.RegionFilter,
+                        spec.PrimaryShape,
+                        spec.SecondaryShape));
                 }
             }
         }
         catch (Exception ex)
         {
-            _log.Warning(ex, "Failed to scan ActionTimeline Excel sheet for auto-bootstrap timelines.");
+            discoveryError = ex.Message;
+            LastError = $"Timeline discovery error: {ex.Message}";
+            _log.Warning(ex, "Failed to scan ActionTimeline/Emote Excel sheets for auto-bootstrap timelines.");
         }
 
+        telemetry = new DiscoveryTelemetry(
+            totalRows,
+            facialPoseKeyCount,
+            speakKeyCount,
+            expressionEmoteCount,
+            baseFacialTimelineId,
+            speakStopTimelineId,
+            discoveryError);
         return ordered;
+    }
+
+    private static void AddSpeakingTestTimeline(
+        Dictionary<string, ActionTimelineCandidate> byKey,
+        Dictionary<string, List<ActionTimelineCandidate>> duplicatesByKey,
+        Dictionary<ushort, ActionTimelineCandidate> byRowId,
+        string label,
+        string[] candidateKeys,
+        ushort fallbackId,
+        List<DiscoveredExpressionTimeline> target,
+        HashSet<(ushort TimelineId, bool IsLipsOverride)> seen)
+    {
+        ActionTimelineCandidate? resolved = ResolveTimelineCandidate(byKey, duplicatesByKey, byRowId, candidateKeys, LipsSlotIndex, fallbackId);
+        if (resolved.HasValue && seen.Add((resolved.Value.RowId, true)))
+        {
+            target.Add(new DiscoveredExpressionTimeline(label, resolved.Value.Key, resolved.Value.RowId, true));
+        }
+    }
+
+    private static ActionTimelineCandidate? ResolveTimelineCandidate(
+        Dictionary<string, ActionTimelineCandidate> byKey,
+        Dictionary<string, List<ActionTimelineCandidate>> duplicatesByKey,
+        Dictionary<ushort, ActionTimelineCandidate> byRowId,
+        string[] candidateKeys,
+        uint expectedSlot,
+        ushort fallbackTimelineId)
+    {
+        for (int i = 0; i < candidateKeys.Length; i++)
+        {
+            string normalized = candidateKeys[i].ToLowerInvariant();
+            if (duplicatesByKey.TryGetValue(normalized, out List<ActionTimelineCandidate>? dups))
+            {
+                for (int d = 0; d < dups.Count; d++)
+                {
+                    if (dups[d].Stance == expectedSlot || dups[d].Slot == expectedSlot)
+                    {
+                        return dups[d];
+                    }
+                }
+
+                return dups[0];
+            }
+
+            if (byKey.TryGetValue(normalized, out ActionTimelineCandidate single))
+            {
+                return single;
+            }
+        }
+
+        if (fallbackTimelineId != 0 && byRowId.TryGetValue(fallbackTimelineId, out ActionTimelineCandidate fallback))
+        {
+            return fallback;
+        }
+
+        return null;
+    }
+
+    private BootstrapDiagnosticReport BuildDiagnosticReport(
+        DiscoveryTelemetry telemetry,
+        bool frozenSpeedObserved,
+        IReadOnlyList<BootstrapStepDiagnostic> steps)
+    {
+        string actorSummary = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{_activeActorName} (R{_activeActorMetadata.RaceId} T{_activeActorMetadata.TribeId} S{_activeActorMetadata.Gender} H{_activeActorMetadata.HeadId}, Scale {_activeActorMetadata.HeadScale:0.000})");
+        return new BootstrapDiagnosticReport(
+            DateTimeOffset.UtcNow,
+            actorSummary,
+            telemetry.TotalActionTimelineRows,
+            telemetry.FacialPoseKeyCount,
+            telemetry.SpeakKeyCount,
+            telemetry.ExpressionEmoteCount,
+            telemetry.BaseFacialTimelineId,
+            telemetry.SpeakStopTimelineId,
+            frozenSpeedObserved,
+            telemetry.DiscoveryError,
+            steps.ToArray());
     }
 
     private void CaptureReferenceEyelidRotations(Skeleton* skeleton)
@@ -788,7 +1255,7 @@ public sealed unsafe class SkeletonScanner : IDisposable
                 }
             }
 
-            if (MatchesBoneRegion(pair.Key.BoneName, BoneRegionFilter.JawAndLipsOnly))
+            if (MatchesBoneRegion(pair.Key.BoneName, FacialBoneRegion.JawAndLipsOnly))
             {
                 float angle = ComputeQuaternionAngleRadians(neutral.Rotation, pair.Value.Rotation);
                 float trans = (pair.Value.Translation - neutral.Translation).Length();
@@ -827,7 +1294,9 @@ public sealed unsafe class SkeletonScanner : IDisposable
 
     private void RecordStepDeltas(BootstrapStep step, Dictionary<BoneCaptureKey, LocalBoneTransform> expressionPose)
     {
-        var deltas = new List<(string BoneName, Vector3 TranslationDelta, Vector3 RotationVector)>();
+        var deltas = new List<(string BoneName, Vector3 TranslationDelta, Vector3 RotationVector, float AngleDeg, float TransMm)>();
+        float maxAngleDeg = 0f;
+        float maxTransMm = 0f;
 
         foreach (KeyValuePair<BoneCaptureKey, LocalBoneTransform> pair in expressionPose)
         {
@@ -858,13 +1327,24 @@ public sealed unsafe class SkeletonScanner : IDisposable
             dq = NormalizeZeroQuaternion(dq);
             Vector3 rotVec = PoseDeltaSolver.QuaternionToRotationVector(dq);
             float angleDeg = rotVec.Length() * RadiansToDegrees;
+            float transMm = dt.Length() * 1000f;
 
             if (angleDeg < MinDeltaAngleDegrees && dt.Length() < MinDeltaTranslationMeters)
             {
                 continue;
             }
 
-            deltas.Add((pair.Key.BoneName, dt, rotVec));
+            if (angleDeg > maxAngleDeg)
+            {
+                maxAngleDeg = angleDeg;
+            }
+
+            if (transMm > maxTransMm)
+            {
+                maxTransMm = transMm;
+            }
+
+            deltas.Add((pair.Key.BoneName, dt, rotVec, angleDeg, transMm));
         }
 
         var stepPopulatedShapes = new HashSet<BlendShapeId>();
@@ -875,9 +1355,19 @@ public sealed unsafe class SkeletonScanner : IDisposable
                 case ExpressionTargetKind.Single:
                     if (!_populatedShapes.Contains(step.PrimaryShape))
                     {
-                        foreach ((string boneName, Vector3 dt, Vector3 rotVec) in deltas)
+                        float jawDeg = 0f;
+                        foreach ((string boneName, Vector3 dt, Vector3 rotVec, float angleDeg, _) in deltas)
                         {
                             AccumulateDelta(step.PrimaryShape, boneName, dt, rotVec);
+                            if (string.Equals(boneName, JawBoneName, StringComparison.OrdinalIgnoreCase) && angleDeg > jawDeg)
+                            {
+                                jawDeg = angleDeg;
+                            }
+                        }
+
+                        if (step.PrimaryShape == BlendShapeId.JawOpen)
+                        {
+                            _bestJawOpenAngleDeg = MathF.Max(_bestJawOpenAngleDeg, jawDeg);
                         }
 
                         stepPopulatedShapes.Add(step.PrimaryShape);
@@ -885,12 +1375,81 @@ public sealed unsafe class SkeletonScanner : IDisposable
 
                     break;
 
+                case ExpressionTargetKind.JawPeakUpgrade:
+                    {
+                        float candidateJawDeg = ComputeMaxJawBoneAngleDegrees(deltas);
+                        bool shouldPopulate = !_populatedShapes.Contains(BlendShapeId.JawOpen)
+                            || (_bestJawOpenAngleDeg < MinJawPeakUpgradeDegrees && candidateJawDeg > _bestJawOpenAngleDeg + 0.05f);
+                        if (shouldPopulate)
+                        {
+                            string jawKey = BlendShapeNames.ToCanonicalName(BlendShapeId.JawOpen);
+                            _accumulatedEntries.Remove(jawKey);
+                            foreach ((string boneName, Vector3 dt, Vector3 rotVec, _, _) in deltas)
+                            {
+                                AccumulateDelta(BlendShapeId.JawOpen, boneName, dt, rotVec);
+                            }
+
+                            _bestJawOpenAngleDeg = candidateJawDeg;
+                            stepPopulatedShapes.Add(BlendShapeId.JawOpen);
+                        }
+
+                        break;
+                    }
+
+                case ExpressionTargetKind.WinkAutoSide:
+                    {
+                        float leftEnergy = 0f;
+                        float rightEnergy = 0f;
+                        for (int i = 0; i < deltas.Count; i++)
+                        {
+                            float energy = deltas[i].AngleDeg + deltas[i].TransMm;
+                            if (IsLeftBone(deltas[i].BoneName))
+                            {
+                                leftEnergy += energy;
+                            }
+                            else if (IsRightBone(deltas[i].BoneName))
+                            {
+                                rightEnergy += energy;
+                            }
+                        }
+
+                        bool hasSideBones = leftEnergy > 0f || rightEnergy > 0f;
+                        bool winkIsLeft = leftEnergy >= rightEnergy;
+                        BlendShapeId blinkShape = winkIsLeft ? BlendShapeId.EyeBlinkLeft : BlendShapeId.EyeBlinkRight;
+                        BlendShapeId squintShape = winkIsLeft ? BlendShapeId.EyeSquintLeft : BlendShapeId.EyeSquintRight;
+                        BlendShapeId? targetShape = !_populatedShapes.Contains(blinkShape)
+                            ? blinkShape
+                            : (!_populatedShapes.Contains(squintShape) ? squintShape : null);
+
+                        if (targetShape.HasValue)
+                        {
+                            bool populatedAny = false;
+                            foreach ((string boneName, Vector3 dt, Vector3 rotVec, _, _) in deltas)
+                            {
+                                if (hasSideBones && (winkIsLeft ? !IsLeftBone(boneName) : !IsRightBone(boneName)))
+                                {
+                                    continue;
+                                }
+
+                                AccumulateDelta(targetShape.Value, boneName, dt, rotVec);
+                                populatedAny = true;
+                            }
+
+                            if (populatedAny)
+                            {
+                                stepPopulatedShapes.Add(targetShape.Value);
+                            }
+                        }
+
+                        break;
+                    }
+
                 case ExpressionTargetKind.Paired:
                     if (step.SecondaryShape.HasValue)
                     {
                         bool allowLeft = !_populatedShapes.Contains(step.PrimaryShape);
                         bool allowRight = !_populatedShapes.Contains(step.SecondaryShape.Value);
-                        foreach ((string boneName, Vector3 dt, Vector3 rotVec) in deltas)
+                        foreach ((string boneName, Vector3 dt, Vector3 rotVec, _, _) in deltas)
                         {
                             AccumulatePairedDelta(step.PrimaryShape, step.SecondaryShape.Value, allowLeft, allowRight, boneName, dt, rotVec, stepPopulatedShapes);
                         }
@@ -899,72 +1458,127 @@ public sealed unsafe class SkeletonScanner : IDisposable
                     break;
 
                 case ExpressionTargetKind.SurprisedComposite:
-                    bool fallbackJawOpen = !_populatedShapes.Contains(BlendShapeId.JawOpen);
-                    bool allowEyeWideL = !_populatedShapes.Contains(BlendShapeId.EyeWideLeft);
-                    bool allowEyeWideR = !_populatedShapes.Contains(BlendShapeId.EyeWideRight);
-                    bool allowBrowOutL = !_populatedShapes.Contains(BlendShapeId.BrowOuterUpLeft);
-                    bool allowBrowOutR = !_populatedShapes.Contains(BlendShapeId.BrowOuterUpRight);
-                    bool allowBrowInner = !_populatedShapes.Contains(BlendShapeId.BrowInnerUp);
-                    bool allowFunnel = !_populatedShapes.Contains(BlendShapeId.MouthFunnel);
-
-                    foreach ((string boneName, Vector3 dt, Vector3 rotVec) in deltas)
                     {
-                        if (MatchesBoneRegion(boneName, BoneRegionFilter.EyelidOnly))
+                        float surprisedJawDeg = ComputeMaxJawBoneAngleDegrees(deltas);
+                        bool upgradeJawOpen = !_populatedShapes.Contains(BlendShapeId.JawOpen)
+                            || (_bestJawOpenAngleDeg < MinJawPeakUpgradeDegrees && surprisedJawDeg > _bestJawOpenAngleDeg + 0.05f);
+                        if (upgradeJawOpen)
                         {
-                            AccumulatePairedDelta(BlendShapeId.EyeWideLeft, BlendShapeId.EyeWideRight, allowEyeWideL, allowEyeWideR, boneName, dt, rotVec, stepPopulatedShapes);
+                            _accumulatedEntries.Remove(BlendShapeNames.ToCanonicalName(BlendShapeId.JawOpen));
                         }
-                        else if (MatchesBoneRegion(boneName, BoneRegionFilter.BrowOnly))
-                        {
-                            if (IsLeftBone(boneName))
-                            {
-                                if (allowBrowOutL)
-                                {
-                                    AccumulateDelta(BlendShapeId.BrowOuterUpLeft, boneName, dt, rotVec);
-                                    stepPopulatedShapes.Add(BlendShapeId.BrowOuterUpLeft);
-                                }
-                            }
-                            else if (IsRightBone(boneName))
-                            {
-                                if (allowBrowOutR)
-                                {
-                                    AccumulateDelta(BlendShapeId.BrowOuterUpRight, boneName, dt, rotVec);
-                                    stepPopulatedShapes.Add(BlendShapeId.BrowOuterUpRight);
-                                }
-                            }
-                            else if (allowBrowInner)
-                            {
-                                AccumulateDelta(BlendShapeId.BrowInnerUp, boneName, dt, rotVec);
-                                stepPopulatedShapes.Add(BlendShapeId.BrowInnerUp);
-                            }
-                        }
-                        else if (MatchesBoneRegion(boneName, BoneRegionFilter.JawAndLipsOnly))
-                        {
-                            if (allowFunnel)
-                            {
-                                AccumulateDelta(BlendShapeId.MouthFunnel, boneName, dt, rotVec);
-                                stepPopulatedShapes.Add(BlendShapeId.MouthFunnel);
-                            }
 
-                            if (fallbackJawOpen)
+                        bool allowEyeWideL = !_populatedShapes.Contains(BlendShapeId.EyeWideLeft);
+                        bool allowEyeWideR = !_populatedShapes.Contains(BlendShapeId.EyeWideRight);
+                        bool allowBrowOutL = !_populatedShapes.Contains(BlendShapeId.BrowOuterUpLeft);
+                        bool allowBrowOutR = !_populatedShapes.Contains(BlendShapeId.BrowOuterUpRight);
+                        bool allowBrowInner = !_populatedShapes.Contains(BlendShapeId.BrowInnerUp);
+                        bool allowFunnel = !_populatedShapes.Contains(BlendShapeId.MouthFunnel);
+
+                        foreach ((string boneName, Vector3 dt, Vector3 rotVec, _, _) in deltas)
+                        {
+                            if (MatchesBoneRegion(boneName, FacialBoneRegion.EyelidOnly))
                             {
-                                AccumulateDelta(BlendShapeId.JawOpen, boneName, dt, rotVec);
-                                stepPopulatedShapes.Add(BlendShapeId.JawOpen);
+                                AccumulatePairedDelta(BlendShapeId.EyeWideLeft, BlendShapeId.EyeWideRight, allowEyeWideL, allowEyeWideR, boneName, dt, rotVec, stepPopulatedShapes);
+                            }
+                            else if (MatchesBoneRegion(boneName, FacialBoneRegion.BrowOnly))
+                            {
+                                if (IsLeftBone(boneName))
+                                {
+                                    if (allowBrowOutL)
+                                    {
+                                        AccumulateDelta(BlendShapeId.BrowOuterUpLeft, boneName, dt, rotVec);
+                                        stepPopulatedShapes.Add(BlendShapeId.BrowOuterUpLeft);
+                                    }
+                                }
+                                else if (IsRightBone(boneName))
+                                {
+                                    if (allowBrowOutR)
+                                    {
+                                        AccumulateDelta(BlendShapeId.BrowOuterUpRight, boneName, dt, rotVec);
+                                        stepPopulatedShapes.Add(BlendShapeId.BrowOuterUpRight);
+                                    }
+                                }
+                                else if (allowBrowInner)
+                                {
+                                    AccumulateDelta(BlendShapeId.BrowInnerUp, boneName, dt, rotVec);
+                                    stepPopulatedShapes.Add(BlendShapeId.BrowInnerUp);
+                                }
+                            }
+                            else if (MatchesBoneRegion(boneName, FacialBoneRegion.JawAndLipsOnly))
+                            {
+                                if (allowFunnel)
+                                {
+                                    AccumulateDelta(BlendShapeId.MouthFunnel, boneName, dt, rotVec);
+                                    stepPopulatedShapes.Add(BlendShapeId.MouthFunnel);
+                                }
+
+                                if (upgradeJawOpen)
+                                {
+                                    AccumulateDelta(BlendShapeId.JawOpen, boneName, dt, rotVec);
+                                    stepPopulatedShapes.Add(BlendShapeId.JawOpen);
+                                }
                             }
                         }
+
+                        if (upgradeJawOpen && stepPopulatedShapes.Contains(BlendShapeId.JawOpen))
+                        {
+                            _bestJawOpenAngleDeg = surprisedJawDeg;
+                        }
+
+                        break;
                     }
-
-                    break;
             }
         }
 
         _populatedShapes.UnionWith(stepPopulatedShapes);
+
+        string[] populatedNames = stepPopulatedShapes
+            .Select(BlendShapeNames.ToCanonicalName)
+            .OrderBy(static n => n, StringComparer.Ordinal)
+            .ToArray();
+        string[] topMovedBones = deltas
+            .OrderByDescending(static d => d.AngleDeg + (d.TransMm * 2f))
+            .Take(5)
+            .Select(static d => string.Create(CultureInfo.InvariantCulture, $"{d.BoneName}:{d.AngleDeg:0.0}d/{d.TransMm:0.0}mm"))
+            .ToArray();
+
+        _stepDiagnostics.Add(new BootstrapStepDiagnostic(
+            step.Key,
+            step.Label,
+            step.TimelineId,
+            step.ResolvedKey,
+            step.IsLipsOverride,
+            expressionPose.Count,
+            deltas.Count,
+            maxAngleDeg,
+            maxTransMm,
+            populatedNames,
+            topMovedBones));
+
         _log.Information(
-            "Auto-bootstrap step '{StepKey}' (timeline {TimelineId}, slot {Slot}): {DeltaCount} bone deltas -> {ShapeCount} shapes.",
+            "Auto-bootstrap step '{StepKey}' (timeline {TimelineId} '{ResolvedKey}', lips={IsLips}): {DeltaCount} bone deltas (max {MaxAngle:0.0}deg / {MaxTransMm:0.0}mm) -> {ShapeCount} shapes.",
             step.Key,
             step.TimelineId,
-            step.Slot,
+            step.ResolvedKey,
+            step.IsLipsOverride,
             deltas.Count,
+            maxAngleDeg,
+            maxTransMm,
             stepPopulatedShapes.Count);
+    }
+
+    private static float ComputeMaxJawBoneAngleDegrees(List<(string BoneName, Vector3 TranslationDelta, Vector3 RotationVector, float AngleDeg, float TransMm)> deltas)
+    {
+        float maxDeg = 0f;
+        for (int i = 0; i < deltas.Count; i++)
+        {
+            if (string.Equals(deltas[i].BoneName, JawBoneName, StringComparison.OrdinalIgnoreCase) && deltas[i].AngleDeg > maxDeg)
+            {
+                maxDeg = deltas[i].AngleDeg;
+            }
+        }
+
+        return maxDeg;
     }
 
     private void AccumulatePairedDelta(
@@ -1121,14 +1735,19 @@ public sealed unsafe class SkeletonScanner : IDisposable
     private void ApplyStepTimeline(Character* character, BootstrapStep step)
     {
         EnsurePlaybackSpeeds(character);
-        ResetControlledTimelines(character);
 
         if (step.IsLipsOverride)
         {
+            if (_baseFacialTimelineId != 0)
+            {
+                character->Timeline.TimelineSequencer.PlayTimeline(_baseFacialTimelineId, null);
+            }
+
             character->Timeline.SetLipsOverrideTimeline(step.TimelineId);
             return;
         }
 
+        ResetControlledTimelines(character);
         character->Timeline.TimelineSequencer.PlayTimeline(step.TimelineId, null);
     }
 
@@ -1205,6 +1824,11 @@ public sealed unsafe class SkeletonScanner : IDisposable
         string currentStep = BootstrapStatus.CurrentStep;
         int completed = BootstrapStatus.CompletedSteps;
         int total = BootstrapStatus.TotalSteps;
+        if (_stepDiagnostics.Count > 0)
+        {
+            LastDiagnostics = BuildDiagnosticReport(_discoveryTelemetry, _frozenSpeedObserved, _stepDiagnostics);
+        }
+
         ClearActiveState();
         BootstrapStatus = new AutoBootstrapStatus(
             AutoBootstrapState.Failed,
@@ -1223,9 +1847,11 @@ public sealed unsafe class SkeletonScanner : IDisposable
         _accumulatedEntries.Clear();
         _populatedShapes.Clear();
         _steps.Clear();
+        _stepDiagnostics.Clear();
         _activeActorAddress = nint.Zero;
         _activeActorEntityId = 0;
         _activeActorMetadata = ActorFaceMetadata.Default;
+        _activeActorName = string.Empty;
         _baseFacialTimelineId = 0;
         _speakStopTimelineId = 0;
         _hasSavedTimelines = false;
@@ -1237,6 +1863,8 @@ public sealed unsafe class SkeletonScanner : IDisposable
         _hasBestCandidate = false;
         _bestCandidateScore = 0f;
         _bestCandidateTieBreak = 0f;
+        _bestJawOpenAngleDeg = 0f;
+        _frozenSpeedObserved = false;
         _pendingRestore = false;
         _stepIndex = -1;
         _stepElapsedSeconds = 0f;
@@ -1431,41 +2059,9 @@ public sealed unsafe class SkeletonScanner : IDisposable
         return DawntrailFacialBones.IsGenuineExpressionBone(boneName);
     }
 
-    private static bool MatchesBoneRegion(string boneName, BoneRegionFilter filter)
+    private static bool MatchesBoneRegion(string boneName, FacialBoneRegion filter)
     {
-        return filter switch
-        {
-            BoneRegionFilter.AllFacial => true,
-            BoneRegionFilter.EyelidOnly =>
-                boneName.Contains("mab", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("dmemoto", StringComparison.OrdinalIgnoreCase),
-            BoneRegionFilter.JawAndLipsOnly =>
-                boneName.Contains("ago", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("lip", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("haguki", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("bero", StringComparison.OrdinalIgnoreCase),
-            BoneRegionFilter.MouthAndCheekOnly =>
-                boneName.Contains("ago", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("lip", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("haguki", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("bero", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("hoho", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("shoho", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("dhoho", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("hana", StringComparison.OrdinalIgnoreCase),
-            BoneRegionFilter.BrowOnly =>
-                boneName.Contains("mayu", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("miken", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("uhana", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("hana", StringComparison.OrdinalIgnoreCase),
-            BoneRegionFilter.CheekOnly =>
-                boneName.Contains("hoho", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("shoho", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("dhoho", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("dmemoto", StringComparison.OrdinalIgnoreCase)
-                || boneName.Contains("mabdn", StringComparison.OrdinalIgnoreCase),
-            _ => true,
-        };
+        return DawntrailFacialBones.MatchesRegion(boneName, filter);
     }
 
     private static float ComputeQuaternionAngleRadians(Quaternion a, Quaternion b)
@@ -1591,17 +2187,25 @@ public sealed unsafe class SkeletonScanner : IDisposable
         Single = 0,
         Paired = 1,
         SurprisedComposite = 2,
+        WinkAutoSide = 3,
+        JawPeakUpgrade = 4,
     }
 
-    private enum BoneRegionFilter
-    {
-        AllFacial = 0,
-        EyelidOnly = 1,
-        JawAndLipsOnly = 2,
-        MouthAndCheekOnly = 3,
-        BrowOnly = 4,
-        CheekOnly = 5,
-    }
+    private readonly record struct ActionTimelineCandidate(
+        ushort RowId,
+        string Key,
+        string NormalizedKey,
+        byte Stance,
+        byte Slot);
+
+    private readonly record struct DiscoveryTelemetry(
+        int TotalActionTimelineRows,
+        int FacialPoseKeyCount,
+        int SpeakKeyCount,
+        int ExpressionEmoteCount,
+        ushort BaseFacialTimelineId,
+        ushort SpeakStopTimelineId,
+        string DiscoveryError);
 
     private readonly record struct TimelineStepSpec(
         string Key,
@@ -1612,20 +2216,22 @@ public sealed unsafe class SkeletonScanner : IDisposable
         bool IsDynamicPeak,
         float DurationSeconds,
         ExpressionTargetKind TargetKind,
-        BoneRegionFilter RegionFilter,
+        FacialBoneRegion RegionFilter,
         BlendShapeId PrimaryShape,
-        BlendShapeId? SecondaryShape);
+        BlendShapeId? SecondaryShape,
+        ushort FallbackTimelineId);
 
     private sealed record BootstrapStep(
         string Key,
         string Label,
         ushort TimelineId,
+        string ResolvedKey,
         uint Slot,
         bool IsLipsOverride,
         bool IsDynamicPeak,
         float DurationSeconds,
         ExpressionTargetKind TargetKind,
-        BoneRegionFilter RegionFilter,
+        FacialBoneRegion RegionFilter,
         BlendShapeId PrimaryShape,
         BlendShapeId? SecondaryShape);
 

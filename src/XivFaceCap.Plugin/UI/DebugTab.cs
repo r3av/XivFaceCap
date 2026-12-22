@@ -35,6 +35,8 @@ public sealed class DebugTab
     private readonly Func<XivFaceCap.Core.Processing.TrackingPipelineResult?>? _getLatestPipelineResult;
     private readonly Func<string>? _getActiveHookStage;
     private readonly Func<int>? _getLastAppliedBoneCount;
+    private readonly Func<RigPoseProfile?>? _getActiveProfile;
+    private readonly Func<IReadOnlyList<BoneDelta>>? _getActiveBoneDeltas;
 
     private readonly Dictionary<int, string> _boneNameByIndex = new();
     private readonly List<ScannedBoneInfo> _filteredBones = new();
@@ -45,12 +47,17 @@ public sealed class DebugTab
 
     private bool _facialBonesOnly = true;
     private bool _hideZeroBlendShapes;
+    private int _selectedTestTimelineIndex;
     private string _boneFilter = string.Empty;
     private string _blendShapeFilter = string.Empty;
     private string _lastExportedPath = string.Empty;
     private string _profileActionNotice = string.Empty;
     private string _profileActionError = string.Empty;
     private string _boneCopyNotice = string.Empty;
+    private string _activeProfileCopyNotice = string.Empty;
+    private string _diagnosticsCopyNotice = string.Empty;
+    private string _testerStatusMessage = string.Empty;
+    private bool _testerStatusSuccess;
 
     public DebugTab(
         GposeActorService gposeActorService,
@@ -61,7 +68,9 @@ public sealed class DebugTab
         Action<RigPoseProfile>? onProfileExported = null,
         Func<XivFaceCap.Core.Processing.TrackingPipelineResult?>? getLatestPipelineResult = null,
         Func<string>? getActiveHookStage = null,
-        Func<int>? getLastAppliedBoneCount = null)
+        Func<int>? getLastAppliedBoneCount = null,
+        Func<RigPoseProfile?>? getActiveProfile = null,
+        Func<IReadOnlyList<BoneDelta>>? getActiveBoneDeltas = null)
     {
         _gposeActorService = gposeActorService ?? throw new ArgumentNullException(nameof(gposeActorService));
         _skeletonScanner = skeletonScanner ?? throw new ArgumentNullException(nameof(skeletonScanner));
@@ -72,6 +81,8 @@ public sealed class DebugTab
         _getLatestPipelineResult = getLatestPipelineResult;
         _getActiveHookStage = getActiveHookStage;
         _getLastAppliedBoneCount = getLastAppliedBoneCount;
+        _getActiveProfile = getActiveProfile;
+        _getActiveBoneDeltas = getActiveBoneDeltas;
     }
 
     public void Draw()
@@ -97,6 +108,12 @@ public sealed class DebugTab
         DrawScannerAndBootstrap(actor, bootstrapStatus);
         ImGui.Spacing();
         ImGui.Separator();
+        ImGui.Spacing();
+
+        DrawActiveProfileAndDeltasSection();
+        ImGui.Spacing();
+
+        DrawDiagnosticsAndExpressionTesterSection(actor);
         ImGui.Spacing();
 
         DrawScannedBonesSection(snapshot);
@@ -195,7 +212,7 @@ public sealed class DebugTab
         }
 
         ImGui.SameLine();
-        if (ImGui.Button("Run 5s Auto-Bootstrap Profiler", Vector2.Zero) && actor is not null)
+        if (ImGui.Button("Run Auto-Bootstrap Face Scan", Vector2.Zero) && actor is not null)
         {
             ExecuteAutoBootstrap(actor);
         }
@@ -307,6 +324,280 @@ public sealed class DebugTab
         {
             UiHelpers.ColoredText(StatusColors.Connected, _profileActionNotice);
         }
+    }
+
+    private void DrawActiveProfileAndDeltasSection()
+    {
+        if (!ImGui.CollapsingHeader("Active Profile & Live Output Deltas", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            return;
+        }
+
+        RigPoseProfile? activeProfile = _getActiveProfile?.Invoke();
+        if (activeProfile is null)
+        {
+            UiHelpers.ColoredText(StatusColors.Muted, "Active Profile: (none loaded)");
+        }
+        else
+        {
+            int mappedShapes = activeProfile.Entries.Count;
+            int genuineCount = DawntrailFacialBones.CountGenuineExpressionEntries(activeProfile);
+            ImGui.TextUnformatted(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Active Profile: {activeProfile.Id} ({mappedShapes} shapes, {genuineCount} genuine j_f_* deltas)"));
+
+            if (ImGui.Button("Copy Active Profile JSON", Vector2.Zero))
+            {
+                try
+                {
+                    ImGui.SetClipboardText(ProfileSerializer.Serialize(activeProfile));
+                    _activeProfileCopyNotice = "Copied active profile JSON.";
+                }
+                catch (Exception ex)
+                {
+                    _activeProfileCopyNotice = $"Copy failed: {ex.Message}";
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_activeProfileCopyNotice))
+            {
+                ImGui.SameLine();
+                UiHelpers.ColoredText(StatusColors.Connected, _activeProfileCopyNotice);
+            }
+        }
+
+        IReadOnlyList<BoneDelta> activeDeltas = _getActiveBoneDeltas?.Invoke() ?? [];
+        ImGui.TextUnformatted(
+            string.Create(CultureInfo.InvariantCulture, $"Live Output BoneDelta[]: {activeDeltas.Count} active"));
+
+        if (activeDeltas.Count > 0)
+        {
+            int shown = 0;
+            foreach (BoneDelta delta in activeDeltas
+                .OrderByDescending(static d => ComputeDeltaAngleDegrees(d.RotationDelta) + (d.TranslationDelta.Length() * 2000f))
+                .Take(8))
+            {
+                float deg = ComputeDeltaAngleDegrees(delta.RotationDelta);
+                float mm = delta.TranslationDelta.Length() * 1000f;
+                UiHelpers.ColoredText(
+                    StatusColors.Muted,
+                    string.Create(CultureInfo.InvariantCulture, $"  {delta.BoneName}: {deg:0.0}° | {mm:0.00} mm"));
+                shown++;
+            }
+
+            if (activeDeltas.Count > shown)
+            {
+                UiHelpers.ColoredText(
+                    StatusColors.Muted,
+                    string.Create(CultureInfo.InvariantCulture, $"  ... +{activeDeltas.Count - shown} more"));
+            }
+        }
+    }
+
+    private void DrawDiagnosticsAndExpressionTesterSection(ResolvedGposeActor? actor)
+    {
+        if (!ImGui.CollapsingHeader("Scan Diagnostics & Expression Tester", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            return;
+        }
+
+        if (actor is not null)
+        {
+            UiHelpers.ColoredText(StatusColors.Muted, $"Live Actor: {_skeletonScanner.InspectLiveTimelineState(actor)}");
+        }
+        else
+        {
+            UiHelpers.ColoredText(StatusColors.Muted, "Live Actor: Enter GPose and select a character to test expressions.");
+        }
+
+        IReadOnlyList<DiscoveredExpressionTimeline> testTimelines = _skeletonScanner.GetAvailableTestTimelines();
+        bool isRunningScan = _skeletonScanner.BootstrapStatus.State == AutoBootstrapState.Running;
+        bool canTest = actor is not null && !isRunningScan;
+
+        ImGui.BeginDisabled(!canTest);
+        if (ImGui.Button("Lips 1 (Whisper)", Vector2.Zero) && actor is not null)
+        {
+            RunLipsQuickTest(actor, testTimelines, "Lips 1", 628);
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("Lips 2 (Normal)", Vector2.Zero) && actor is not null)
+        {
+            RunLipsQuickTest(actor, testTimelines, "Lips 2", 631);
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("Lips 3 (Shout)", Vector2.Zero) && actor is not null)
+        {
+            RunLipsQuickTest(actor, testTimelines, "Lips 3", 634);
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("Stop Lips", Vector2.Zero) && actor is not null)
+        {
+            _testerStatusSuccess = _skeletonScanner.TryPreviewTimeline(actor, 0, isLipsOverride: true, out _testerStatusMessage);
+        }
+
+        if (testTimelines.Count > 0)
+        {
+            if (_selectedTestTimelineIndex < 0 || _selectedTestTimelineIndex >= testTimelines.Count)
+            {
+                _selectedTestTimelineIndex = 0;
+            }
+
+            ImGui.SetNextItemWidth(240f);
+            string comboItems = BuildExpressionComboItems(testTimelines);
+            ImGui.Combo("##exprTesterCombo", ref _selectedTestTimelineIndex, comboItems);
+
+            ImGui.SameLine();
+            if (ImGui.Button("Play Expression", Vector2.Zero) && actor is not null)
+            {
+                DiscoveredExpressionTimeline selected = testTimelines[_selectedTestTimelineIndex];
+                _testerStatusSuccess = _skeletonScanner.TryPreviewTimeline(
+                    actor,
+                    selected.TimelineId,
+                    selected.IsLipsOverride,
+                    out _testerStatusMessage);
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button("Reset Face", Vector2.Zero) && actor is not null)
+            {
+                _testerStatusSuccess = _skeletonScanner.TryResetPreviewTimelines(actor, out _testerStatusMessage);
+            }
+        }
+
+        ImGui.EndDisabled();
+
+        if (!string.IsNullOrWhiteSpace(_testerStatusMessage))
+        {
+            UiHelpers.ColoredText(
+                _testerStatusSuccess ? StatusColors.Connected : StatusColors.Warning,
+                _testerStatusMessage);
+        }
+
+        ImGui.Spacing();
+        BootstrapDiagnosticReport? report = _skeletonScanner.LastDiagnostics;
+        if (report is null)
+        {
+            UiHelpers.ColoredText(StatusColors.Muted, "Last Scan Report: (run Auto-Bootstrap Face Scan first)");
+            return;
+        }
+
+        UiHelpers.ColoredText(
+            report.FrozenSpeedObserved ? StatusColors.Warning : StatusColors.Muted,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"Last Scan: {report.TotalActionTimelineRows} rows | {report.FacialPoseKeyCount} facial/pose | {report.SpeakKeyCount} speak | {report.ExpressionEmoteCount} emotes | BaseTL={report.BaseFacialTimelineId} StopTL={report.SpeakStopTimelineId} | Frozen={report.FrozenSpeedObserved}"));
+
+        if (!string.IsNullOrWhiteSpace(report.DiscoveryError))
+        {
+            UiHelpers.ColoredText(StatusColors.Error, $"Discovery Error: {report.DiscoveryError}");
+        }
+
+        if (ImGui.Button("Copy Scan Diagnostics", Vector2.Zero))
+        {
+            try
+            {
+                ImGui.SetClipboardText(_skeletonScanner.FormatDiagnosticsReport());
+                _diagnosticsCopyNotice = "Copied diagnostics report.";
+            }
+            catch (Exception ex)
+            {
+                _diagnosticsCopyNotice = $"Copy failed: {ex.Message}";
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_diagnosticsCopyNotice))
+        {
+            ImGui.SameLine();
+            UiHelpers.ColoredText(StatusColors.Connected, _diagnosticsCopyNotice);
+        }
+
+        if (report.Steps.Count > 0 && ImGui.BeginTable("##scanDiagnosticsTable", 5, ScrollTableFlags, new Vector2(0f, 180f), 0f))
+        {
+            ImGui.TableSetupColumn("Step", ImGuiTableColumnFlags.WidthStretch, 1.2f, 0u);
+            ImGui.TableSetupColumn("Timeline", ImGuiTableColumnFlags.WidthStretch, 1.3f, 0u);
+            ImGui.TableSetupColumn("Moved", ImGuiTableColumnFlags.WidthFixed, 52f, 0u);
+            ImGui.TableSetupColumn("Max° / mm", ImGuiTableColumnFlags.WidthFixed, 86f, 0u);
+            ImGui.TableSetupColumn("Shapes", ImGuiTableColumnFlags.WidthStretch, 1.5f, 0u);
+            ImGui.TableSetupScrollFreeze(0, 1);
+            ImGui.TableHeadersRow();
+
+            for (int i = 0; i < report.Steps.Count; i++)
+            {
+                BootstrapStepDiagnostic step = report.Steps[i];
+                ImGui.TableNextRow();
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(step.Label);
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(string.Create(CultureInfo.InvariantCulture, $"{step.TimelineId} ({step.ResolvedKey})"));
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(step.MovedBoneCount.ToString(CultureInfo.InvariantCulture));
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(string.Create(CultureInfo.InvariantCulture, $"{step.MaxAngleDegrees:0.0}°/{step.MaxTranslationMm:0.0}"));
+
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(step.PopulatedShapes.Count > 0 ? string.Join(", ", step.PopulatedShapes) : "-");
+            }
+
+            ImGui.EndTable();
+        }
+    }
+
+    private void RunLipsQuickTest(
+        ResolvedGposeActor actor,
+        IReadOnlyList<DiscoveredExpressionTimeline> testTimelines,
+        string prefix,
+        ushort fallbackTimelineId)
+    {
+        ushort timelineId = fallbackTimelineId;
+        for (int i = 0; i < testTimelines.Count; i++)
+        {
+            if (testTimelines[i].IsLipsOverride && testTimelines[i].Label.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                timelineId = testTimelines[i].TimelineId;
+                break;
+            }
+        }
+
+        _testerStatusSuccess = _skeletonScanner.TryPreviewTimeline(actor, timelineId, isLipsOverride: true, out _testerStatusMessage);
+    }
+
+    private static string BuildExpressionComboItems(IReadOnlyList<DiscoveredExpressionTimeline> items)
+    {
+        var sb = new StringBuilder(items.Count * 32);
+        for (int i = 0; i < items.Count; i++)
+        {
+            string kindTag = items[i].IsLipsOverride ? " [Lips]" : string.Empty;
+            sb.Append(items[i].Label);
+            sb.Append(kindTag);
+            sb.Append(" (");
+            sb.Append(items[i].TimelineId.ToString(CultureInfo.InvariantCulture));
+            sb.Append(')');
+            sb.Append('\0');
+        }
+
+        sb.Append('\0');
+        return sb.ToString();
+    }
+
+    private static float ComputeDeltaAngleDegrees(Quaternion q)
+    {
+        float lenSq = q.LengthSquared();
+        if (!float.IsFinite(lenSq) || lenSq < 1e-12f)
+        {
+            return 0f;
+        }
+
+        Quaternion unit = Quaternion.Normalize(q);
+        float absW = Math.Clamp(MathF.Abs(unit.W), 0f, 1f);
+        return 2f * MathF.Acos(absW) * (180f / MathF.PI);
     }
 
     private void DrawScannedBonesSection(SkeletonScanSnapshot? snapshot)
