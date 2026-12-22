@@ -212,9 +212,15 @@ public sealed class DebugTab
         }
 
         ImGui.SameLine();
-        if (ImGui.Button("Run Auto-Bootstrap Face Scan", Vector2.Zero) && actor is not null)
+        if (ImGui.Button("Run Instant Face Scan (PAP)", Vector2.Zero) && actor is not null)
         {
             ExecuteAutoBootstrap(actor);
+        }
+
+        ImGui.SameLine();
+        if (ImGui.Button("Run Legacy Live Scan (7 sec)", Vector2.Zero) && actor is not null)
+        {
+            ExecuteLegacyAutoBootstrap(actor);
         }
 
         ImGui.EndDisabled();
@@ -489,7 +495,22 @@ public sealed class DebugTab
             report.FrozenSpeedObserved ? StatusColors.Warning : StatusColors.Muted,
             string.Create(
                 CultureInfo.InvariantCulture,
-                $"Last Scan: {report.TotalActionTimelineRows} rows | {report.FacialPoseKeyCount} facial/pose | {report.SpeakKeyCount} speak | {report.ExpressionEmoteCount} emotes | BaseTL={report.BaseFacialTimelineId} StopTL={report.SpeakStopTimelineId} | Frozen={report.FrozenSpeedObserved}"));
+                $"Last Scan [{report.ScanMode}]: {report.Steps.Count} steps | {report.TotalActionTimelineRows} rows | {report.FacialPoseKeyCount} facial | {report.SpeakKeyCount} speak | {report.ExpressionEmoteCount} emotes | BaseTL={report.BaseFacialTimelineId} StopTL={report.SpeakStopTimelineId} | Frozen={report.FrozenSpeedObserved}"));
+
+        if (!string.IsNullOrWhiteSpace(report.FaceSkeletonPath))
+        {
+            UiHelpers.ColoredText(StatusColors.Muted, $"Face Skeleton: {report.FaceSkeletonPath}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(report.FacePapDirectory))
+        {
+            UiHelpers.ColoredText(StatusColors.Muted, $"Face PAP Dir: {report.FacePapDirectory}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(report.JawCandidatesSummary))
+        {
+            UiHelpers.ColoredText(StatusColors.Muted, $"Jaw Candidates: {report.JawCandidatesSummary}");
+        }
 
         if (!string.IsNullOrWhiteSpace(report.DiscoveryError))
         {
@@ -831,6 +852,21 @@ public sealed class DebugTab
         catch (Exception ex)
         {
             _profileActionError = $"Failed to start auto-bootstrap: {ex.Message}";
+        }
+    }
+
+    private void ExecuteLegacyAutoBootstrap(ResolvedGposeActor actor)
+    {
+        try
+        {
+            _lastExportedPath = string.Empty;
+            _profileActionNotice = string.Empty;
+            _profileActionError = string.Empty;
+            _skeletonScanner.StartLegacyLiveBootstrap(actor);
+        }
+        catch (Exception ex)
+        {
+            _profileActionError = $"Failed to start legacy live scan: {ex.Message}";
         }
     }
 

@@ -1,14 +1,23 @@
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
+using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
+using FFXIVClientStructs.Havok.Animation;
+using FFXIVClientStructs.Havok.Animation.Animation;
+using FFXIVClientStructs.Havok.Animation.Playback;
+using FFXIVClientStructs.Havok.Animation.Playback.Control;
 using FFXIVClientStructs.Havok.Animation.Rig;
 using FFXIVClientStructs.Havok.Common.Base.Container.Array;
 using FFXIVClientStructs.Havok.Common.Base.Math.QsTransform;
+using FFXIVClientStructs.Havok.Common.Base.Types;
+using FFXIVClientStructs.Havok.Common.Serialize.Resource;
+using FFXIVClientStructs.Havok.Common.Serialize.Util;
 using Lumina.Excel;
 using Lumina.Excel.Sheets;
 using XivFaceCap.Core.Model;
@@ -70,7 +79,11 @@ public sealed record BootstrapDiagnosticReport(
     ushort SpeakStopTimelineId,
     bool FrozenSpeedObserved,
     string DiscoveryError,
-    IReadOnlyList<BootstrapStepDiagnostic> Steps);
+    IReadOnlyList<BootstrapStepDiagnostic> Steps,
+    string ScanMode = "LiveTimeline",
+    string FaceSkeletonPath = "",
+    string FacePapDirectory = "",
+    string JawCandidatesSummary = "");
 
 /// <summary>
 /// Discovered in-game facial expression or GPose speaking timeline available for manual preview testing.
@@ -334,6 +347,61 @@ public sealed unsafe class SkeletonScanner : IDisposable
             return false;
         }
 
+        if (TryRunDirectPapBootstrap(actor, gameObject, characterBase, out string fallbackReason))
+        {
+            return true;
+        }
+
+        _log.Information("Direct Havok .pap face scan unavailable ({Reason}); falling back to live GPose timeline scan.", fallbackReason);
+        return StartLegacyLiveBootstrapInternal(actor, gameObject, character, characterBase, skeleton);
+    }
+
+    public bool StartLegacyLiveBootstrap(ResolvedGposeActor actor)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (actor is null || actor.Address == nint.Zero)
+        {
+            FailBootstrap("No valid GPose actor is currently selected.");
+            return false;
+        }
+
+        if (BootstrapStatus.State == AutoBootstrapState.Running)
+        {
+            FailBootstrap("Auto-bootstrap is already running.");
+            return false;
+        }
+
+        if (!TryGetCharacterBase(actor.Address, out GameObject* gameObject, out CharacterBase* characterBase, out string error))
+        {
+            FailBootstrap(error);
+            return false;
+        }
+
+        Character* character = gameObject->IsCharacter() ? gameObject->GetAsCharacter() : null;
+        if (character == null)
+        {
+            FailBootstrap("Selected GPose actor is not a Character and cannot play expression timelines.");
+            return false;
+        }
+
+        Skeleton* skeleton = characterBase->Skeleton;
+        if (skeleton == null || skeleton->PartialSkeletons == null || skeleton->PartialSkeletonCount == 0 || skeleton->PartialSkeletonCount > MaxPartialSkeletons)
+        {
+            FailBootstrap("Selected actor has no readable skeleton.");
+            return false;
+        }
+
+        return StartLegacyLiveBootstrapInternal(actor, gameObject, character, characterBase, skeleton);
+    }
+
+    private bool StartLegacyLiveBootstrapInternal(
+        ResolvedGposeActor actor,
+        GameObject* gameObject,
+        Character* character,
+        CharacterBase* characterBase,
+        Skeleton* skeleton)
+    {
         List<BootstrapStep> discoveredSteps = DiscoverBootstrapSteps(out ushort baseFacialTimelineId, out ushort speakStopTimelineId, out DiscoveryTelemetry telemetry);
         _discoveryTelemetry = telemetry;
         _activeActorName = actor.Name;
@@ -656,7 +724,23 @@ public sealed unsafe class SkeletonScanner : IDisposable
 
         var sb = new StringBuilder(1024);
         sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"XivFaceCap Auto-Bootstrap Diagnostics ({report.CapturedUtc:O})"));
+        sb.AppendLine($"ScanMode: {report.ScanMode}");
         sb.AppendLine($"Actor: {report.ActorSummary}");
+        if (!string.IsNullOrWhiteSpace(report.FaceSkeletonPath))
+        {
+            sb.AppendLine($"FaceSkeleton: {report.FaceSkeletonPath}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(report.FacePapDirectory))
+        {
+            sb.AppendLine($"FacePapDir: {report.FacePapDirectory}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(report.JawCandidatesSummary))
+        {
+            sb.AppendLine($"JawCandidates: {report.JawCandidatesSummary}");
+        }
+
         sb.AppendLine(string.Create(
             CultureInfo.InvariantCulture,
             $"Discovery: ActionTimelineRows={report.TotalActionTimelineRows}, FacialPoseKeys={report.FacialPoseKeyCount}, SpeakKeys={report.SpeakKeyCount}, ExpressionEmotes={report.ExpressionEmoteCount}, BaseFacialTL={report.BaseFacialTimelineId}, SpeakStopTL={report.SpeakStopTimelineId}"));
@@ -1650,7 +1734,1129 @@ public sealed unsafe class SkeletonScanner : IDisposable
         }
     }
 
-    private RigPoseProfile BuildGeneratedProfile()
+    private const float PapSampleFps = 30.0f;
+    private const int MaxPapSamplesPerClip = 120;
+    private const float MaxPapDurationSeconds = 10.0f;
+    private const float MinCleanSpeakingJawAngleDeg = 6.0f;
+    private const int MaxPapAnimationCount = 512;
+    private const uint PapMagic = 0x20706170u; // "pap "
+
+    private static readonly string[] JawOpenCandidateClips =
+    [
+        "cfxl_lip_sho1",
+        "cfxl_lip_sho2",
+        "cfxl_lip_nor1",
+        "cfxl_lip_nor2",
+        "scream",
+        "laugh_st",
+        "surprised",
+        "pant",
+        "sigh",
+    ];
+
+    private static readonly string[] WinkAndSquintClips =
+    [
+        "wink_l",
+        "wink",
+        "bright_cl_l",
+        "bright_cl_r",
+        "toobright_l",
+        "toobright_r",
+    ];
+
+    private static readonly DirectPapStepSpec[] DirectPapSteps =
+    [
+        new("blink", "Blink", ["cfxb_blink1", "bow", "meditate"], ExpressionTargetKind.Paired, FacialBoneRegion.EyelidOnly, BlendShapeId.EyeBlinkLeft, BlendShapeId.EyeBlinkRight),
+        new("gaze_up", "Gaze Up Lids", ["ex_sisen_up"], ExpressionTargetKind.Paired, FacialBoneRegion.EyelidOnly, BlendShapeId.EyeLookUpLeft, BlendShapeId.EyeLookUpRight),
+        new("gaze_down", "Gaze Down Lids", ["ex_sisen_down"], ExpressionTargetKind.Paired, FacialBoneRegion.EyelidOnly, BlendShapeId.EyeLookDownLeft, BlendShapeId.EyeLookDownRight),
+        new("funnel", "Funnel (O)", ["ho", "oho", "surprised", "freeze", "stunned"], ExpressionTargetKind.Single, FacialBoneRegion.JawAndLipsOnly, BlendShapeId.MouthFunnel, null),
+        new("pucker", "Pucker (OO)", ["kiss", "hu", "uh"], ExpressionTargetKind.Single, FacialBoneRegion.MouthAndCheekOnly, BlendShapeId.MouthPucker, null),
+        new("smile", "Smile", ["smile_st", "smile", "happysmile"], ExpressionTargetKind.Paired, FacialBoneRegion.MouthAndCheekOnly, BlendShapeId.MouthSmileLeft, BlendShapeId.MouthSmileRight),
+        new("stretch", "Big Grin (Stretch)", ["grin", "wicked_grin", "bizsmile"], ExpressionTargetKind.Paired, FacialBoneRegion.MouthAndCheekOnly, BlendShapeId.MouthStretchLeft, BlendShapeId.MouthStretchRight),
+        new("dimple", "Soft Smile (Dimple)", ["smile_wk", "hazysmile"], ExpressionTargetKind.Paired, FacialBoneRegion.MouthAndCheekOnly, BlendShapeId.MouthDimpleLeft, BlendShapeId.MouthDimpleRight),
+        new("frown", "Frown (Sad)", ["cry", "f_upset", "sulk"], ExpressionTargetKind.Paired, FacialBoneRegion.MouthAndCheekOnly, BlendShapeId.MouthFrownLeft, BlendShapeId.MouthFrownRight),
+        new("press", "Press (Clench)", ["clench", "clench_st", "salute"], ExpressionTargetKind.Paired, FacialBoneRegion.JawAndLipsOnly, BlendShapeId.MouthPressLeft, BlendShapeId.MouthPressRight),
+        new("shrug_lower", "Lower Lip Shrug", ["f_umm", "sulk", "complain"], ExpressionTargetKind.Single, FacialBoneRegion.JawAndLipsOnly, BlendShapeId.MouthShrugLower, null),
+        new("lower_down", "Lower Lip Down", ["ouch_st", "fear"], ExpressionTargetKind.Paired, FacialBoneRegion.LowerLipOnly, BlendShapeId.MouthLowerDownLeft, BlendShapeId.MouthLowerDownRight),
+        new("sneer", "Nose Sneer", ["bad", "scowl", "f_scornful"], ExpressionTargetKind.Paired, FacialBoneRegion.NoseAndUpperLipOnly, BlendShapeId.NoseSneerLeft, BlendShapeId.NoseSneerRight),
+        new("eye_wide", "Eye Wide", ["surprised", "shock", "what", "fear"], ExpressionTargetKind.Paired, FacialBoneRegion.EyelidOnly, BlendShapeId.EyeWideLeft, BlendShapeId.EyeWideRight),
+        new("brow_outer_up", "Brow Outer Up", ["surprised", "what", "what2"], ExpressionTargetKind.Paired, FacialBoneRegion.BrowOnly, BlendShapeId.BrowOuterUpLeft, BlendShapeId.BrowOuterUpRight),
+        new("brow_inner_up", "Brow Inner Up", ["worry", "cry", "surprised"], ExpressionTargetKind.Single, FacialBoneRegion.BrowOnly, BlendShapeId.BrowInnerUp, null),
+        new("brow_down", "Brow Down", ["angry_st", "angry", "spewing", "doubtful"], ExpressionTargetKind.Paired, FacialBoneRegion.BrowOnly, BlendShapeId.BrowDownLeft, BlendShapeId.BrowDownRight),
+        new("cheek_squint", "Cheek Squint", ["satisfied", "ouch_st"], ExpressionTargetKind.Paired, FacialBoneRegion.CheekOnly, BlendShapeId.CheekSquintLeft, BlendShapeId.CheekSquintRight),
+    ];
+
+    private bool TryRunDirectPapBootstrap(
+        ResolvedGposeActor actor,
+        GameObject* gameObject,
+        CharacterBase* characterBase,
+        out string fallbackReason)
+    {
+        fallbackReason = string.Empty;
+        Skeleton* skeleton = characterBase->Skeleton;
+        if (skeleton == null || skeleton->PartialSkeletons == null || skeleton->PartialSkeletonCount == 0)
+        {
+            fallbackReason = "Actor has no partial skeletons.";
+            return false;
+        }
+
+        if (!TryFindBestFaceSkeleton(skeleton, out int facePartialIndex, out hkaSkeleton* faceSkeleton, out string faceSkeletonPath))
+        {
+            fallbackReason = "No face partial skeleton containing j_f_* bones was found.";
+            return false;
+        }
+
+        if (faceSkeleton->ReferencePose.Length != faceSkeleton->Bones.Length || faceSkeleton->ReferencePose.Data == null)
+        {
+            fallbackReason = "Face skeleton is missing ReferencePose data.";
+            return false;
+        }
+
+        var loadedResources = new List<nint>();
+        var residentBindings = new Dictionary<string, (nint BindingPtr, string FullName)>(StringComparer.Ordinal);
+        var nonresidentCache = new Dictionary<string, (nint BindingPtr, string FullName)?>(StringComparer.Ordinal);
+        string animDir = string.Empty;
+
+        try
+        {
+            if (characterBase->GetModelType() == CharacterBase.ModelType.Human)
+            {
+                Human* human = (Human*)characterBase;
+                if (human->FacePapHandle != null)
+                {
+                    string residentPath = ReadStdString(&human->FacePapHandle->FileName).Replace('\\', '/');
+                    animDir = ExtractAnimDirectoryFromResidentPath(residentPath);
+
+                    if (human->FacePapHandle->HavokAnimationContainer != null)
+                    {
+                        IndexResidentHandleBindings(human->FacePapHandle, residentBindings);
+                    }
+                }
+
+                if (animDir.Length == 0 && faceSkeletonPath.Length > 0)
+                {
+                    animDir = DeriveAnimDirectoryFromSkeletonPath(faceSkeletonPath);
+                }
+
+                if (animDir.Length == 0 && human->RaceSexId > 0 && human->FaceId > 0)
+                {
+                    animDir = string.Create(CultureInfo.InvariantCulture, $"chara/human/c{human->RaceSexId:D4}/animation/f{human->FaceId:D4}");
+                }
+            }
+            else if (faceSkeletonPath.Length > 0)
+            {
+                animDir = DeriveAnimDirectoryFromSkeletonPath(faceSkeletonPath);
+            }
+
+            if (residentBindings.Count == 0 && animDir.Length > 0)
+            {
+                TryLoadPapFileBindings(
+                    $"{animDir}/resident/face.pap",
+                    loadedResources,
+                    residentBindings,
+                    addStrippedPrefixAliases: true);
+            }
+
+            if (residentBindings.Count == 0 && animDir.Length == 0)
+            {
+                fallbackReason = "Could not resolve resident face.pap or animation directory for actor.";
+                return false;
+            }
+
+            hkaAnimationBinding* baseNormalBinding = null;
+            if (residentBindings.TryGetValue("cfxf_base", out (nint BindingPtr, string FullName) baseEntry))
+            {
+                hkaAnimationBinding* candidateBase = (hkaAnimationBinding*)baseEntry.BindingPtr;
+                if (candidateBase != null && candidateBase->BlendHint.Value == hkaAnimationBinding.BlendHintEnum.Normal)
+                {
+                    baseNormalBinding = candidateBase;
+                }
+            }
+
+            ClearActiveState();
+            _activeActorAddress = actor.Address;
+            _activeActorEntityId = actor.EntityId;
+            _activeActorName = actor.Name;
+            _activeActorMetadata = actor.Metadata with { HeadScale = ReadHeadScale(gameObject, characterBase) };
+
+            string[] faceBoneNames = ReadBoneNames(faceSkeleton, faceSkeleton->Bones.Length);
+            Dictionary<BoneCaptureKey, LocalBoneTransform> neutralPose = baseNormalBinding != null
+                ? SampleBindingPeakPose(
+                    facePartialIndex,
+                    faceSkeleton,
+                    faceBoneNames,
+                    baseNormalBinding,
+                    baseNormalBinding: null,
+                    neutralPose: null,
+                    FacialBoneRegion.AllFacial,
+                    scoreByJawFirst: false,
+                    singleFrameAtZero: true,
+                    out _,
+                    out _,
+                    out _,
+                    out _) ?? CaptureReferencePoseDictionary(facePartialIndex, faceSkeleton, faceBoneNames)
+                : CaptureReferencePoseDictionary(facePartialIndex, faceSkeleton, faceBoneNames);
+
+            if (neutralPose.Count == 0)
+            {
+                ClearActiveState();
+                fallbackReason = "Face skeleton yielded 0 genuine j_f_* bones.";
+                return false;
+            }
+
+            foreach (KeyValuePair<BoneCaptureKey, LocalBoneTransform> pair in neutralPose)
+            {
+                _neutralPose[pair.Key] = pair.Value;
+            }
+
+            // 1. Blink step first so EyeBlinkL/R come cleanly from cfxb_blink1 when available.
+            ExecuteDirectPapStep(
+                DirectPapSteps[0],
+                facePartialIndex,
+                faceSkeleton,
+                faceBoneNames,
+                baseNormalBinding,
+                neutralPose,
+                animDir,
+                residentBindings,
+                nonresidentCache,
+                loadedResources);
+
+            // 2. Winks & eye squints (auto-detects moving eyelid side).
+            for (int i = 0; i < WinkAndSquintClips.Length; i++)
+            {
+                string clip = WinkAndSquintClips[i];
+                if (!TryResolvePapBinding(clip, animDir, residentBindings, nonresidentCache, loadedResources, out (nint BindingPtr, string FullName) resolved))
+                {
+                    continue;
+                }
+
+                Dictionary<BoneCaptureKey, LocalBoneTransform>? peakPose = SampleBindingPeakPose(
+                    facePartialIndex,
+                    faceSkeleton,
+                    faceBoneNames,
+                    (hkaAnimationBinding*)resolved.BindingPtr,
+                    baseNormalBinding,
+                    neutralPose,
+                    FacialBoneRegion.EyelidOnly,
+                    scoreByJawFirst: false,
+                    singleFrameAtZero: false,
+                    out _,
+                    out _,
+                    out _,
+                    out _);
+
+                if (peakPose is not null)
+                {
+                    var winkStep = new BootstrapStep(
+                        clip,
+                        clip,
+                        0,
+                        resolved.FullName,
+                        FacialSlotIndex,
+                        false,
+                        false,
+                        0f,
+                        ExpressionTargetKind.WinkAutoSide,
+                        FacialBoneRegion.EyelidOnly,
+                        BlendShapeId.EyeBlinkLeft,
+                        BlendShapeId.EyeSquintLeft);
+                    RecordStepDeltas(winkStep, peakPose);
+                }
+            }
+
+            // 3. Multi-candidate Jaw Open peak evaluation (prefer clean cfxl_lip_* >= 6°, else widest overall jaw).
+            var jawSummaryParts = new List<string>(JawOpenCandidateClips.Length);
+            Dictionary<BoneCaptureKey, LocalBoneTransform>? bestCleanLipPose = null;
+            string bestCleanLipName = string.Empty;
+            float bestCleanLipJawDeg = 0f;
+            float bestCleanLipEnergy = 0f;
+
+            Dictionary<BoneCaptureKey, LocalBoneTransform>? bestAnyJawPose = null;
+            string bestAnyJawName = string.Empty;
+            float bestAnyJawDeg = 0f;
+            float bestAnyJawEnergy = 0f;
+
+            for (int i = 0; i < JawOpenCandidateClips.Length; i++)
+            {
+                string clip = JawOpenCandidateClips[i];
+                if (!TryResolvePapBinding(clip, animDir, residentBindings, nonresidentCache, loadedResources, out (nint BindingPtr, string FullName) resolved))
+                {
+                    continue;
+                }
+
+                Dictionary<BoneCaptureKey, LocalBoneTransform>? peakPose = SampleBindingPeakPose(
+                    facePartialIndex,
+                    faceSkeleton,
+                    faceBoneNames,
+                    (hkaAnimationBinding*)resolved.BindingPtr,
+                    baseNormalBinding,
+                    neutralPose,
+                    FacialBoneRegion.JawAndLipsOnly,
+                    scoreByJawFirst: true,
+                    singleFrameAtZero: false,
+                    out _,
+                    out _,
+                    out float jawDeg,
+                    out float regionEnergy);
+
+                if (peakPose is null)
+                {
+                    continue;
+                }
+
+                jawSummaryParts.Add(string.Create(CultureInfo.InvariantCulture, $"{clip}:{jawDeg:0.1}d"));
+
+                bool isCleanSpeakingClip = clip.StartsWith("cfxl_lip_", StringComparison.OrdinalIgnoreCase);
+                if (isCleanSpeakingClip
+                    && (bestCleanLipPose is null
+                        || jawDeg > bestCleanLipJawDeg + 0.05f
+                        || (MathF.Abs(jawDeg - bestCleanLipJawDeg) <= 0.05f && regionEnergy > bestCleanLipEnergy)))
+                {
+                    bestCleanLipPose = peakPose;
+                    bestCleanLipName = resolved.FullName;
+                    bestCleanLipJawDeg = jawDeg;
+                    bestCleanLipEnergy = regionEnergy;
+                }
+
+                if (bestAnyJawPose is null
+                    || jawDeg > bestAnyJawDeg + 0.05f
+                    || (MathF.Abs(jawDeg - bestAnyJawDeg) <= 0.05f && regionEnergy > bestAnyJawEnergy))
+                {
+                    bestAnyJawPose = peakPose;
+                    bestAnyJawName = resolved.FullName;
+                    bestAnyJawDeg = jawDeg;
+                    bestAnyJawEnergy = regionEnergy;
+                }
+            }
+
+            Dictionary<BoneCaptureKey, LocalBoneTransform>? chosenJawPose = null;
+            string chosenJawName = string.Empty;
+            if (bestCleanLipPose is not null && bestCleanLipJawDeg >= MinCleanSpeakingJawAngleDeg)
+            {
+                chosenJawPose = bestCleanLipPose;
+                chosenJawName = bestCleanLipName;
+            }
+            else if (bestAnyJawPose is not null)
+            {
+                chosenJawPose = bestAnyJawPose;
+                chosenJawName = bestAnyJawName;
+            }
+
+            if (chosenJawPose is not null)
+            {
+                var jawStep = new BootstrapStep(
+                    "jaw_open",
+                    "Jaw Open (Best Peak)",
+                    0,
+                    chosenJawName,
+                    LipsSlotIndex,
+                    chosenJawName.StartsWith("cfxl_", StringComparison.OrdinalIgnoreCase),
+                    true,
+                    0f,
+                    ExpressionTargetKind.Single,
+                    FacialBoneRegion.JawAndLipsOnly,
+                    BlendShapeId.JawOpen,
+                    null);
+                RecordStepDeltas(jawStep, chosenJawPose);
+            }
+
+            // 4. Remaining gaze eyelid-follow, mouth, nose, brow, and cheek steps.
+            for (int i = 1; i < DirectPapSteps.Length; i++)
+            {
+                ExecuteDirectPapStep(
+                    DirectPapSteps[i],
+                    facePartialIndex,
+                    faceSkeleton,
+                    faceBoneNames,
+                    baseNormalBinding,
+                    neutralPose,
+                    animDir,
+                    residentBindings,
+                    nonresidentCache,
+                    loadedResources);
+            }
+
+            RigPoseProfile profile = BuildGeneratedProfile("havok-pap");
+            ProfileValidationResult validation = ProfileSerializer.Validate(profile);
+            string jawSummary = string.Join(", ", jawSummaryParts);
+            BootstrapStepDiagnostic[] capturedDiagnostics = _stepDiagnostics.ToArray();
+            string actorSummary = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{_activeActorName} (R{_activeActorMetadata.RaceId} T{_activeActorMetadata.TribeId} S{_activeActorMetadata.Gender} H{_activeActorMetadata.HeadId}, Scale {_activeActorMetadata.HeadScale:0.000})");
+
+            if (!validation.IsValid || profile.Entries.Count == 0)
+            {
+                ClearActiveState();
+                fallbackReason = !validation.IsValid
+                    ? "Generated PAP profile failed validation: " + string.Join(" ", validation.Errors)
+                    : "Direct PAP sampling produced 0 expression entries.";
+                return false;
+            }
+
+            string summary = BuildCapturedSummary(profile);
+            int shapeCount = profile.Entries.Count;
+            int totalSteps = capturedDiagnostics.Length;
+
+            LastDiagnostics = new BootstrapDiagnosticReport(
+                DateTimeOffset.UtcNow,
+                actorSummary,
+                0,
+                residentBindings.Count,
+                jawSummaryParts.Count,
+                0,
+                0,
+                0,
+                FrozenSpeedObserved: false,
+                DiscoveryError: string.Empty,
+                Steps: capturedDiagnostics,
+                ScanMode: "DirectPap",
+                FaceSkeletonPath: faceSkeletonPath,
+                FacePapDirectory: animDir,
+                JawCandidatesSummary: jawSummary);
+
+            string completionMessage = $"Instant PAP scan learned {shapeCount} expressions ({summary}) in '{profile.Id}'.";
+            ClearActiveState();
+            BootstrapStatus = new AutoBootstrapStatus(
+                AutoBootstrapState.Completed,
+                "Completed",
+                totalSteps,
+                totalSteps,
+                completionMessage,
+                profile);
+
+            _log.Information(
+                "Completed direct Havok .pap face scan: {Message} | Skeleton={SkeletonPath} | AnimDir={AnimDir} | JawCandidates=[{JawCandidates}]",
+                completionMessage,
+                faceSkeletonPath,
+                animDir,
+                jawSummary);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ClearActiveState();
+            fallbackReason = $"Direct PAP scan threw {ex.GetType().Name}: {ex.Message}";
+            _log.Warning(ex, "Direct Havok .pap face scan failed.");
+            return false;
+        }
+        finally
+        {
+            for (int i = 0; i < loadedResources.Count; i++)
+            {
+                hkResource* resource = (hkResource*)loadedResources[i];
+                if (resource != null)
+                {
+                    resource->RemoveReference();
+                }
+            }
+        }
+    }
+
+    private void ExecuteDirectPapStep(
+        DirectPapStepSpec spec,
+        int facePartialIndex,
+        hkaSkeleton* faceSkeleton,
+        string[] faceBoneNames,
+        hkaAnimationBinding* baseNormalBinding,
+        Dictionary<BoneCaptureKey, LocalBoneTransform> neutralPose,
+        string animDir,
+        Dictionary<string, (nint BindingPtr, string FullName)> residentBindings,
+        Dictionary<string, (nint BindingPtr, string FullName)?> nonresidentCache,
+        List<nint> loadedResources)
+    {
+        for (int i = 0; i < spec.CandidateClips.Length; i++)
+        {
+            string clip = spec.CandidateClips[i];
+            if (!TryResolvePapBinding(clip, animDir, residentBindings, nonresidentCache, loadedResources, out (nint BindingPtr, string FullName) resolved))
+            {
+                continue;
+            }
+
+            Dictionary<BoneCaptureKey, LocalBoneTransform>? peakPose = SampleBindingPeakPose(
+                facePartialIndex,
+                faceSkeleton,
+                faceBoneNames,
+                (hkaAnimationBinding*)resolved.BindingPtr,
+                baseNormalBinding,
+                neutralPose,
+                spec.RegionFilter,
+                scoreByJawFirst: false,
+                singleFrameAtZero: false,
+                out _,
+                out _,
+                out _,
+                out _);
+
+            if (peakPose is null)
+            {
+                continue;
+            }
+
+            var step = new BootstrapStep(
+                spec.Key,
+                spec.Label,
+                0,
+                resolved.FullName,
+                FacialSlotIndex,
+                false,
+                false,
+                0f,
+                spec.TargetKind,
+                spec.RegionFilter,
+                spec.PrimaryShape,
+                spec.SecondaryShape);
+            RecordStepDeltas(step, peakPose);
+            return;
+        }
+    }
+
+    private bool TryResolvePapBinding(
+        string clipName,
+        string animDir,
+        Dictionary<string, (nint BindingPtr, string FullName)> residentBindings,
+        Dictionary<string, (nint BindingPtr, string FullName)?> nonresidentCache,
+        List<nint> loadedResources,
+        out (nint BindingPtr, string FullName) resolved)
+    {
+        string normalized = clipName.Trim().ToLowerInvariant();
+        if (residentBindings.TryGetValue(normalized, out resolved))
+        {
+            return true;
+        }
+
+        string nonresidentName = normalized;
+        if (nonresidentName.StartsWith("cfxf_", StringComparison.Ordinal))
+        {
+            nonresidentName = nonresidentName[5..];
+        }
+        else if (residentBindings.TryGetValue($"cfxf_{normalized}", out resolved))
+        {
+            return true;
+        }
+
+        if (nonresidentCache.TryGetValue(nonresidentName, out (nint BindingPtr, string FullName)? cached))
+        {
+            if (cached.HasValue)
+            {
+                resolved = cached.Value;
+                return true;
+            }
+
+            resolved = default;
+            return false;
+        }
+
+        if (animDir.Length == 0 || normalized.StartsWith("cfxb_", StringComparison.Ordinal) || normalized.StartsWith("cfxl_", StringComparison.Ordinal))
+        {
+            nonresidentCache[nonresidentName] = null;
+            resolved = default;
+            return false;
+        }
+
+        var fileBindings = new Dictionary<string, (nint BindingPtr, string FullName)>(StringComparer.Ordinal);
+        string papPath = $"{animDir}/nonresident/{nonresidentName}.pap";
+        if (TryLoadPapFileBindings(papPath, loadedResources, fileBindings, addStrippedPrefixAliases: true) && fileBindings.Count > 0)
+        {
+            if (fileBindings.TryGetValue($"cfxf_{nonresidentName}", out resolved)
+                || fileBindings.TryGetValue(nonresidentName, out resolved))
+            {
+                nonresidentCache[nonresidentName] = resolved;
+                return true;
+            }
+
+            foreach ((nint BindingPtr, string FullName) first in fileBindings.Values)
+            {
+                resolved = first;
+                nonresidentCache[nonresidentName] = resolved;
+                return true;
+            }
+        }
+
+        nonresidentCache[nonresidentName] = null;
+        resolved = default;
+        return false;
+    }
+
+    private bool TryLoadPapFileBindings(
+        string papPath,
+        List<nint> loadedResources,
+        Dictionary<string, (nint BindingPtr, string FullName)> outputBindings,
+        bool addStrippedPrefixAliases)
+    {
+        try
+        {
+            if (!_dataManager.FileExists(papPath))
+            {
+                return false;
+            }
+
+            Lumina.Data.FileResource? file = _dataManager.GetFile(papPath);
+            if (file?.Data is null || file.Data.Length < 0x1A)
+            {
+                return false;
+            }
+
+            byte[] bytes = file.Data;
+            if (BitConverter.ToUInt32(bytes, 0) != PapMagic)
+            {
+                return false;
+            }
+
+            short count = BitConverter.ToInt16(bytes, 8);
+            int infoOffset = BitConverter.ToInt32(bytes, 0x0E);
+            int havokStart = BitConverter.ToInt32(bytes, 0x12);
+            int havokEnd = BitConverter.ToInt32(bytes, 0x16);
+
+            if (count <= 0
+                || count > MaxPapAnimationCount
+                || infoOffset < 0x1A
+                || infoOffset + ((long)count * 40L) > bytes.Length
+                || havokStart < 0x1A
+                || havokEnd <= havokStart
+                || havokEnd > bytes.Length)
+            {
+                return false;
+            }
+
+            hkBuiltinTypeRegistry* typeRegistryInstance = hkBuiltinTypeRegistry.Instance();
+            if (typeRegistryInstance == null)
+            {
+                return false;
+            }
+
+            var typeInfoRegistry = typeRegistryInstance->GetTypeInfoRegistry();
+            var classNameRegistry = typeRegistryInstance->GetClassNameRegistry();
+            if (typeInfoRegistry == null || classNameRegistry == null)
+            {
+                return false;
+            }
+
+            hkSerializeUtil.LoadOptions options = default;
+            options.TypeInfoRegistry = typeInfoRegistry;
+            options.ClassNameRegistry = classNameRegistry;
+            options.Flags = new hkFlags<hkSerializeUtil.LoadOptionBits, int>
+            {
+                Storage = (int)hkSerializeUtil.LoadOptionBits.Default,
+            };
+
+            hkResource* resource;
+            int havokLength = havokEnd - havokStart;
+            fixed (byte* bufferPtr = bytes)
+            {
+                resource = hkSerializeUtil.LoadFromBuffer(bufferPtr + havokStart, havokLength, null, &options);
+            }
+
+            if (resource == null)
+            {
+                return false;
+            }
+
+            loadedResources.Add((nint)resource);
+            hkRootLevelContainer* root = (hkRootLevelContainer*)resource->GetContentsPointer("hkRootLevelContainer", typeInfoRegistry);
+            if (root == null)
+            {
+                return false;
+            }
+
+            hkaAnimationContainer* container = (hkaAnimationContainer*)root->findObjectByName("hkaAnimationContainer", null);
+            if (container == null || container->Bindings.Data == null || container->Bindings.Length <= 0)
+            {
+                return false;
+            }
+
+            int bindingCount = container->Bindings.Length;
+            for (int i = 0; i < count; i++)
+            {
+                int entryOffset = infoOffset + (i * 40);
+                string rawName = Encoding.ASCII.GetString(bytes, entryOffset, 32).TrimEnd('\0').Trim();
+                short havokIndex = BitConverter.ToInt16(bytes, entryOffset + 34);
+                if (rawName.Length == 0 || (uint)havokIndex >= (uint)bindingCount)
+                {
+                    continue;
+                }
+
+                hkaAnimationBinding* binding = container->Bindings.Data[havokIndex].ptr;
+                if (binding == null || binding->Animation.ptr == null)
+                {
+                    continue;
+                }
+
+                RegisterBindingAlias(outputBindings, rawName, (nint)binding, addStrippedPrefixAliases);
+            }
+
+            return outputBindings.Count > 0;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "Skipping unreadable PAP file '{PapPath}' during direct face scan.", papPath);
+            return false;
+        }
+    }
+
+    private static void IndexResidentHandleBindings(
+        PartialAnimationPackResourceHandle* handle,
+        Dictionary<string, (nint BindingPtr, string FullName)> outputBindings)
+    {
+        hkaAnimationContainer* container = handle->HavokAnimationContainer;
+        if (container == null || container->Bindings.Data == null || container->Bindings.Length <= 0)
+        {
+            return;
+        }
+
+        int bindingCount = container->Bindings.Length;
+        Span<PartialAnimationPackResourceHandle.Animation> anims = handle->Animations;
+        for (int i = 0; i < anims.Length; i++)
+        {
+            string? rawName = anims[i].NameString?.Trim();
+            ushort havokIndex = anims[i].HavokIndex;
+            if (string.IsNullOrEmpty(rawName) || havokIndex >= (uint)bindingCount)
+            {
+                continue;
+            }
+
+            hkaAnimationBinding* binding = container->Bindings.Data[havokIndex].ptr;
+            if (binding == null || binding->Animation.ptr == null)
+            {
+                continue;
+            }
+
+            RegisterBindingAlias(outputBindings, rawName, (nint)binding, addStrippedPrefixAliases: true);
+        }
+    }
+
+    private static void RegisterBindingAlias(
+        Dictionary<string, (nint BindingPtr, string FullName)> target,
+        string rawName,
+        nint bindingPtr,
+        bool addStrippedPrefixAliases)
+    {
+        string lower = rawName.ToLowerInvariant();
+        target.TryAdd(lower, (bindingPtr, rawName));
+
+        if (addStrippedPrefixAliases && lower.StartsWith("cfxf_", StringComparison.Ordinal) && lower.Length > 5)
+        {
+            target.TryAdd(lower[5..], (bindingPtr, rawName));
+        }
+    }
+
+    private static Dictionary<BoneCaptureKey, LocalBoneTransform>? SampleBindingPeakPose(
+        int partialIndex,
+        hkaSkeleton* skeleton,
+        string[] boneNames,
+        hkaAnimationBinding* binding,
+        hkaAnimationBinding* baseNormalBinding,
+        Dictionary<BoneCaptureKey, LocalBoneTransform>? neutralPose,
+        FacialBoneRegion scoreRegion,
+        bool scoreByJawFirst,
+        bool singleFrameAtZero,
+        out float bestMaxAngleDeg,
+        out float bestMaxTransMm,
+        out float bestJawAngleDeg,
+        out float bestEnergy)
+    {
+        bestMaxAngleDeg = 0f;
+        bestMaxTransMm = 0f;
+        bestJawAngleDeg = 0f;
+        bestEnergy = 0f;
+
+        if (skeleton == null || binding == null || binding->Animation.ptr == null)
+        {
+            return null;
+        }
+
+        int boneCount = skeleton->Bones.Length;
+        int floatSlotCount = skeleton->FloatSlots.Length;
+        if (boneCount <= 0
+            || boneCount > MaxBonesPerPartialSkeleton
+            || skeleton->ReferencePose.Length != boneCount
+            || skeleton->ReferencePose.Data == null)
+        {
+            return null;
+        }
+
+        int transformTrackCount = binding->TransformTrackToBoneIndices.Length;
+        if (transformTrackCount > 0 && binding->TransformTrackToBoneIndices.Data == null)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < transformTrackCount; i++)
+        {
+            if ((uint)binding->TransformTrackToBoneIndices.Data[i] >= (uint)boneCount)
+            {
+                return null;
+            }
+        }
+
+        int floatTrackCount = binding->FloatTrackToFloatSlotIndices.Length;
+        if (floatTrackCount > 0 && binding->FloatTrackToFloatSlotIndices.Data == null)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < floatTrackCount; i++)
+        {
+            if ((uint)binding->FloatTrackToFloatSlotIndices.Data[i] >= (uint)floatSlotCount)
+            {
+                return null;
+            }
+        }
+
+        bool useAdditiveBase = binding->BlendHint.Value != hkaAnimationBinding.BlendHintEnum.Normal
+            && baseNormalBinding != null
+            && baseNormalBinding->Animation.ptr != null
+            && AreBindingTracksValid(baseNormalBinding, boneCount, floatSlotCount);
+
+        hkaAnimatedSkeleton* animated = (hkaAnimatedSkeleton*)NativeMemory.AllocZeroed((nuint)sizeof(hkaAnimatedSkeleton));
+        hkaAnimationControl* control = (hkaAnimationControl*)NativeMemory.AllocZeroed((nuint)sizeof(hkaAnimationControl));
+        hkaAnimationControl* baseControl = useAdditiveBase
+            ? (hkaAnimationControl*)NativeMemory.AllocZeroed((nuint)sizeof(hkaAnimationControl))
+            : null;
+        hkQsTransformf* transforms = (hkQsTransformf*)NativeMemory.Alloc((nuint)(boneCount * sizeof(hkQsTransformf)));
+        float* floats = (float*)NativeMemory.Alloc((nuint)(Math.Max(1, floatSlotCount) * sizeof(float)));
+
+        bool controlAdded = false;
+        bool baseControlAdded = false;
+        try
+        {
+            animated->Ctor1(skeleton);
+            if (baseControl != null)
+            {
+                baseControl->Ctor1(baseNormalBinding);
+                baseControl->LocalTime = 0f;
+                baseControl->Weight = 1f;
+                animated->addAnimationControl(baseControl);
+                baseControlAdded = true;
+            }
+
+            control->Ctor1(binding);
+            control->Weight = 1f;
+            animated->addAnimationControl(control);
+            controlAdded = true;
+
+            float rawDuration = binding->Animation.ptr->Duration;
+            float duration = float.IsFinite(rawDuration) && rawDuration > 0f
+                ? Math.Min(rawDuration, MaxPapDurationSeconds)
+                : 0f;
+            int sampleCount = singleFrameAtZero || duration <= 1e-4f
+                ? 1
+                : Math.Clamp((int)MathF.Floor(duration * PapSampleFps) + 1, 2, MaxPapSamplesPerClip);
+
+            int bestSampleIndex = 0;
+            bool hasBest = false;
+            var bestTransforms = new LocalBoneTransform[boneCount];
+
+            for (int f = 0; f < sampleCount; f++)
+            {
+                float time = sampleCount == 1
+                    ? 0f
+                    : (f == sampleCount - 1 ? duration : (duration * f) / (sampleCount - 1));
+
+                for (int b = 0; b < boneCount; b++)
+                {
+                    transforms[b] = skeleton->ReferencePose.Data[b];
+                }
+
+                control->LocalTime = time;
+                animated->sampleAndCombineAnimations(transforms, floats);
+
+                if (singleFrameAtZero || neutralPose is null)
+                {
+                    for (int b = 0; b < boneCount; b++)
+                    {
+                        bestTransforms[b] = ToLocalBoneTransform(transforms[b]);
+                    }
+
+                    hasBest = true;
+                    break;
+                }
+
+                float frameJawDeg = 0f;
+                float frameEnergy = 0f;
+                float frameMaxAngleDeg = 0f;
+                float frameMaxTransMm = 0f;
+
+                for (int b = 0; b < boneCount; b++)
+                {
+                    string name = boneNames[b];
+                    if (!MatchesBoneRegion(name, scoreRegion))
+                    {
+                        continue;
+                    }
+
+                    var key = new BoneCaptureKey(partialIndex, name);
+                    if (!neutralPose.TryGetValue(key, out LocalBoneTransform neutral))
+                    {
+                        continue;
+                    }
+
+                    LocalBoneTransform sample = ToLocalBoneTransform(transforms[b]);
+                    float angleRad = ComputeQuaternionAngleRadians(neutral.Rotation, sample.Rotation);
+                    float angleDeg = angleRad * RadiansToDegrees;
+                    float transMeters = (sample.Translation - neutral.Translation).Length();
+                    float transMm = transMeters * 1000f;
+
+                    if (angleDeg > frameMaxAngleDeg)
+                    {
+                        frameMaxAngleDeg = angleDeg;
+                    }
+
+                    if (transMm > frameMaxTransMm)
+                    {
+                        frameMaxTransMm = transMm;
+                    }
+
+                    if (string.Equals(name, JawBoneName, StringComparison.OrdinalIgnoreCase) && angleDeg > frameJawDeg)
+                    {
+                        frameJawDeg = angleDeg;
+                    }
+
+                    frameEnergy += angleRad + (transMeters * 10f);
+                }
+
+                bool isBetter = !hasBest
+                    || (scoreByJawFirst
+                        ? (frameJawDeg > bestJawAngleDeg + 0.05f
+                            || (MathF.Abs(frameJawDeg - bestJawAngleDeg) <= 0.05f && frameEnergy > bestEnergy))
+                        : (frameEnergy > bestEnergy));
+
+                if (isBetter)
+                {
+                    hasBest = true;
+                    bestSampleIndex = f;
+                    bestJawAngleDeg = frameJawDeg;
+                    bestEnergy = frameEnergy;
+                    bestMaxAngleDeg = frameMaxAngleDeg;
+                    bestMaxTransMm = frameMaxTransMm;
+                    for (int b = 0; b < boneCount; b++)
+                    {
+                        bestTransforms[b] = ToLocalBoneTransform(transforms[b]);
+                    }
+                }
+            }
+
+            if (!hasBest)
+            {
+                return null;
+            }
+
+            _ = bestSampleIndex;
+            var result = new Dictionary<BoneCaptureKey, LocalBoneTransform>(boneCount);
+            for (int b = 0; b < boneCount; b++)
+            {
+                string name = boneNames[b];
+                if (IsGenuineFacialBone(name))
+                {
+                    result[new BoneCaptureKey(partialIndex, name)] = bestTransforms[b];
+                }
+            }
+
+            return result;
+        }
+        finally
+        {
+            // Match VFXEditor & Posegraph: detach controls before freeing native allocations (do not run Havok dtors on our heap buffers).
+            if (controlAdded)
+            {
+                animated->removeAnimationControl(control);
+            }
+
+            if (baseControlAdded && baseControl != null)
+            {
+                animated->removeAnimationControl(baseControl);
+            }
+
+            NativeMemory.Free(animated);
+            NativeMemory.Free(control);
+            if (baseControl != null)
+            {
+                NativeMemory.Free(baseControl);
+            }
+
+            NativeMemory.Free(transforms);
+            NativeMemory.Free(floats);
+        }
+    }
+
+    private static bool AreBindingTracksValid(hkaAnimationBinding* binding, int boneCount, int floatSlotCount)
+    {
+        if (binding == null || binding->Animation.ptr == null)
+        {
+            return false;
+        }
+
+        int transformTracks = binding->TransformTrackToBoneIndices.Length;
+        if (transformTracks > 0 && binding->TransformTrackToBoneIndices.Data == null)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < transformTracks; i++)
+        {
+            if ((uint)binding->TransformTrackToBoneIndices.Data[i] >= (uint)boneCount)
+            {
+                return false;
+            }
+        }
+
+        int floatTracks = binding->FloatTrackToFloatSlotIndices.Length;
+        if (floatTracks > 0 && binding->FloatTrackToFloatSlotIndices.Data == null)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < floatTracks; i++)
+        {
+            if ((uint)binding->FloatTrackToFloatSlotIndices.Data[i] >= (uint)floatSlotCount)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static LocalBoneTransform ToLocalBoneTransform(hkQsTransformf t)
+    {
+        Vector3 translation = SanitizeVector3(t.Translation.X, t.Translation.Y, t.Translation.Z, Vector3.Zero);
+        Quaternion rotation = SanitizeQuaternion(t.Rotation.X, t.Rotation.Y, t.Rotation.Z, t.Rotation.W);
+        return new LocalBoneTransform(translation, rotation);
+    }
+
+    private static Dictionary<BoneCaptureKey, LocalBoneTransform> CaptureReferencePoseDictionary(
+        int partialIndex,
+        hkaSkeleton* skeleton,
+        string[] boneNames)
+    {
+        int boneCount = skeleton->Bones.Length;
+        var pose = new Dictionary<BoneCaptureKey, LocalBoneTransform>(boneCount);
+        for (int i = 0; i < boneCount; i++)
+        {
+            string name = boneNames[i];
+            if (IsGenuineFacialBone(name))
+            {
+                pose[new BoneCaptureKey(partialIndex, name)] = ToLocalBoneTransform(skeleton->ReferencePose.Data[i]);
+            }
+        }
+
+        return pose;
+    }
+
+    private static bool TryFindBestFaceSkeleton(
+        Skeleton* skeleton,
+        out int bestPartialIndex,
+        out hkaSkeleton* bestSkeleton,
+        out string bestSkeletonPath)
+    {
+        bestPartialIndex = -1;
+        bestSkeleton = null;
+        bestSkeletonPath = string.Empty;
+        int bestScore = 0;
+
+        for (int p = 0; p < skeleton->PartialSkeletonCount; p++)
+        {
+            PartialSkeleton* partial = &skeleton->PartialSkeletons[p];
+            hkaPose* pose = partial->GetHavokPose(0);
+            if (pose == null || pose->Skeleton == null)
+            {
+                continue;
+            }
+
+            hkaSkeleton* hkaSkel = pose->Skeleton;
+            int boneCount = hkaSkel->Bones.Length;
+            if (boneCount <= 0 || boneCount > MaxBonesPerPartialSkeleton || hkaSkel->Bones.Data == null)
+            {
+                continue;
+            }
+
+            string[] names = ReadBoneNames(hkaSkel, boneCount);
+            int genuineCount = 0;
+            bool hasJaw = false;
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (IsGenuineFacialBone(names[i]))
+                {
+                    genuineCount++;
+                    if (string.Equals(names[i], JawBoneName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasJaw = true;
+                    }
+                }
+            }
+
+            int score = genuineCount + (hasJaw ? 1000 : 0);
+            if (genuineCount > 0 && score > bestScore)
+            {
+                bestScore = score;
+                bestPartialIndex = p;
+                bestSkeleton = hkaSkel;
+                bestSkeletonPath = partial->SkeletonResourceHandle != null
+                    ? ReadStdString(&partial->SkeletonResourceHandle->FileName).Replace('\\', '/')
+                    : string.Empty;
+            }
+        }
+
+        return bestSkeleton != null;
+    }
+
+    private static string ReadStdString(FFXIVClientStructs.STD.StdString* stdString)
+    {
+        if (stdString == null || stdString->Length == 0 || stdString->Length > 512)
+        {
+            return string.Empty;
+        }
+
+        return Encoding.UTF8.GetString(stdString->AsSpan()).Trim();
+    }
+
+    private static string ExtractAnimDirectoryFromResidentPath(string residentPath)
+    {
+        if (string.IsNullOrWhiteSpace(residentPath))
+        {
+            return string.Empty;
+        }
+
+        string normalized = residentPath.Trim().Replace('\\', '/');
+        int idx = normalized.IndexOf("/resident/", StringComparison.OrdinalIgnoreCase);
+        if (idx > 0)
+        {
+            return normalized[..idx];
+        }
+
+        int lastSlash = normalized.LastIndexOf('/');
+        return lastSlash > 0 ? normalized[..lastSlash] : string.Empty;
+    }
+
+    private static string DeriveAnimDirectoryFromSkeletonPath(string skeletonPath)
+    {
+        if (string.IsNullOrWhiteSpace(skeletonPath))
+        {
+            return string.Empty;
+        }
+
+        string normalized = skeletonPath.Trim().Replace('\\', '/');
+        int idx = normalized.IndexOf("/skeleton/face/", StringComparison.OrdinalIgnoreCase);
+        if (idx <= 0)
+        {
+            return string.Empty;
+        }
+
+        string replaced = normalized[..idx] + "/animation/" + normalized[(idx + "/skeleton/face/".Length)..];
+        int lastSlash = replaced.LastIndexOf('/');
+        return lastSlash > 0 ? replaced[..lastSlash] : string.Empty;
+    }
+
+    private readonly record struct DirectPapStepSpec(
+        string Key,
+        string Label,
+        string[] CandidateClips,
+        ExpressionTargetKind TargetKind,
+        FacialBoneRegion RegionFilter,
+        BlendShapeId PrimaryShape,
+        BlendShapeId? SecondaryShape);
+
+    private RigPoseProfile BuildGeneratedProfile(string source = "auto-bootstrap")
     {
         var entries = new Dictionary<string, List<BoneDeltaEntry>>(StringComparer.Ordinal);
 
@@ -1706,7 +2912,7 @@ public sealed unsafe class SkeletonScanner : IDisposable
             Gender = _activeActorMetadata.Gender,
             HeadId = _activeActorMetadata.HeadId,
             ReferenceHeadScale = headScale,
-            Source = "auto-bootstrap",
+            Source = source,
             CreatedUtc = DateTimeOffset.UtcNow,
             Entries = entries,
         };

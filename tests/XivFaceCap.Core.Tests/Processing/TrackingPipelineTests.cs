@@ -30,7 +30,8 @@ public sealed class TrackingPipelineTests
             Smoothing: 0.0f,
             HeadBodyFollow: 0.5f,
             BlinkLinkMode: BlinkLinkMode.Off,
-            NeutralDeadzone: 0.0f);
+            NeutralDeadzone: 0.0f,
+            SideFaceSymmetry: false);
 
         var pipeline = new TrackingPipeline(profile, settings);
 
@@ -216,7 +217,8 @@ public sealed class TrackingPipelineTests
             Smoothing: 0f,
             NeutralDeadzone: 0f,
             BlinkLinkMode: BlinkLinkMode.Off,
-            MirrorMode: true);
+            MirrorMode: true,
+            SideFaceSymmetry: false);
 
         var pipeline = new TrackingPipeline(settings: settings);
 
@@ -399,5 +401,66 @@ public sealed class TrackingPipelineTests
         Assert.Equal(-20f, yaw, 2);
         Assert.Equal(10f, roll, 2);
         Assert.Equal(-20f, result.HeadYawDegrees, 2);
+    }
+
+    [Fact]
+    public void Process_ExpressionStrengthAndPerGroupGainsAndToggles_ScaleAndSuppressExpectedChannels()
+    {
+        var profile = new RigPoseProfile
+        {
+            Id = "gains_test",
+            ReferenceHeadScale = 1.0f,
+            Entries = new Dictionary<string, List<BoneDeltaEntry>>(StringComparer.Ordinal)
+            {
+                ["jawOpen"] = [new BoneDeltaEntry { BoneName = "j_f_ago", Translation = [0f, -0.01f, 0f] }],
+                ["mouthSmileLeft"] = [new BoneDeltaEntry { BoneName = "j_f_ulip_01_l", Translation = [0f, 0.01f, 0f] }],
+                ["mouthSmileRight"] = [new BoneDeltaEntry { BoneName = "j_f_ulip_01_r", Translation = [0f, 0.01f, 0f] }],
+                ["eyeBlinkLeft"] = [new BoneDeltaEntry { BoneName = "j_f_mabup_01_l", Translation = [0f, -0.005f, 0f] }],
+            },
+        };
+
+        var settings = new MacroSettings(
+            MouthOpenThreshold: 0f,
+            Smoothing: 0f,
+            NeutralDeadzone: 0f,
+            BlinkLinkMode: BlinkLinkMode.Off,
+            MirrorMode: false,
+            ExpressionStrength: 1.0f,
+            EyesGain: 1.0f,
+            MouthGain: 1.5f,
+            JawGain: 1.0f,
+            GazeGain: 1.0f,
+            EnableEyes: true,
+            EnableBrows: true,
+            EnableMouth: true,
+            EnableJaw: false,
+            EnableGaze: false,
+            SideFaceSymmetry: true,
+            SideFaceSymmetryYawDegrees: 25f);
+
+        var pipeline = new TrackingPipeline(profile, settings);
+        float[] weights = new float[BlendShapeNames.Count];
+        weights[(int)BlendShapeId.JawOpen] = 0.8f;
+        weights[(int)BlendShapeId.MouthSmileLeft] = 0.1f;
+        weights[(int)BlendShapeId.MouthSmileRight] = 0.5f;
+        weights[(int)BlendShapeId.EyeBlinkLeft] = 0.6f;
+
+        // +45 deg yaw -> right side faces camera (near), left mirrors right (0.5) via SideFaceSymmetry.
+        Quaternion headYaw = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 45f * (MathF.PI / 180f));
+        Quaternion eyeL = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.25f);
+        long now = TimeSpan.TicksPerSecond * 10;
+        FaceTrackingFrame frame = FaceTrackingFrame.Create(weights, headYaw, eyeL, eyeL, now, TrackingSourceKind.VTubeStudioIos);
+
+        TrackingPipelineResult result = pipeline.Process(frame, now, now, 1f / 60f, 1.0f);
+
+        Assert.Equal(Quaternion.Identity, result.ConditionedFrame.LeftEyeRotation);
+        Assert.Equal(Quaternion.Identity, result.ConditionedFrame.RightEyeRotation);
+        Assert.DoesNotContain(result.BoneDeltas, static d => d.BoneName == "j_f_ago");
+
+        BoneDelta leftLip = Assert.Single(result.BoneDeltas, static d => d.BoneName == "j_f_ulip_01_l");
+        BoneDelta rightLip = Assert.Single(result.BoneDeltas, static d => d.BoneName == "j_f_ulip_01_r");
+        // 0.5 * MouthGain(1.5) * 0.01 = 0.0075 on both sides thanks to SideFaceSymmetry.
+        Assert.Equal(0.0075f, leftLip.TranslationDelta.Y, 4);
+        Assert.Equal(0.0075f, rightLip.TranslationDelta.Y, 4);
     }
 }

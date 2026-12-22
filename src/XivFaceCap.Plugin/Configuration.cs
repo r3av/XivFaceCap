@@ -45,7 +45,7 @@ public sealed class StreamRigConfiguration
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 3;
+    public int Version { get; set; } = 4;
 
     public bool MirrorMode { get; set; } = true;
 
@@ -54,6 +54,32 @@ public sealed class Configuration : IPluginConfiguration
     public bool InvertYaw { get; set; }
 
     public bool InvertRoll { get; set; }
+
+    public float ExpressionStrength { get; set; } = 1.0f;
+
+    public float EyesGain { get; set; } = 1.0f;
+
+    public float BrowsGain { get; set; } = 1.0f;
+
+    public float MouthGain { get; set; } = 1.0f;
+
+    public float JawGain { get; set; } = 1.0f;
+
+    public float GazeGain { get; set; } = 1.0f;
+
+    public bool EnableEyes { get; set; } = true;
+
+    public bool EnableBrows { get; set; } = true;
+
+    public bool EnableMouth { get; set; } = true;
+
+    public bool EnableJaw { get; set; } = true;
+
+    public bool EnableGaze { get; set; } = true;
+
+    public bool SideFaceSymmetry { get; set; } = true;
+
+    public float SideFaceSymmetryYawDegrees { get; set; } = 25.0f;
 
     public TrackingSourceKind ActiveSource { get; set; } = TrackingSourceKind.BrowserWebcam;
 

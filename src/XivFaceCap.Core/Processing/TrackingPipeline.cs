@@ -47,6 +47,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
     ];
 
     private const float QuaternionEpsilonSquared = 1e-12f;
+    private const float MaxGazeAngleRadians = 35f * (MathF.PI / 180f);
 
     private readonly NeutralCalibrator _calibrator = new();
     private readonly FaceSignalFilter _signalFilter = new();
@@ -57,6 +58,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private readonly float[] _filteredWeights = new float[BlendShapeNames.Count];
     private readonly float[] _prevCalibratedWeights = new float[BlendShapeNames.Count];
     private readonly float[] _prevFilteredWeights = new float[BlendShapeNames.Count];
+    private readonly float[] _channelMultipliers = new float[BlendShapeNames.Count];
 
     private MacroSettings _settings = MacroSettings.Default;
     private FaceTrackingFrame? _lastActiveFrame;
@@ -203,13 +205,19 @@ public sealed class TrackingPipeline : ITrackingPipeline
         Array.Copy(_filteredWeights, _prevFilteredWeights, BlendShapeNames.Count);
         _hasPrevFrame = true;
 
-        // 4. Eye blink linking to prevent far-eye flutter during head yaw turns.
+        // 4. Eye blink linking and side-face symmetry completion before Mirror Mode.
         EyeBlinkLinker.Apply(
             _filteredWeights,
             filteredHead,
             _settings.BlinkLinkMode,
             _settings.BlinkLinkYawDegrees,
             out float headYawDegrees);
+
+        SideFaceSymmetryFilter.Apply(
+            _filteredWeights,
+            headYawDegrees,
+            _settings.SideFaceSymmetry,
+            _settings.SideFaceSymmetryYawDegrees);
 
         // 5. Macro slider shaping with live IN -> OUT indicators.
         int jawOpenIndex = (int)BlendShapeId.JawOpen;
@@ -251,6 +259,17 @@ public sealed class TrackingPipeline : ITrackingPipeline
         float headAngleOut = PoseDeltaSolver.QuaternionToRotationVector(shapedHead).Length();
         float headFollowOut = Math.Clamp(headAngleOut / HalfPi, 0f, 1f);
 
+        if (!_settings.EnableGaze || _settings.GazeGain <= 1e-4f)
+        {
+            filteredEyeL = Quaternion.Identity;
+            filteredEyeR = Quaternion.Identity;
+        }
+        else if (MathF.Abs(_settings.GazeGain - 1.0f) > 1e-4f)
+        {
+            filteredEyeL = ScaleEyeRotation(filteredEyeL, _settings.GazeGain);
+            filteredEyeR = ScaleEyeRotation(filteredEyeR, _settings.GazeGain);
+        }
+
         // 6. Optional horizontal Mirror Mode (after calibration & smoothing so toggling is instant and preserves baseline).
         if (_settings.MirrorMode)
         {
@@ -273,7 +292,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
             }
         }
 
-        // 8. Build conditioned frame and solve local bone pose deltas.
+        // 8. Build conditioned frame and solve local bone pose deltas with per-group gains/toggles.
         FaceTrackingFrame conditionedFrame = FaceTrackingFrame.Create(
             _filteredWeights,
             shapedHead,
@@ -282,7 +301,8 @@ public sealed class TrackingPipeline : ITrackingPipeline
             sourceFrame.TimestampUtcTicks,
             sourceFrame.Source);
 
-        IReadOnlyList<BoneDelta> boneDeltas = _solver.Solve(_filteredWeights, actorHeadScale);
+        BuildChannelMultipliers(_settings, _channelMultipliers);
+        IReadOnlyList<BoneDelta> boneDeltas = _solver.Solve(_filteredWeights, actorHeadScale, _channelMultipliers);
 
         return new TrackingPipelineResult(
             RawFrame: rawFrame,
@@ -420,6 +440,52 @@ public sealed class TrackingPipeline : ITrackingPipeline
         }
 
         return Math.Clamp((value - threshold) / (1f - threshold), 0f, 1f);
+    }
+
+    private static Quaternion ScaleEyeRotation(Quaternion q, float gain)
+    {
+        Vector3 rotVec = PoseDeltaSolver.QuaternionToRotationVector(q) * gain;
+        float angle = rotVec.Length();
+        if (!float.IsFinite(angle) || angle < 1e-6f)
+        {
+            return Quaternion.Identity;
+        }
+
+        if (angle > MaxGazeAngleRadians)
+        {
+            rotVec *= MaxGazeAngleRadians / angle;
+        }
+
+        return PoseDeltaSolver.RotationVectorToQuaternion(rotVec);
+    }
+
+    private static void BuildChannelMultipliers(MacroSettings settings, Span<float> multipliers)
+    {
+        float strength = settings.ExpressionStrength;
+        float eyesMult = settings.EnableEyes ? strength * settings.EyesGain : 0f;
+        float browsMult = settings.EnableBrows ? strength * settings.BrowsGain : 0f;
+        float jawMult = settings.EnableJaw ? strength * settings.JawGain : 0f;
+        float mouthMult = settings.EnableMouth ? strength * settings.MouthGain : 0f;
+
+        for (int i = 0; i < BlendShapeNames.Count; i++)
+        {
+            multipliers[i] = (BlendShapeId)i switch
+            {
+                BlendShapeId.EyeBlinkLeft or BlendShapeId.EyeBlinkRight
+                    or BlendShapeId.EyeWideLeft or BlendShapeId.EyeWideRight
+                    or BlendShapeId.EyeSquintLeft or BlendShapeId.EyeSquintRight
+                    or BlendShapeId.EyeLookUpLeft or BlendShapeId.EyeLookUpRight
+                    or BlendShapeId.EyeLookDownLeft or BlendShapeId.EyeLookDownRight
+                    or BlendShapeId.EyeLookInLeft or BlendShapeId.EyeLookInRight
+                    or BlendShapeId.EyeLookOutLeft or BlendShapeId.EyeLookOutRight => eyesMult,
+                BlendShapeId.BrowDownLeft or BlendShapeId.BrowDownRight
+                    or BlendShapeId.BrowInnerUp
+                    or BlendShapeId.BrowOuterUpLeft or BlendShapeId.BrowOuterUpRight => browsMult,
+                BlendShapeId.JawOpen or BlendShapeId.JawForward
+                    or BlendShapeId.JawLeft or BlendShapeId.JawRight => jawMult,
+                _ => mouthMult,
+            };
+        }
     }
 
     private static float ComputeMaxAbsDelta(ReadOnlySpan<float> current, ReadOnlySpan<float> previous)

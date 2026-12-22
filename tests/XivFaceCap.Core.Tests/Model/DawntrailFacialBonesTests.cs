@@ -180,6 +180,14 @@ public sealed class DawntrailFacialBonesTests
     [InlineData("j_f_eye_l", FacialBoneRegion.EyelidOnly, false)]
     [InlineData("j_kao", FacialBoneRegion.JawAndLipsOnly, false)]
     [InlineData("j_f_eyepuru_r", FacialBoneRegion.NoseAndUpperLipOnly, false)]
+    // LowerLipOnly (must exclude j_f_ago so MouthLowerDown doesn't double-open the jaw)
+    [InlineData("j_f_dlip_01_l", FacialBoneRegion.LowerLipOnly, true)]
+    [InlineData("j_f_dmlip_02_r", FacialBoneRegion.LowerLipOnly, true)]
+    [InlineData("j_f_dslip_l", FacialBoneRegion.LowerLipOnly, true)]
+    [InlineData("j_f_dago", FacialBoneRegion.LowerLipOnly, true)]
+    [InlineData("j_f_ago", FacialBoneRegion.LowerLipOnly, false)]
+    [InlineData("j_f_ulip_01_l", FacialBoneRegion.LowerLipOnly, false)]
+    [InlineData("j_kao", FacialBoneRegion.LowerLipOnly, false)]
     public void MatchesRegion_ClassifiesBrioDawntrailBonesCorrectly(string boneName, FacialBoneRegion region, bool expected)
     {
         Assert.Equal(expected, DawntrailFacialBones.MatchesRegion(boneName, region));

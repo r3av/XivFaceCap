@@ -14,6 +14,7 @@ public enum FacialBoneRegion
     BrowOnly = 4,
     CheekOnly = 5,
     NoseAndUpperLipOnly = 6,
+    LowerLipOnly = 7,
 }
 
 /// <summary>
@@ -84,6 +85,11 @@ public static class DawntrailFacialBones
                 || name.Contains("umlip", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("uslip", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("hoho", StringComparison.OrdinalIgnoreCase),
+            FacialBoneRegion.LowerLipOnly =>
+                name.Contains("dlip", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("dmlip", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("dslip", StringComparison.OrdinalIgnoreCase)
+                || name.Contains("dago", StringComparison.OrdinalIgnoreCase),
             _ => true,
         };
     }

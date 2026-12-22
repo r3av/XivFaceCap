@@ -182,9 +182,22 @@ public sealed class PoseDeltaSolver
 
     public IReadOnlyList<BoneDelta> Solve(ReadOnlySpan<float> blendShapeWeights, float actorHeadScale)
     {
+        return Solve(blendShapeWeights, actorHeadScale, ReadOnlySpan<float>.Empty);
+    }
+
+    public IReadOnlyList<BoneDelta> Solve(
+        ReadOnlySpan<float> blendShapeWeights,
+        float actorHeadScale,
+        ReadOnlySpan<float> channelMultipliers)
+    {
         if (blendShapeWeights.Length != BlendShapeNames.Count)
         {
             throw new ArgumentException($"Expected exactly {BlendShapeNames.Count} blendshape weights, got {blendShapeWeights.Length}.", nameof(blendShapeWeights));
+        }
+
+        if (!channelMultipliers.IsEmpty && channelMultipliers.Length != BlendShapeNames.Count)
+        {
+            throw new ArgumentException($"Expected empty or {BlendShapeNames.Count} channel multipliers, got {channelMultipliers.Length}.", nameof(channelMultipliers));
         }
 
         if (!_hasEntries)
@@ -213,7 +226,15 @@ public sealed class PoseDeltaSolver
                 continue;
             }
 
-            float weight = Math.Clamp(rawWeight, 0f, 1f);
+            float multiplier = channelMultipliers.IsEmpty
+                ? 1.0f
+                : (float.IsFinite(channelMultipliers[i]) ? Math.Clamp(channelMultipliers[i], 0f, 2.5f) : 1.0f);
+            float weight = Math.Clamp(rawWeight, 0f, 1f) * multiplier;
+            if (weight <= WeightEpsilon)
+            {
+                continue;
+            }
+
             float translationWeight = weight * scaleFactor;
 
             for (int j = 0; j < deltas.Length; j++)

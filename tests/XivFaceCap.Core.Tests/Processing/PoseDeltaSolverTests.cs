@@ -285,4 +285,39 @@ public sealed class PoseDeltaSolverTests
         Assert.Equal("m_bone", result[1].BoneName);
         Assert.Equal("z_bone", result[2].BoneName);
     }
+
+    [Fact]
+    public void Solve_WithChannelMultipliers_ScalesSuppressesAndClampsSafely()
+    {
+        Quaternion q = Quaternion.CreateFromAxisAngle(Vector3.UnitX, 0.2f);
+        var profile = new RigPoseProfile
+        {
+            Id = "mult_test",
+            ReferenceHeadScale = 1.0f,
+            Entries = new Dictionary<string, List<BoneDeltaEntry>>(StringComparer.Ordinal)
+            {
+                ["jawOpen"] = [new BoneDeltaEntry { BoneName = "j_f_ago", Translation = [0f, -0.01f, 0f], Rotation = [q.X, q.Y, q.Z, q.W] }],
+                ["mouthSmileLeft"] = [new BoneDeltaEntry { BoneName = "j_f_ulip_01_l", Translation = [0f, 0.01f, 0f] }],
+            },
+        };
+
+        var solver = new PoseDeltaSolver();
+        solver.SetProfile(profile);
+
+        float[] weights = new float[BlendShapeNames.Count];
+        weights[(int)BlendShapeId.JawOpen] = 0.5f;
+        weights[(int)BlendShapeId.MouthSmileLeft] = 0.8f;
+
+        float[] multipliers = new float[BlendShapeNames.Count];
+        Array.Fill(multipliers, 1.0f);
+        multipliers[(int)BlendShapeId.JawOpen] = 1.6f; // effective weight = 0.8
+        multipliers[(int)BlendShapeId.MouthSmileLeft] = 0.0f; // suppressed
+
+        IReadOnlyList<BoneDelta> deltas = solver.Solve(weights, 1.0f, multipliers);
+        BoneDelta jaw = Assert.Single(deltas);
+        Assert.Equal("j_f_ago", jaw.BoneName);
+        Assert.Equal(-0.008f, jaw.TranslationDelta.Y, 5);
+        Quaternion expectedRot = Quaternion.CreateFromAxisAngle(Vector3.UnitX, 0.16f);
+        Assert.True(MathF.Abs(Quaternion.Dot(jaw.RotationDelta, expectedRot)) > 0.9999f);
+    }
 }

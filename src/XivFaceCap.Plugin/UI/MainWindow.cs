@@ -609,6 +609,12 @@ public sealed class MainWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
 
+        DrawExpressionGainsSection();
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
         DrawEyeBlinkLinkerSection(pipelineResult);
 
         ImGui.Spacing();
@@ -622,6 +628,136 @@ public sealed class MainWindow : Window
         ImGui.Spacing();
 
         DrawHotkeysSection();
+    }
+
+    private void DrawExpressionGainsSection()
+    {
+        if (!ImGui.CollapsingHeader("Expression Strength & Region Gains", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            return;
+        }
+
+        bool changed = false;
+
+        float strength = _configuration.ExpressionStrength;
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted("Overall Strength:");
+        ImGui.SameLine(145f);
+        ImGui.SetNextItemWidth(Math.Max(120f, ImGui.GetContentRegionAvail().X - 10f));
+        if (ImGui.SliderFloat("##exprStrengthOverall", ref strength, 0.0f, 2.0f, "%.2fx"))
+        {
+            _configuration.ExpressionStrength = strength;
+            changed = true;
+        }
+
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            _configuration.ExpressionStrength = 1.0f;
+            changed = true;
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip("Multiplies all expression regions (right-click any gain slider to reset to 1.00x).");
+        }
+
+        ImGui.Spacing();
+        if (ImGui.BeginTable("##exprRegionGainsTable", 3, MacroTableFlags))
+        {
+            ImGui.TableSetupColumn("Enable", ImGuiTableColumnFlags.WidthFixed, 92f);
+            ImGui.TableSetupColumn("Gain", ImGuiTableColumnFlags.WidthStretch, 1.0f);
+            ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 48f);
+
+            changed |= DrawRegionGainRow("Eyes", "eyelids/blinks/squint", _configuration.EnableEyes, v => _configuration.EnableEyes = v, _configuration.EyesGain, v => _configuration.EyesGain = v);
+            changed |= DrawRegionGainRow("Brows", "inner/outer/down", _configuration.EnableBrows, v => _configuration.EnableBrows = v, _configuration.BrowsGain, v => _configuration.BrowsGain = v);
+            changed |= DrawRegionGainRow("Mouth", "lips/smile/frown/cheek/nose", _configuration.EnableMouth, v => _configuration.EnableMouth = v, _configuration.MouthGain, v => _configuration.MouthGain = v);
+            changed |= DrawRegionGainRow("Jaw", "jaw open/shift", _configuration.EnableJaw, v => _configuration.EnableJaw = v, _configuration.JawGain, v => _configuration.JawGain = v);
+            changed |= DrawRegionGainRow("Gaze", "eyeball rotation", _configuration.EnableGaze, v => _configuration.EnableGaze = v, _configuration.GazeGain, v => _configuration.GazeGain = v);
+
+            ImGui.EndTable();
+        }
+
+        ImGui.Spacing();
+        bool symmetry = _configuration.SideFaceSymmetry;
+        if (ImGui.Checkbox("Side-Face Symmetry Completion", ref symmetry))
+        {
+            _configuration.SideFaceSymmetry = symmetry;
+            changed = true;
+        }
+
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("When your head turns sideways past the yaw threshold, mirrors the camera-facing side onto the occluded side so smiles and brows stay balanced.");
+
+        if (_configuration.SideFaceSymmetry)
+        {
+            float yawThreshold = _configuration.SideFaceSymmetryYawDegrees;
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted("Symmetry Yaw:");
+            ImGui.SameLine(145f);
+            ImGui.SetNextItemWidth(Math.Max(120f, ImGui.GetContentRegionAvail().X - 10f));
+            if (ImGui.SliderFloat("##sideFaceSymYaw", ref yawThreshold, 10.0f, 60.0f, "%.0f°"))
+            {
+                _configuration.SideFaceSymmetryYawDegrees = yawThreshold;
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            _callbacks.SaveConfiguration();
+        }
+    }
+
+    private static bool DrawRegionGainRow(
+        string label,
+        string tooltip,
+        bool enabled,
+        Action<bool> setEnabled,
+        float gain,
+        Action<float> setGain)
+    {
+        bool changed = false;
+        ImGui.TableNextRow();
+
+        ImGui.TableNextColumn();
+        bool localEnabled = enabled;
+        if (ImGui.Checkbox($"{label}##regionEn_{label}", ref localEnabled))
+        {
+            setEnabled(localEnabled);
+            changed = true;
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip($"Enable or mute {tooltip}.");
+        }
+
+        ImGui.TableNextColumn();
+        ImGui.BeginDisabled(!localEnabled);
+        ImGui.SetNextItemWidth(-1f);
+        float localGain = gain;
+        if (ImGui.SliderFloat($"##regionGain_{label}", ref localGain, 0.0f, 2.0f, "%.2fx"))
+        {
+            setGain(localGain);
+            changed = true;
+        }
+
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            setGain(1.0f);
+            changed = true;
+        }
+
+        ImGui.EndDisabled();
+
+        ImGui.TableNextColumn();
+        if (ImGui.SmallButton($"1.0x##regionRst_{label}"))
+        {
+            setGain(1.0f);
+            changed = true;
+        }
+
+        return changed;
     }
 
     private void DrawProfileSelectorRow(ResolvedGposeActor? actor)
@@ -679,18 +815,18 @@ public sealed class MainWindow : Window
             ImGui.Spacing();
             DrawWarningBanner(
                 "legacyProfileWarn",
-                "Active profile contains legacy non-facial bones (e.g., head/neck). XivFaceCap is ignoring them automatically for safety, but please click \"Re-scan Face (7 sec)\" in GPose for clean bone matching.");
+                "Active profile contains legacy non-facial bones (e.g., head/neck). XivFaceCap is ignoring them automatically for safety, but please click \"Re-scan Face\" in GPose for clean bone matching.");
         }
         else if (!hasLoadedExpressions)
         {
             ImGui.Spacing();
             DrawWarningBanner(
                 "emptyProfileWarn",
-                "Active profile has 0 facial expression mappings. Head tracking still works, but mouth, jaw, blinking, and smiles require running \"Scan Face (7 sec)\" in GPose with GPose Motion Freeze (Spacebar) OFF.");
+                "Active profile has 0 facial expression mappings. Head tracking still works, but mouth, jaw, blinking, and smiles require running \"Scan Face (Instant)\" in GPose.");
         }
 
         ImGui.Spacing();
-        string scanButtonLabel = hasLoadedExpressions ? "Re-scan Face (7 sec)" : "Scan Face (7 sec)";
+        string scanButtonLabel = hasLoadedExpressions ? "Re-scan Face" : "Scan Face (Instant)";
         ImGui.BeginDisabled(actor is null || isRunning);
         if (ImGui.Button($"{scanButtonLabel}###liveScanFaceBtn", Vector2.Zero) && actor is not null)
         {

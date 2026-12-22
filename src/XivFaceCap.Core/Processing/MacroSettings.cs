@@ -37,7 +37,20 @@ public sealed record MacroSettings(
     bool MirrorMode = false,
     bool InvertPitch = false,
     bool InvertYaw = false,
-    bool InvertRoll = false)
+    bool InvertRoll = false,
+    float ExpressionStrength = 1.0f,
+    float EyesGain = 1.0f,
+    float BrowsGain = 1.0f,
+    float MouthGain = 1.0f,
+    float JawGain = 1.0f,
+    float GazeGain = 1.0f,
+    bool EnableEyes = true,
+    bool EnableBrows = true,
+    bool EnableMouth = true,
+    bool EnableJaw = true,
+    bool EnableGaze = true,
+    bool SideFaceSymmetry = true,
+    float SideFaceSymmetryYawDegrees = 25.0f)
 {
     public static MacroSettings Default { get; } = new();
 
@@ -58,7 +71,20 @@ public sealed record MacroSettings(
             MirrorMode: MirrorMode,
             InvertPitch: InvertPitch,
             InvertYaw: InvertYaw,
-            InvertRoll: InvertRoll);
+            InvertRoll: InvertRoll,
+            ExpressionStrength: ClampFinite(ExpressionStrength, 0.0f, 2.0f, Default.ExpressionStrength),
+            EyesGain: ClampFinite(EyesGain, 0.0f, 2.0f, Default.EyesGain),
+            BrowsGain: ClampFinite(BrowsGain, 0.0f, 2.0f, Default.BrowsGain),
+            MouthGain: ClampFinite(MouthGain, 0.0f, 2.0f, Default.MouthGain),
+            JawGain: ClampFinite(JawGain, 0.0f, 2.0f, Default.JawGain),
+            GazeGain: ClampFinite(GazeGain, 0.0f, 2.0f, Default.GazeGain),
+            EnableEyes: EnableEyes,
+            EnableBrows: EnableBrows,
+            EnableMouth: EnableMouth,
+            EnableJaw: EnableJaw,
+            EnableGaze: EnableGaze,
+            SideFaceSymmetry: SideFaceSymmetry,
+            SideFaceSymmetryYawDegrees: ClampFinite(SideFaceSymmetryYawDegrees, 10.0f, 60.0f, Default.SideFaceSymmetryYawDegrees));
     }
 
     private static float ClampFinite(float value, float min, float max, float fallback)

@@ -297,7 +297,7 @@ public sealed class OnboardingWizard
         {
             UiHelpers.ColoredText(
                 StatusColors.Warning,
-                "Enter GPose and select your character, then click \"Scan My Character's Face (7 sec)\" below.");
+                "Enter GPose and select your character, then click \"Scan My Character's Face (Instant)\" below.");
         }
         else
         {
@@ -340,7 +340,7 @@ public sealed class OnboardingWizard
         {
             UiHelpers.ColoredText(
                 StatusColors.Warning,
-                "No saved face scan yet. Without one, only head movement works — blinks, mouth, and smiles need the 7-second scan below.");
+                "No saved face scan yet. Without one, only head movement works — blinks, mouth, and smiles need the instant face scan below.");
             return false;
         }
 
@@ -374,8 +374,8 @@ public sealed class OnboardingWizard
         bool isRunning = status.State == AutoBootstrapState.Running;
 
         string buttonLabel = hasSavedScan
-            ? "Re-scan Face (7 sec)"
-            : "Scan My Character's Face (7 sec)";
+            ? "Re-scan Face"
+            : "Scan My Character's Face (Instant)";
 
         ImGui.BeginDisabled(actor is null || isRunning);
         if (ImGui.Button(buttonLabel, Vector2.Zero) && actor is not null)

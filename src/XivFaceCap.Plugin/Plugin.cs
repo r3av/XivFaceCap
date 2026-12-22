@@ -130,6 +130,25 @@ public sealed class Plugin : IAsyncDalamudPlugin
             configDirty = true;
         }
 
+        if (Configuration.Version < 4)
+        {
+            Configuration.ExpressionStrength = 1.0f;
+            Configuration.EyesGain = 1.0f;
+            Configuration.BrowsGain = 1.0f;
+            Configuration.MouthGain = 1.0f;
+            Configuration.JawGain = 1.0f;
+            Configuration.GazeGain = 1.0f;
+            Configuration.EnableEyes = true;
+            Configuration.EnableBrows = true;
+            Configuration.EnableMouth = true;
+            Configuration.EnableJaw = true;
+            Configuration.EnableGaze = true;
+            Configuration.SideFaceSymmetry = true;
+            Configuration.SideFaceSymmetryYawDegrees = 25.0f;
+            Configuration.Version = 4;
+            configDirty = true;
+        }
+
         Configuration.MacroSettings = BuildSyncedMacroSettings();
         if (configDirty)
         {
@@ -459,6 +478,19 @@ public sealed class Plugin : IAsyncDalamudPlugin
             InvertPitch = Configuration.InvertPitch,
             InvertYaw = Configuration.InvertYaw,
             InvertRoll = Configuration.InvertRoll,
+            ExpressionStrength = Configuration.ExpressionStrength,
+            EyesGain = Configuration.EyesGain,
+            BrowsGain = Configuration.BrowsGain,
+            MouthGain = Configuration.MouthGain,
+            JawGain = Configuration.JawGain,
+            GazeGain = Configuration.GazeGain,
+            EnableEyes = Configuration.EnableEyes,
+            EnableBrows = Configuration.EnableBrows,
+            EnableMouth = Configuration.EnableMouth,
+            EnableJaw = Configuration.EnableJaw,
+            EnableGaze = Configuration.EnableGaze,
+            SideFaceSymmetry = Configuration.SideFaceSymmetry,
+            SideFaceSymmetryYawDegrees = Configuration.SideFaceSymmetryYawDegrees,
         }).Clamp();
     }
 
