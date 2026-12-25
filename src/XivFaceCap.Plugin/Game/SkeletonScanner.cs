@@ -2370,7 +2370,10 @@ public sealed unsafe class SkeletonScanner : IDisposable
             foreach (ActionTimeline row in sheet)
             {
                 string key = row.Key.ExtractText().Trim();
-                if (key.Length == 0 || !key.Contains("facial", StringComparison.OrdinalIgnoreCase))
+                if (key.Length == 0
+                    || (!key.Contains("facial", StringComparison.OrdinalIgnoreCase)
+                        && !key.Contains("speak", StringComparison.OrdinalIgnoreCase)
+                        && !key.Contains("lip", StringComparison.OrdinalIgnoreCase)))
                 {
                     continue;
                 }

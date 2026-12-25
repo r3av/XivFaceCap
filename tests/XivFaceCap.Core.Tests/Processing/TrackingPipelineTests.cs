@@ -637,4 +637,103 @@ public sealed class TrackingPipelineTests
         Assert.Contains(result.BoneDeltas, static d => d.BoneName == "j_f_ago");
         Assert.True(result.MouthOpenIn > 0.2f);
     }
+
+    [Fact]
+    public void Process_DuplicateFramesAt120Fps_MatchUnique30FpsSpeechSpeedAndRespectInstantMirrorToggle()
+    {
+        RigPoseProfile profile = FaceRigSolverTests.BuildSyntheticProfile();
+        MacroSettings settings = MacroSettings.Default with
+        {
+            Smoothing = 0.5f,
+            NeutralDeadzone = 0f,
+            MouthOpenThreshold = 0f,
+            SideFaceSymmetry = false,
+            MirrorMode = false,
+            BlinkLinkMode = BlinkLinkMode.Off,
+        };
+
+        var rigProbe = new FaceRigSolver();
+        rigProbe.SetProfile(profile);
+        Assert.True(rigProbe.TryGetMappedLandmark("j_f_uslip_l", out int cornerL));
+
+        static FaceTrackingFrame MakeLandmarkFrame(Vector3[] pts, long ticks)
+        {
+            var lm = new Vector2[CanonicalFaceData.VertexCount];
+            for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+            {
+                lm[i] = new Vector2((pts[i].X * 24f) + 320f, (-pts[i].Y * 24f) + 240f);
+            }
+
+            return FaceTrackingFrame.Create(
+                new float[BlendShapeNames.Count],
+                Quaternion.Identity,
+                Quaternion.Identity,
+                Quaternion.Identity,
+                ticks,
+                TrackingSourceKind.BrowserWebcam,
+                lm);
+        }
+
+        var neutralPts = CanonicalFaceData.NeutralVertices.ToArray();
+        var speakPts = (Vector3[])neutralPts.Clone();
+        speakPts[CanonicalFaceData.FrontChin] += new Vector3(0f, -1.6f, 0f);
+        speakPts[CanonicalFaceData.Chin] += new Vector3(0f, -1.6f, 0f);
+        speakPts[CanonicalFaceData.LowerLipIn] += new Vector3(0f, -1.6f, 0f);
+        speakPts[CanonicalFaceData.LowerLipInLeft] += new Vector3(0f, -1.6f, 0f);
+        speakPts[CanonicalFaceData.LowerLipInRight] += new Vector3(0f, -1.6f, 0f);
+        speakPts[cornerL] += new Vector3(0f, 0.5f, 0f);
+
+        long t0 = TimeSpan.TicksPerSecond * 10;
+        FaceTrackingFrame[] packets =
+        [
+            MakeLandmarkFrame(neutralPts, t0),
+            MakeLandmarkFrame(speakPts, t0 + TimeSpan.FromMilliseconds(33).Ticks),
+            MakeLandmarkFrame(speakPts, t0 + TimeSpan.FromMilliseconds(66).Ticks),
+            MakeLandmarkFrame(speakPts, t0 + TimeSpan.FromMilliseconds(100).Ticks),
+            MakeLandmarkFrame(speakPts, t0 + TimeSpan.FromMilliseconds(133).Ticks),
+        ];
+
+        var pipe30 = new TrackingPipeline(profile, settings);
+        var pipe120 = new TrackingPipeline(profile, settings);
+
+        // Compute steady-state target mouth opening on an unsmoothed reference pipeline.
+        var pipeTarget = new TrackingPipeline(profile, settings with { Smoothing = 0f });
+        TrackingPipelineResult targetResult = pipeTarget.Process(packets[1], packets[1].TimestampUtcTicks, packets[1].TimestampUtcTicks, 1f / 30f, 1.0f);
+
+        TrackingPipelineResult r30 = default!;
+        TrackingPipelineResult r120 = default!;
+        for (int p = 0; p < 4; p++)
+        {
+            FaceTrackingFrame pkt = packets[p];
+            r30 = pipe30.Process(pkt, pkt.TimestampUtcTicks, pkt.TimestampUtcTicks, 1f / 30f, 1.0f);
+            for (int sub = 0; sub < 4; sub++)
+            {
+                r120 = pipe120.Process(pkt, pkt.TimestampUtcTicks, pkt.TimestampUtcTicks, 1f / 120f, 1.0f);
+            }
+        }
+
+        Assert.True(
+            r120.MouthOpenOut > targetResult.MouthOpenOut * 0.80f,
+            $"Expected speech jaw opening >80% of target ({targetResult.MouthOpenOut:0.000}) within 100ms, got {r120.MouthOpenOut:0.000}.");
+        Assert.InRange(r120.MouthOpenOut, r30.MouthOpenOut - 0.02f, r30.MouthOpenOut + 0.02f);
+
+        BoneDelta jaw30 = Assert.Single(r30.BoneDeltas, static d => d.BoneName == "j_f_ago");
+        BoneDelta jaw120 = Assert.Single(r120.BoneDeltas, static d => d.BoneName == "j_f_ago");
+        float angleDiffDeg = MathF.Abs(
+            PoseDeltaSolver.QuaternionToRotationVector(jaw120.RotationDelta).Length()
+            - PoseDeltaSolver.QuaternionToRotationVector(jaw30.RotationDelta).Length()) * (180f / MathF.PI);
+        Assert.True(angleDiffDeg < 0.5f, $"Expected 120 FPS duplicate ticks to match 30 FPS jaw angle (<0.5°), diff={angleDiffDeg:0.000}°.");
+
+        // Toggle MirrorMode between duplicate ticks of packet 4 and verify cached pre-Step-4 state stays clean.
+        FaceTrackingFrame pkt4 = packets[4];
+        pipe120.UpdateSettings(settings with { MirrorMode = true });
+        TrackingPipelineResult mirrored = pipe120.Process(pkt4, pkt4.TimestampUtcTicks, pkt4.TimestampUtcTicks, 1f / 120f, 1.0f);
+        Assert.Contains(mirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_r" && d.TranslationDelta.Y > 0.001f);
+        Assert.DoesNotContain(mirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_l" && d.TranslationDelta.Y > 0.001f);
+
+        pipe120.UpdateSettings(settings with { MirrorMode = false });
+        TrackingPipelineResult unmirrored = pipe120.Process(pkt4, pkt4.TimestampUtcTicks, pkt4.TimestampUtcTicks, 1f / 120f, 1.0f);
+        Assert.Contains(unmirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_l" && d.TranslationDelta.Y > 0.001f);
+        Assert.DoesNotContain(unmirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_r" && d.TranslationDelta.Y > 0.001f);
+    }
 }

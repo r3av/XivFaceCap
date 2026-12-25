@@ -401,4 +401,159 @@ public sealed class FaceRigSolverTests
         float deg = GetAxisAngleDeg(deltas, "j_f_mabup_01_l", 2);
         Assert.InRange(deg, -24.5f, -23.5f);
     }
+
+    private static RigPoseProfile BuildProfileWithLipEdges(float ulip01MaxY = 0.006f)
+    {
+        RigPoseProfile baseProfile = BuildSyntheticProfile();
+        List<FaceRigBone> bones = baseProfile.FaceRig!.Bones;
+        int ulip01Idx = bones.Count;
+        bones.Add(new FaceRigBone
+        {
+            Name = "j_f_ulip_01_l",
+            ParentIndex = 1,
+            RefTranslation = [0.01f, -0.044f, 0.088f],
+            RefRotation = [0f, 0f, 0f, 1f],
+            RotMin = [0f, 0f, 0f],
+            RotMax = [0f, 0f, 0f],
+            TransMin = [-0.008f, -0.006f, -0.006f],
+            TransMax = [0.008f, ulip01MaxY, 0.006f],
+            TransToRot = new float[9],
+        });
+        bones.Add(new FaceRigBone
+        {
+            Name = "j_f_ulip_02_l",
+            ParentIndex = ulip01Idx,
+            RefTranslation = [0f, -0.006f, 0.004f],
+            RefRotation = [0f, 0f, 0f, 1f],
+            RotMin = [0f, 0f, 0f],
+            RotMax = [0f, 0f, 0f],
+            TransMin = [-0.008f, -0.010f, -0.006f],
+            TransMax = [0.008f, 0.010f, 0.006f],
+            TransToRot = new float[9],
+        });
+        return baseProfile;
+    }
+
+    [Fact]
+    public void LipEdgeBones_FollowInnerLipsAndSubtractClampedParentMotion()
+    {
+        var solver = new FaceRigSolver();
+        solver.SetProfile(BuildProfileWithLipEdges(ulip01MaxY: 0.006f));
+
+        Assert.True(solver.TryGetMappedLandmark("j_f_ulip_02_l", out int innerIdx));
+        var disps = new Vector3[CanonicalFaceData.VertexCount];
+        var weights = new float[BlendShapeNames.Count];
+        disps[innerIdx] = new Vector3(0f, 0.4f, 0f);
+
+        IReadOnlyList<BoneDelta> innerOnly = solver.SolveFromLandmarks(
+            FaceMeasurements.Neutral, disps, weights, MacroSettings.Default, 1.0f, isPersonallyCalibrated: true);
+        BoneDelta? edgeDelta = FindBone(innerOnly, "j_f_ulip_02_l");
+        Assert.NotNull(edgeDelta);
+        Assert.True(edgeDelta.Value.TranslationDelta.Y > 0.001f);
+
+        // Uniform upper-lip shift well within ulip_01's 6mm limit: parent carries the lift and child does not double-move.
+        for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+        {
+            if (CanonicalFaceData.IsLipLandmark(i))
+            {
+                disps[i] = new Vector3(0f, 0.4f, 0f);
+            }
+        }
+
+        IReadOnlyList<BoneDelta> uniform = solver.SolveFromLandmarks(
+            FaceMeasurements.Neutral, disps, weights, MacroSettings.Default, 1.0f, isPersonallyCalibrated: true);
+        float parentY = FindBone(uniform, "j_f_ulip_01_l")?.TranslationDelta.Y ?? 0f;
+        float childY = FindBone(uniform, "j_f_ulip_02_l")?.TranslationDelta.Y ?? 0f;
+        Assert.True(parentY > 0.003f, $"Expected ulip_01_l to lift (>0.003m), got {parentY}.");
+        Assert.True(MathF.Abs(childY) < 0.0005f, $"Expected ulip_02_l not to double-move, got {childY}.");
+
+        // When ulip_01_l clamps at its 4mm ceiling, ulip_02_l must absorb the residual lift.
+        solver.SetProfile(BuildProfileWithLipEdges(ulip01MaxY: 0.004f));
+        for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+        {
+            if (CanonicalFaceData.IsLipLandmark(i))
+            {
+                disps[i] = new Vector3(0f, 0.7f, 0f);
+            }
+        }
+
+        IReadOnlyList<BoneDelta> clampedParent = solver.SolveFromLandmarks(
+            FaceMeasurements.Neutral, disps, weights, MacroSettings.Default, 1.0f, isPersonallyCalibrated: true);
+        Assert.InRange(FindBone(clampedParent, "j_f_ulip_01_l")!.Value.TranslationDelta.Y, 0.00399f, 0.00401f);
+        Assert.True(
+            (FindBone(clampedParent, "j_f_ulip_02_l")?.TranslationDelta.Y ?? 0f) > 0.0015f,
+            "Expected ulip_02_l to absorb residual lift past ulip_01_l's clamp limit.");
+    }
+
+    [Fact]
+    public void DepthSynthesis_ProtrudesOnRoundingAndWrapsOnSmile()
+    {
+        var solver = new FaceRigSolver();
+        solver.SetProfile(BuildSyntheticProfile());
+
+        int[] leftCornerCluster = [134, 135, 136, 232, 239];
+        int[] rightCornerCluster = [509, 510, 511, 602, 608];
+
+        var weights = new float[BlendShapeNames.Count];
+        var roundDisps = new Vector3[CanonicalFaceData.VertexCount];
+        foreach (int idx in leftCornerCluster)
+        {
+            roundDisps[idx] = new Vector3(-0.5f, 0f, 0f);
+        }
+
+        foreach (int idx in rightCornerCluster)
+        {
+            roundDisps[idx] = new Vector3(0.5f, 0f, 0f);
+        }
+
+        IReadOnlyList<BoneDelta> rounded = solver.SolveFromLandmarks(
+            FaceMeasurements.Neutral, roundDisps, weights, MacroSettings.Default, 1.0f, isPersonallyCalibrated: true);
+        Assert.True((FindBone(rounded, "j_f_uslip_l")?.TranslationDelta.Z ?? 0f) > 0.002f);
+        Assert.True((FindBone(rounded, "j_f_uslip_r")?.TranslationDelta.Z ?? 0f) > 0.002f);
+        Assert.True((FindBone(rounded, "j_f_umlip_01")?.TranslationDelta.Z ?? 0f) > 0.002f);
+
+        var wideDisps = new Vector3[CanonicalFaceData.VertexCount];
+        foreach (int idx in leftCornerCluster)
+        {
+            wideDisps[idx] = new Vector3(0.6f, 0f, 0f);
+        }
+
+        foreach (int idx in rightCornerCluster)
+        {
+            wideDisps[idx] = new Vector3(-0.6f, 0f, 0f);
+        }
+
+        IReadOnlyList<BoneDelta> widened = solver.SolveFromLandmarks(
+            FaceMeasurements.Neutral, wideDisps, weights, MacroSettings.Default, 1.0f, isPersonallyCalibrated: true);
+        Assert.True((FindBone(widened, "j_f_uslip_l")?.TranslationDelta.Z ?? 0f) < -0.002f);
+        Assert.True((FindBone(widened, "j_f_uslip_r")?.TranslationDelta.Z ?? 0f) < -0.002f);
+    }
+
+    [Fact]
+    public void BilabialLipPress_ClosesJawCleanly()
+    {
+        var solver = new FaceRigSolver();
+        solver.SetProfile(BuildSyntheticProfile());
+
+        var disps = new Vector3[CanonicalFaceData.VertexCount];
+        var weights = new float[BlendShapeNames.Count];
+
+        IReadOnlyList<BoneDelta> pressed = solver.SolveFromLandmarks(
+            FaceMeasurements.Neutral with { JawOpen = 0.45f, LipsApart = -0.26f },
+            disps,
+            weights,
+            MacroSettings.Default,
+            1.0f,
+            isPersonallyCalibrated: false);
+        Assert.Null(FindBone(pressed, "j_f_ago"));
+
+        IReadOnlyList<BoneDelta> neutralGap = solver.SolveFromLandmarks(
+            FaceMeasurements.Neutral with { JawOpen = 0.25f, LipsApart = 0f },
+            disps,
+            weights,
+            MacroSettings.Default,
+            1.0f,
+            isPersonallyCalibrated: false);
+        Assert.True(GetAxisAngleDeg(neutralGap, "j_f_ago", 2) < -0.5f);
+    }
 }

@@ -115,6 +115,10 @@ public static class ArkitLandmarkSynthesizer
                 }
 
             case "ulip_01":
+            case "ulip_02":
+            case "ulip_a":
+            case "ulip_b":
+            case "uago":
                 {
                     float dx = 0f;
                     float dy = 0f;
@@ -137,6 +141,7 @@ public static class ArkitLandmarkSynthesizer
                 }
 
             case "umlip_01":
+            case "umlip_02":
                 {
                     float dx = 0f;
                     float dy = 0f;
@@ -160,6 +165,9 @@ public static class ArkitLandmarkSynthesizer
                 }
 
             case "dlip_01":
+            case "dlip_02":
+            case "dlip_a":
+            case "dlip_b":
                 {
                     float dx = 0f;
                     float dy = 0f;
@@ -181,6 +189,7 @@ public static class ArkitLandmarkSynthesizer
                 }
 
             case "dmlip_01":
+            case "dmlip_02":
                 {
                     float dx = 0f;
                     float dy = 0f;
@@ -202,7 +211,7 @@ public static class ArkitLandmarkSynthesizer
                     return new Vector3(dx, dy, dz);
                 }
 
-            case "dmemoto":
+            case "dago":
                 {
                     float dx = 0f;
                     float dy = 0f;
@@ -284,6 +293,7 @@ public static class ArkitLandmarkSynthesizer
                     return new Vector3(dx, dy, dz);
                 }
 
+            case "dmemoto":
             case "shoho":
                 {
                     float dx = 0f;

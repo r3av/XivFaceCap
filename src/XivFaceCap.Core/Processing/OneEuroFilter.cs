@@ -306,25 +306,39 @@ public sealed class LandmarkDisplacementFilter
     private const float MinBeta = 0.05f;
     private const float DefaultDCutoff = 1.0f;
 
+    private const float SpeechMaxMinCutoff = 12.0f;
+    private const float SpeechMinMinCutoff = 1.8f;
+    private const float SpeechMaxBeta = 3.5f;
+    private const float SpeechMinBeta = 0.25f;
+    private const float SpeechDCutoff = 2.0f;
+
     private readonly OneEuroFilter _eyeOpenLeft = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
     private readonly OneEuroFilter _eyeOpenRight = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
     private readonly OneEuroFilter _lowerLidLeft = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
     private readonly OneEuroFilter _lowerLidRight = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
-    private readonly OneEuroFilter _jawOpen = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
-    private readonly OneEuroFilter _lipsApart = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+    private readonly OneEuroFilter _jawOpen = new(SpeechMaxMinCutoff, SpeechMaxBeta, SpeechDCutoff);
+    private readonly OneEuroFilter _lipsApart = new(SpeechMaxMinCutoff, SpeechMaxBeta, SpeechDCutoff);
 
     private readonly OneEuroFilter[] _trackedX;
     private readonly OneEuroFilter[] _trackedY;
+    private readonly bool[] _trackedIsSpeech;
 
     public LandmarkDisplacementFilter()
     {
-        int count = CanonicalFaceData.TrackedLandmarkIndices.Length;
+        ReadOnlySpan<int> tracked = CanonicalFaceData.TrackedLandmarkIndices;
+        int count = tracked.Length;
         _trackedX = new OneEuroFilter[count];
         _trackedY = new OneEuroFilter[count];
+        _trackedIsSpeech = new bool[count];
         for (int i = 0; i < count; i++)
         {
-            _trackedX[i] = new OneEuroFilter(MaxMinCutoff, MaxBeta, DefaultDCutoff);
-            _trackedY[i] = new OneEuroFilter(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+            bool isSpeech = CanonicalFaceData.IsSpeechLandmark(tracked[i]);
+            _trackedIsSpeech[i] = isSpeech;
+            float mc = isSpeech ? SpeechMaxMinCutoff : MaxMinCutoff;
+            float beta = isSpeech ? SpeechMaxBeta : MaxBeta;
+            float dc = isSpeech ? SpeechDCutoff : DefaultDCutoff;
+            _trackedX[i] = new OneEuroFilter(mc, beta, dc);
+            _trackedY[i] = new OneEuroFilter(mc, beta, dc);
         }
     }
 
@@ -362,13 +376,15 @@ public sealed class LandmarkDisplacementFilter
 
         float minCutoff = MaxMinCutoff * MathF.Pow(MinMinCutoff / MaxMinCutoff, safeSmoothing);
         float beta = MaxBeta * MathF.Pow(MinBeta / MaxBeta, safeSmoothing);
+        float speechMinCutoff = SpeechMaxMinCutoff * MathF.Pow(SpeechMinMinCutoff / SpeechMaxMinCutoff, safeSmoothing);
+        float speechBeta = SpeechMaxBeta * MathF.Pow(SpeechMinBeta / SpeechMaxBeta, safeSmoothing);
 
         Configure(_eyeOpenLeft, minCutoff, beta);
         Configure(_eyeOpenRight, minCutoff, beta);
         Configure(_lowerLidLeft, minCutoff, beta);
         Configure(_lowerLidRight, minCutoff, beta);
-        Configure(_jawOpen, minCutoff, beta);
-        Configure(_lipsApart, minCutoff, beta);
+        Configure(_jawOpen, speechMinCutoff, speechBeta, SpeechDCutoff);
+        Configure(_lipsApart, speechMinCutoff, speechBeta, SpeechDCutoff);
 
         outputMeasures = inputMeasures with
         {
@@ -385,8 +401,17 @@ public sealed class LandmarkDisplacementFilter
         {
             int vid = tracked[i];
             Vector3 d = inputDisplacements[vid];
-            Configure(_trackedX[i], minCutoff, beta);
-            Configure(_trackedY[i], minCutoff, beta);
+            if (_trackedIsSpeech[i])
+            {
+                Configure(_trackedX[i], speechMinCutoff, speechBeta, SpeechDCutoff);
+                Configure(_trackedY[i], speechMinCutoff, speechBeta, SpeechDCutoff);
+            }
+            else
+            {
+                Configure(_trackedX[i], minCutoff, beta);
+                Configure(_trackedY[i], minCutoff, beta);
+            }
+
             outputDisplacements[vid] = new Vector3(
                 _trackedX[i].Filter(d.X, deltaSeconds),
                 _trackedY[i].Filter(d.Y, deltaSeconds),
@@ -410,10 +435,10 @@ public sealed class LandmarkDisplacementFilter
         }
     }
 
-    private static void Configure(OneEuroFilter filter, float minCutoff, float beta)
+    private static void Configure(OneEuroFilter filter, float minCutoff, float beta, float dCutoff = DefaultDCutoff)
     {
         filter.MinCutoff = minCutoff;
         filter.Beta = beta;
-        filter.DCutoff = DefaultDCutoff;
+        filter.DCutoff = dCutoff;
     }
 }

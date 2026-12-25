@@ -358,15 +358,25 @@ public static class FaceGeometry
         return true;
     }
 
+    private const float MeasureSigmaFloorSq = 0.0004f;
+
+    private static float InverseSigmaWeight(float sigma) =>
+        float.IsFinite(sigma) && sigma > 0f ? 1f / ((sigma * sigma) + MeasureSigmaFloorSq) : 1f / MeasureSigmaFloorSq;
+
     /// <summary>
     /// Measures anatomical deviations of <paramref name="aligned"/> relative to <paramref name="referenceNeutral"/>.
     /// </summary>
-    public static FaceMeasurements Measure(ReadOnlySpan<Vector3> aligned, ReadOnlySpan<Vector3> referenceNeutral)
+    public static FaceMeasurements Measure(
+        ReadOnlySpan<Vector3> aligned,
+        ReadOnlySpan<Vector3> referenceNeutral,
+        ReadOnlySpan<float> sigmas = default)
     {
         if (aligned.Length < CanonicalFaceData.VertexCount || referenceNeutral.Length < CanonicalFaceData.VertexCount)
         {
             return FaceMeasurements.Neutral;
         }
+
+        bool hasSigmas = sigmas.Length >= CanonicalFaceData.VertexCount;
 
         float eyeOpenRight = ComputeEyeOpenRatio(
             aligned, referenceNeutral,
@@ -386,10 +396,51 @@ public static class FaceGeometry
             - VerticalGap(aligned, CanonicalFaceData.NoseBase, CanonicalFaceData.UpperLipIn);
         float lowerLipDown = VerticalGap(referenceNeutral, CanonicalFaceData.LowerLipIn, CanonicalFaceData.Chin)
             - VerticalGap(aligned, CanonicalFaceData.LowerLipIn, CanonicalFaceData.Chin);
-        float jawOpen = VerticalGap(aligned, CanonicalFaceData.NoseBase, CanonicalFaceData.Chin)
+
+        float jawOpenFront = VerticalGap(aligned, CanonicalFaceData.NoseBase, CanonicalFaceData.FrontChin)
+            - VerticalGap(referenceNeutral, CanonicalFaceData.NoseBase, CanonicalFaceData.FrontChin);
+        float jawOpenUnder = VerticalGap(aligned, CanonicalFaceData.NoseBase, CanonicalFaceData.Chin)
             - VerticalGap(referenceNeutral, CanonicalFaceData.NoseBase, CanonicalFaceData.Chin);
-        float lipsApart = VerticalGap(aligned, CanonicalFaceData.UpperLipIn, CanonicalFaceData.LowerLipIn)
+        float jawOpen;
+        if (MathF.Abs(jawOpenFront) < 0.10f * MathF.Abs(jawOpenUnder) && MathF.Abs(jawOpenUnder) > 0.25f)
+        {
+            jawOpen = jawOpenUnder;
+        }
+        else
+        {
+            float wFront = 0.70f;
+            float wUnder = 0.30f;
+            if (hasSigmas)
+            {
+                wFront *= InverseSigmaWeight(sigmas[CanonicalFaceData.FrontChin]);
+                wUnder *= InverseSigmaWeight(sigmas[CanonicalFaceData.Chin]);
+            }
+
+            float wSum = wFront + wUnder;
+            jawOpen = wSum > 0f ? ((wFront * jawOpenFront) + (wUnder * jawOpenUnder)) / wSum : jawOpenFront;
+        }
+
+        float gapCenter = VerticalGap(aligned, CanonicalFaceData.UpperLipIn, CanonicalFaceData.LowerLipIn)
             - VerticalGap(referenceNeutral, CanonicalFaceData.UpperLipIn, CanonicalFaceData.LowerLipIn);
+        float gapLeft = VerticalGap(aligned, CanonicalFaceData.UpperLipInLeft, CanonicalFaceData.LowerLipInLeft)
+            - VerticalGap(referenceNeutral, CanonicalFaceData.UpperLipInLeft, CanonicalFaceData.LowerLipInLeft);
+        float gapRight = VerticalGap(aligned, CanonicalFaceData.UpperLipInRight, CanonicalFaceData.LowerLipInRight)
+            - VerticalGap(referenceNeutral, CanonicalFaceData.UpperLipInRight, CanonicalFaceData.LowerLipInRight);
+
+        float wCenter = 0.50f;
+        float wLeft = 0.25f;
+        float wRight = 0.25f;
+        if (hasSigmas)
+        {
+            wCenter *= InverseSigmaWeight(MathF.Max(sigmas[CanonicalFaceData.UpperLipIn], sigmas[CanonicalFaceData.LowerLipIn]));
+            wLeft *= InverseSigmaWeight(MathF.Max(sigmas[CanonicalFaceData.UpperLipInLeft], sigmas[CanonicalFaceData.LowerLipInLeft]));
+            wRight *= InverseSigmaWeight(MathF.Max(sigmas[CanonicalFaceData.UpperLipInRight], sigmas[CanonicalFaceData.LowerLipInRight]));
+        }
+
+        float lipWeightSum = wCenter + wLeft + wRight;
+        float lipsApart = lipWeightSum > 0f
+            ? ((wCenter * gapCenter) + (wLeft * gapLeft) + (wRight * gapRight)) / lipWeightSum
+            : gapCenter;
 
         Vector3 dCornerL = aligned[CanonicalFaceData.CornerLeft] - referenceNeutral[CanonicalFaceData.CornerLeft];
         Vector3 dCornerR = aligned[CanonicalFaceData.CornerRight] - referenceNeutral[CanonicalFaceData.CornerRight];

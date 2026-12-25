@@ -1,5 +1,4 @@
 using System.Numerics;
-using System.Text.RegularExpressions;
 using XivFaceCap.Core.Model;
 using XivFaceCap.Core.Profiles;
 
@@ -11,22 +10,30 @@ namespace XivFaceCap.Core.Processing;
 /// from canonical landmark displacements (real GNM GLR-Small 729 points or GNM OpenXR-baked ARKit-52 offsets)
 /// with learned <c>tr_to_rot</c> coupling, and clamps every bone strictly to game-legal bounds.
 /// </summary>
-public sealed partial class FaceRigSolver
+public sealed class FaceRigSolver
 {
     public const float EyeClosedRatio = 0.12f;
     public const float EyeWideRatio = 1.45f;
     public const float LowerLidFullCm = 0.25f;
     public const float BlinkLow = 0.35f;
     public const float BlinkHigh = 0.75f;
-    public const float JawPerLipGap = 0.6f;
+    public const float JawPerLipGap = 0.80f;
     public const float DefaultFollowDeadzoneCm = 0.10f;
     public const float CalibratedFollowDeadzoneCm = 0.03f;
+    public const float DefaultLipFollowDeadzoneCm = 0.045f;
+    public const float CalibratedLipFollowDeadzoneCm = 0.015f;
     public const float GazeDegreesPerCoef = 35.0f;
     public const float DefaultGazeLimitDegrees = 27.5f;
     public const float MinScaleFactor = 0.25f;
     public const float MaxScaleFactor = 4.0f;
     public const float RotationEpsilon = 1e-5f;
     public const float TranslationEpsilon = 1e-6f;
+
+    private const float LipPressZeroThresholdCm = -0.04f;
+    private const float LipPressFullCm = 0.22f;
+    private const float StencilSigmaCm = 0.35f;
+    private const float MinPrimaryStencilWeight = 0.65f;
+    private const float FollowSigmaFloorSq = 0.0004f;
 
     private const float DegreesToRadians = MathF.PI / 180f;
     private const float RadiansToDegrees = 180f / MathF.PI;
@@ -37,6 +44,7 @@ public sealed partial class FaceRigSolver
 
     private CompiledBone[] _bones = [];
     private int[] _fkOrder = [];
+    private int[] _followBindingIndexByBone = [];
     private Dictionary<string, int> _boneIndexByName = new(StringComparer.OrdinalIgnoreCase);
     private CompiledExtreme[] _closeL = [];
     private CompiledExtreme[] _closeR = [];
@@ -52,6 +60,7 @@ public sealed partial class FaceRigSolver
     private Vector3[] _posRef = [];
     private Quaternion[] _rotRef = [];
     private Vector3[] _posNow = [];
+    private Vector3[] _posAfterJaw = [];
     private Quaternion[] _rotNow = [];
     private Vector3[] _workT = [];
     private Quaternion[] _workQ = [];
@@ -82,16 +91,14 @@ public sealed partial class FaceRigSolver
             return false;
         }
 
-        for (int i = 0; i < _followBindings.Length; i++)
+        int bindingIdx = _followBindingIndexByBone[boneIdx];
+        if (bindingIdx < 0)
         {
-            if (_followBindings[i].BoneIndex == boneIdx)
-            {
-                landmarkIndex = _followBindings[i].LandmarkIndex;
-                return true;
-            }
+            return false;
         }
 
-        return false;
+        landmarkIndex = _followBindings[bindingIdx].PrimaryLandmarkIndex;
+        return true;
     }
 
     public void SetProfile(RigPoseProfile? profile)
@@ -108,6 +115,8 @@ public sealed partial class FaceRigSolver
 
         int n = rig.Bones.Count;
         _bones = new CompiledBone[n];
+        _followBindingIndexByBone = new int[n];
+        Array.Fill(_followBindingIndexByBone, -1);
         _boneIndexByName = new Dictionary<string, int>(n, StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < n; i++)
@@ -122,7 +131,6 @@ public sealed partial class FaceRigSolver
             float[] trToRot = CopyMat9(src.TransToRot);
 
             string coreName = CanonicalFaceData.ExtractBoneCoreName(src.Name, out int sideSign);
-            bool isJawChild = JawChildRegex().IsMatch(src.Name);
             bool isGenuine = DawntrailFacialBones.IsGenuineExpressionBone(src.Name);
 
             _bones[i] = new CompiledBone(
@@ -138,7 +146,6 @@ public sealed partial class FaceRigSolver
                 coreName,
                 sideSign,
                 CanonicalFaceData.IsBrowFollowCore(coreName),
-                isJawChild,
                 isGenuine);
 
             if (!string.IsNullOrEmpty(src.Name))
@@ -153,6 +160,7 @@ public sealed partial class FaceRigSolver
         _posRef = new Vector3[n];
         _rotRef = new Quaternion[n];
         _posNow = new Vector3[n];
+        _posAfterJaw = new Vector3[n];
         _rotNow = new Quaternion[n];
         _workT = new Vector3[n];
         _workQ = new Quaternion[n];
@@ -189,6 +197,12 @@ public sealed partial class FaceRigSolver
         }
 
         float dropCm = MathF.Max(measures.JawOpen, JawPerLipGap * measures.LipsApart);
+        if (measures.LipsApart < LipPressZeroThresholdCm && dropCm > 0f)
+        {
+            float pressFactor = Math.Clamp(1f + ((measures.LipsApart - LipPressZeroThresholdCm) / LipPressFullCm), 0f, 1f);
+            dropCm *= pressFactor;
+        }
+
         float rawJawNorm = (dropCm * _cmToMeters) / _gameChinDropMeters;
         return float.IsFinite(rawJawNorm) ? Math.Clamp(rawJawNorm, 0f, 1f) : 0f;
     }
@@ -200,7 +214,8 @@ public sealed partial class FaceRigSolver
         MacroSettings settings,
         float actorHeadScale,
         bool isPersonallyCalibrated,
-        float? smoothedJawNorm = null)
+        float? smoothedJawNorm = null,
+        ReadOnlySpan<float> landmarkSigmas = default)
     {
         if (!HasRig)
         {
@@ -212,7 +227,6 @@ public sealed partial class FaceRigSolver
             return Array.Empty<BoneDelta>();
         }
 
-        int n = _bones.Length;
         Array.Clear(_rv);
         Array.Clear(_dt);
 
@@ -266,51 +280,92 @@ public sealed partial class FaceRigSolver
             AddExtreme(_jaw, jawWeight);
         }
 
-        // 3. Follow bones: canonical landmark displacements mapped into parent-local space + tr_to_rot coupling.
+        // 3. Follow bones: single-pass topological FK over _fkOrder so every bone subtracts the
+        // exact clamped ancestor-carried displacement (j_f_ago on lower lips, _01_ on _02_ edges).
         if (_followBindings.Length > 0 && (browsGain > 1e-5f || mouthGain > 1e-5f))
         {
-            for (int i = 0; i < n; i++)
+            Vector3 dCornerL = canonicalDisplacements[CanonicalFaceData.CornerLeft];
+            Vector3 dCornerR = canonicalDisplacements[CanonicalFaceData.CornerRight];
+            float widthDeltaCm = dCornerL.X - dCornerR.X; // + when widening ("EE"/smile), - when narrowing ("O/OO"/pucker)
+            float narrowL = MathF.Max(0f, -dCornerL.X);
+            float narrowR = MathF.Max(0f, dCornerR.X);
+            float rawNarrowCm = MathF.Max(0f, -widthDeltaCm);
+            float mouthNarrowCm = (narrowL > 0f && narrowR > 0f) ? rawNarrowCm : (0.5f * rawNarrowCm);
+            float mouthWidenCm = MathF.Max(0f, widthDeltaCm);
+            float lipPressCm = MathF.Max(0f, -measures.LipsApart);
+
+            float generalDeadzoneCm = isPersonallyCalibrated ? CalibratedFollowDeadzoneCm : DefaultFollowDeadzoneCm;
+            float lipDeadzoneCm = isPersonallyCalibrated ? CalibratedLipFollowDeadzoneCm : DefaultLipFollowDeadzoneCm;
+
+            for (int k = 0; k < _fkOrder.Length; k++)
             {
-                _workT[i] = _bones[i].RefTranslation + _dt[i];
-                _workQ[i] = SanitizeQuaternion(_bones[i].RefRotation * PoseDeltaSolver.RotationVectorToQuaternion(_rv[i]));
-            }
+                int b = _fkOrder[k];
+                CompiledBone bone = _bones[b];
+                int parent = bone.ParentIndex;
 
-            EvaluateFk(_workT, _workQ, _posNow, _rotNow);
+                Vector3 preT = bone.RefTranslation + _dt[b];
+                Vector3 curPos = parent < 0
+                    ? preT
+                    : _posNow[parent] + Vector3.Transform(preT, _rotNow[parent]);
 
-            float deadzoneCm = isPersonallyCalibrated ? CalibratedFollowDeadzoneCm : DefaultFollowDeadzoneCm;
-
-            for (int f = 0; f < _followBindings.Length; f++)
-            {
-                FollowBinding fb = _followBindings[f];
-                CompiledBone bone = _bones[fb.BoneIndex];
-                float groupGain = bone.IsBrow
-                    ? browsGain
-                    : (IsCornerCore(bone.CoreName) ? smileCornerGain : mouthGain);
-                if (groupGain <= 1e-5f)
+                int fbIdx = _followBindingIndexByBone[b];
+                if (fbIdx >= 0)
                 {
-                    continue;
+                    float groupGain = bone.IsBrow
+                        ? browsGain
+                        : (IsCornerCore(bone.CoreName) ? smileCornerGain : mouthGain);
+                    if (groupGain > 1e-5f)
+                    {
+                        Vector3 disp = SampleFollowDisplacement(_followBindings[fbIdx], canonicalDisplacements, landmarkSigmas);
+                        if (MathF.Abs(disp.Z) < 1e-4f)
+                        {
+                            if (IsCornerCore(bone.CoreName) && bone.SideSign != 0)
+                            {
+                                disp.Z = Math.Clamp(-1.15f * (disp.X * bone.SideSign), -1.2f, 1.1f);
+                            }
+                            else if (TryGetLipProtrudeScale(bone.CoreName, out float protrudeScale))
+                            {
+                                disp.Z = Math.Clamp(
+                                    (0.75f * mouthNarrowCm * protrudeScale)
+                                    - (0.25f * mouthWidenCm * protrudeScale)
+                                    - (0.35f * lipPressCm),
+                                    -0.6f,
+                                    0.9f);
+                            }
+                        }
+
+                        Vector3 want = Vector3.Transform(disp, _toGameRotation) * (_cmToMeters * groupGain);
+                        Vector3 carried = curPos - _posRef[b];
+                        Vector3 residual = want - carried;
+                        float boneDeadzoneCm = IsSpeechFollowCore(bone.CoreName) ? lipDeadzoneCm : generalDeadzoneCm;
+                        float deadzoneMeters = boneDeadzoneCm * _cmToMeters * groupGain;
+                        float resLen = residual.Length();
+                        if (float.IsFinite(resLen) && resLen > deadzoneMeters)
+                        {
+                            residual *= 1f - (deadzoneMeters / resLen);
+                            Vector3 local = parent >= 0
+                                ? Vector3.Transform(residual, Quaternion.Conjugate(_rotNow[parent]))
+                                : residual;
+                            _dt[b] += local;
+                            _rv[b] += Matrix3x3Math.MultiplyRowVector3x3(local, bone.TransToRot);
+                        }
+                    }
                 }
 
-                Vector3 disp = canonicalDisplacements[fb.LandmarkIndex];
-                float size = disp.Length();
-                if (!float.IsFinite(size) || size <= deadzoneCm)
+                Vector3 clampedDt = ClampVector3(_dt[b], bone.TransMin, bone.TransMax);
+                Vector3 clampedRv = ClampVector3(_rv[b], bone.RotMin, bone.RotMax);
+                Vector3 finalLocalT = bone.RefTranslation + clampedDt;
+                Quaternion finalLocalQ = SanitizeQuaternion(bone.RefRotation * PoseDeltaSolver.RotationVectorToQuaternion(clampedRv));
+                if (parent < 0)
                 {
-                    continue;
+                    _posNow[b] = finalLocalT;
+                    _rotNow[b] = finalLocalQ;
                 }
-
-                disp *= 1f - (deadzoneCm / size);
-                Vector3 want = Vector3.Transform(disp, _toGameRotation) * (_cmToMeters * groupGain);
-                if (bone.IsJawChild)
+                else
                 {
-                    want -= _posNow[fb.BoneIndex] - _posRef[fb.BoneIndex];
+                    _posNow[b] = _posNow[parent] + Vector3.Transform(finalLocalT, _rotNow[parent]);
+                    _rotNow[b] = SanitizeQuaternion(_rotNow[parent] * finalLocalQ);
                 }
-
-                Vector3 local = bone.ParentIndex >= 0
-                    ? Vector3.Transform(want, Quaternion.Conjugate(_rotNow[bone.ParentIndex]))
-                    : want;
-
-                _dt[fb.BoneIndex] += local;
-                _rv[fb.BoneIndex] += Matrix3x3Math.MultiplyRowVector3x3(local, bone.TransToRot);
             }
         }
 
@@ -382,7 +437,8 @@ public sealed partial class FaceRigSolver
             }
         }
 
-        // 3. Synthesized ARKit follow-bone displacements (no jaw-child subtraction because ARKit lip shapes are jaw-relative).
+        // 3. Synthesized ARKit follow-bone displacements: subtract only follow-parent motion (relative
+        // to _posAfterJaw) so jaw-child _01_ bones stay jaw-relative while _02_ children do not double-move.
         if (_followBindings.Length > 0 && (browsGain > 1e-5f || mouthGain > 1e-5f))
         {
             for (int i = 0; i < n; i++)
@@ -391,31 +447,57 @@ public sealed partial class FaceRigSolver
                 _workQ[i] = SanitizeQuaternion(_bones[i].RefRotation * PoseDeltaSolver.RotationVectorToQuaternion(_rv[i]));
             }
 
-            EvaluateFk(_workT, _workQ, _posNow, _rotNow);
+            EvaluateFk(_workT, _workQ, _posAfterJaw, _rotNow);
 
-            for (int f = 0; f < _followBindings.Length; f++)
+            for (int k = 0; k < _fkOrder.Length; k++)
             {
-                FollowBinding fb = _followBindings[f];
-                CompiledBone bone = _bones[fb.BoneIndex];
-                float groupGain = bone.IsBrow ? browsGain : mouthGain;
-                if (groupGain <= 1e-5f)
+                int b = _fkOrder[k];
+                CompiledBone bone = _bones[b];
+                int parent = bone.ParentIndex;
+
+                Vector3 preT = bone.RefTranslation + _dt[b];
+                Vector3 curPos = parent < 0
+                    ? preT
+                    : _posNow[parent] + Vector3.Transform(preT, _rotNow[parent]);
+
+                int fbIdx = _followBindingIndexByBone[b];
+                if (fbIdx >= 0)
                 {
-                    continue;
+                    float groupGain = bone.IsBrow ? browsGain : mouthGain;
+                    if (groupGain > 1e-5f)
+                    {
+                        Vector3 dispCm = ArkitLandmarkSynthesizer.ComputeBoneDisplacementCm(bone.CoreName, bone.SideSign, conditionedWeights);
+                        if (dispCm.LengthSquared() > 1e-8f)
+                        {
+                            Vector3 want = Vector3.Transform(dispCm, _toGameRotation) * (_cmToMeters * groupGain);
+                            Vector3 followParentCarried = curPos - _posAfterJaw[b];
+                            Vector3 residual = want - followParentCarried;
+                            if (residual.LengthSquared() > 1e-12f)
+                            {
+                                Vector3 local = parent >= 0
+                                    ? Vector3.Transform(residual, Quaternion.Conjugate(_rotNow[parent]))
+                                    : residual;
+                                _dt[b] += local;
+                                _rv[b] += Matrix3x3Math.MultiplyRowVector3x3(local, bone.TransToRot);
+                            }
+                        }
+                    }
                 }
 
-                Vector3 dispCm = ArkitLandmarkSynthesizer.ComputeBoneDisplacementCm(bone.CoreName, bone.SideSign, conditionedWeights);
-                if (dispCm.LengthSquared() <= 1e-8f)
+                Vector3 clampedDt = ClampVector3(_dt[b], bone.TransMin, bone.TransMax);
+                Vector3 clampedRv = ClampVector3(_rv[b], bone.RotMin, bone.RotMax);
+                Vector3 finalLocalT = bone.RefTranslation + clampedDt;
+                Quaternion finalLocalQ = SanitizeQuaternion(bone.RefRotation * PoseDeltaSolver.RotationVectorToQuaternion(clampedRv));
+                if (parent < 0)
                 {
-                    continue;
+                    _posNow[b] = finalLocalT;
+                    _rotNow[b] = finalLocalQ;
                 }
-
-                Vector3 want = Vector3.Transform(dispCm, _toGameRotation) * (_cmToMeters * groupGain);
-                Vector3 local = bone.ParentIndex >= 0
-                    ? Vector3.Transform(want, Quaternion.Conjugate(_rotNow[bone.ParentIndex]))
-                    : want;
-
-                _dt[fb.BoneIndex] += local;
-                _rv[fb.BoneIndex] += Matrix3x3Math.MultiplyRowVector3x3(local, bone.TransToRot);
+                else
+                {
+                    _posNow[b] = _posNow[parent] + Vector3.Transform(finalLocalT, _rotNow[parent]);
+                    _rotNow[b] = SanitizeQuaternion(_rotNow[parent] * finalLocalQ);
+                }
             }
         }
 
@@ -472,6 +554,7 @@ public sealed partial class FaceRigSolver
         HasRig = false;
         _bones = [];
         _fkOrder = [];
+        _followBindingIndexByBone = [];
         _boneIndexByName.Clear();
         _closeL = [];
         _closeR = [];
@@ -486,6 +569,7 @@ public sealed partial class FaceRigSolver
         _posRef = [];
         _rotRef = [];
         _posNow = [];
+        _posAfterJaw = [];
         _rotNow = [];
         _workT = [];
         _workQ = [];
@@ -652,8 +736,37 @@ public sealed partial class FaceRigSolver
             }
 
             Vector3 inCanon = (Vector3.Transform(_posRef[i] - srcMean, gameToCanonRot) * scale) + dstMean;
-            int bestVertex = -1;
-            float bestDistSq = float.MaxValue;
+            int v0 = -1;
+            int v1 = -1;
+            int v2 = -1;
+            float d0Sq = float.MaxValue;
+            float d1Sq = float.MaxValue;
+            float d2Sq = float.MaxValue;
+
+            static void InsertCandidate(int vid, float distSq, ref int i0, ref float s0, ref int i1, ref float s1, ref int i2, ref float s2)
+            {
+                if (distSq < s0)
+                {
+                    i2 = i1;
+                    s2 = s1;
+                    i1 = i0;
+                    s1 = s0;
+                    i0 = vid;
+                    s0 = distSq;
+                }
+                else if (distSq < s1)
+                {
+                    i2 = i1;
+                    s2 = s1;
+                    i1 = vid;
+                    s1 = distSq;
+                }
+                else if (distSq < s2)
+                {
+                    i2 = vid;
+                    s2 = distSq;
+                }
+            }
 
             for (int c = 0; c < candidates.Length; c++)
             {
@@ -667,14 +780,10 @@ public sealed partial class FaceRigSolver
                 float dx = cv.X - inCanon.X;
                 float dy = cv.Y - inCanon.Y;
                 float distSq = (dx * dx) + (dy * dy);
-                if (distSq < bestDistSq)
-                {
-                    bestDistSq = distSq;
-                    bestVertex = vid;
-                }
+                InsertCandidate(vid, distSq, ref v0, ref d0Sq, ref v1, ref d1Sq, ref v2, ref d2Sq);
             }
 
-            if (bestVertex < 0)
+            if (v0 < 0)
             {
                 for (int c = 0; c < candidates.Length; c++)
                 {
@@ -683,17 +792,46 @@ public sealed partial class FaceRigSolver
                     float dx = cv.X - inCanon.X;
                     float dy = cv.Y - inCanon.Y;
                     float distSq = (dx * dx) + (dy * dy);
-                    if (distSq < bestDistSq)
-                    {
-                        bestDistSq = distSq;
-                        bestVertex = vid;
-                    }
+                    InsertCandidate(vid, distSq, ref v0, ref d0Sq, ref v1, ref d1Sq, ref v2, ref d2Sq);
                 }
             }
 
-            if (bestVertex >= 0)
+            if (v0 >= 0)
             {
-                bindings.Add(new FollowBinding(i, bestVertex));
+                float twoSigmaSq = 2f * StencilSigmaCm * StencilSigmaCm;
+                const float w0 = 1f;
+                float w1 = v1 >= 0 ? MathF.Exp(-(d1Sq - d0Sq) / twoSigmaSq) : 0f;
+                float w2 = v2 >= 0 ? MathF.Exp(-(d2Sq - d0Sq) / twoSigmaSq) : 0f;
+                float sideSum = w1 + w2;
+                float p0;
+                float p1;
+                float p2;
+                if (sideSum > 0f)
+                {
+                    float total = w0 + sideSum;
+                    if ((w0 / total) < MinPrimaryStencilWeight)
+                    {
+                        p0 = MinPrimaryStencilWeight;
+                        float scaleSide = (1f - MinPrimaryStencilWeight) / sideSum;
+                        p1 = w1 * scaleSide;
+                        p2 = w2 * scaleSide;
+                    }
+                    else
+                    {
+                        p0 = w0 / total;
+                        p1 = w1 / total;
+                        p2 = w2 / total;
+                    }
+                }
+                else
+                {
+                    p0 = 1f;
+                    p1 = 0f;
+                    p2 = 0f;
+                }
+
+                _followBindingIndexByBone[i] = bindings.Count;
+                bindings.Add(new FollowBinding(i, v0, v1, v2, p0, p1, p2));
             }
         }
 
@@ -735,11 +873,20 @@ public sealed partial class FaceRigSolver
 
         EvaluateFk(_workT, _workQ, _posNow, _rotNow);
 
-        Vector3 chinCanon = CanonicalFaceData.NeutralVertices[CanonicalFaceData.Chin];
-        Vector3 chinGame = Vector3.Transform((chinCanon - _fitDstMean) * _cmToMeters, _toGameRotation) + _fitSrcMean;
+        Vector3 frontChinCanon = CanonicalFaceData.NeutralVertices[CanonicalFaceData.FrontChin];
+        Vector3 frontChinGame = Vector3.Transform((frontChinCanon - _fitDstMean) * _cmToMeters, _toGameRotation) + _fitSrcMean;
+        Vector3 underChinCanon = CanonicalFaceData.NeutralVertices[CanonicalFaceData.Chin];
+        Vector3 underChinGame = Vector3.Transform((underChinCanon - _fitDstMean) * _cmToMeters, _toGameRotation) + _fitSrcMean;
+
         Quaternion jawRotDelta = SanitizeQuaternion(_rotNow[_jawBoneIndex] * Quaternion.Conjugate(_rotRef[_jawBoneIndex]));
-        Vector3 chinOpen = _posNow[_jawBoneIndex] + Vector3.Transform(chinGame - _posRef[_jawBoneIndex], jawRotDelta);
-        float drop = chinGame.Y - chinOpen.Y;
+        Vector3 frontChinOpen = _posNow[_jawBoneIndex] + Vector3.Transform(frontChinGame - _posRef[_jawBoneIndex], jawRotDelta);
+        Vector3 underChinOpen = _posNow[_jawBoneIndex] + Vector3.Transform(underChinGame - _posRef[_jawBoneIndex], jawRotDelta);
+
+        float dropFront = frontChinGame.Y - frontChinOpen.Y;
+        float dropUnder = underChinGame.Y - underChinOpen.Y;
+        float drop = (dropFront > 0f && dropUnder > 0f)
+            ? (0.70f * dropFront) + (0.30f * dropUnder)
+            : MathF.Max(dropFront, dropUnder);
         return float.IsFinite(drop) && drop > 0f ? drop : 0f;
     }
 
@@ -820,6 +967,90 @@ public sealed partial class FaceRigSolver
         return coreName is "uslip" or "dslip";
     }
 
+    private static bool IsSpeechFollowCore(string coreName)
+    {
+        return coreName is "uslip" or "dslip"
+            or "ulip_01" or "umlip_01" or "ulip_02" or "umlip_02" or "ulip_a" or "ulip_b" or "uago"
+            or "dlip_01" or "dmlip_01" or "dlip_02" or "dmlip_02" or "dlip_a" or "dlip_b"
+            or "dago";
+    }
+
+    private static bool TryGetLipProtrudeScale(string coreName, out float scale)
+    {
+        switch (coreName)
+        {
+            case "ulip_02":
+            case "umlip_02":
+            case "dlip_02":
+            case "dmlip_02":
+            case "umlip_01":
+            case "dmlip_01":
+                scale = 1.0f;
+                return true;
+            case "ulip_01":
+            case "dlip_01":
+            case "ulip_a":
+            case "ulip_b":
+            case "dlip_a":
+            case "dlip_b":
+            case "uago":
+                scale = 0.70f;
+                return true;
+            default:
+                scale = 0f;
+                return false;
+        }
+    }
+
+    private static Vector3 SampleFollowDisplacement(
+        in FollowBinding fb,
+        ReadOnlySpan<Vector3> disps,
+        ReadOnlySpan<float> sigmas)
+    {
+        bool hasSigmas = sigmas.Length >= CanonicalFaceData.VertexCount;
+
+        static float TermWeight(float baseWeight, int vid, ReadOnlySpan<float> sigs, bool useSigs)
+        {
+            if (vid < 0 || baseWeight <= 0f)
+            {
+                return 0f;
+            }
+
+            if (!useSigs)
+            {
+                return baseWeight;
+            }
+
+            float s = sigs[vid];
+            float invVar = float.IsFinite(s) && s > 0f
+                ? 1f / ((s * s) + FollowSigmaFloorSq)
+                : 1f / FollowSigmaFloorSq;
+            return baseWeight * invVar;
+        }
+
+        float w0 = TermWeight(fb.PrimaryWeight, fb.PrimaryLandmarkIndex, sigmas, hasSigmas);
+        float w1 = TermWeight(fb.SecondaryWeight, fb.SecondaryLandmarkIndex, sigmas, hasSigmas);
+        float w2 = TermWeight(fb.TertiaryWeight, fb.TertiaryLandmarkIndex, sigmas, hasSigmas);
+        float total = w0 + w1 + w2;
+        if (!float.IsFinite(total) || total <= 1e-12f)
+        {
+            return disps[fb.PrimaryLandmarkIndex];
+        }
+
+        Vector3 sum = disps[fb.PrimaryLandmarkIndex] * w0;
+        if (w1 > 0f)
+        {
+            sum += disps[fb.SecondaryLandmarkIndex] * w1;
+        }
+
+        if (w2 > 0f)
+        {
+            sum += disps[fb.TertiaryLandmarkIndex] * w2;
+        }
+
+        return sum / total;
+    }
+
     private static float ApplyThresholdRemap(float value, float threshold)
     {
         if (value <= threshold || threshold >= 1f)
@@ -894,9 +1125,6 @@ public sealed partial class FaceRigSolver
         return Quaternion.Normalize(q);
     }
 
-    [GeneratedRegex("^j_f_(dlip|dmlip|dago|hagukidn|bero)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex JawChildRegex();
-
     private readonly record struct CompiledBone(
         string Name,
         int ParentIndex,
@@ -910,10 +1138,16 @@ public sealed partial class FaceRigSolver
         string CoreName,
         int SideSign,
         bool IsBrow,
-        bool IsJawChild,
         bool IsGenuineExpressionBone);
 
     private readonly record struct CompiledExtreme(int BoneIndex, Vector3 RotVec, Vector3 Trans);
 
-    private readonly record struct FollowBinding(int BoneIndex, int LandmarkIndex);
+    private readonly record struct FollowBinding(
+        int BoneIndex,
+        int PrimaryLandmarkIndex,
+        int SecondaryLandmarkIndex,
+        int TertiaryLandmarkIndex,
+        float PrimaryWeight,
+        float SecondaryWeight,
+        float TertiaryWeight);
 }

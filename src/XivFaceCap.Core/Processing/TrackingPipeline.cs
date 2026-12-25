@@ -48,29 +48,44 @@ public sealed class TrackingPipeline : ITrackingPipeline
 
     private const float QuaternionEpsilonSquared = 1e-12f;
     private const float MaxGazeAngleRadians = 35f * (MathF.PI / 180f);
+    private const float MaxAccumulatedPacketDeltaSeconds = 0.25f;
 
     private readonly NeutralCalibrator _calibrator = new();
     private readonly FaceSignalFilter _signalFilter = new();
     private readonly LandmarkDisplacementFilter _landmarkFilter = new();
-    private readonly GnmSelectiveSmoothingPostprocessor _jawBlendShapeSmoother = new();
-    private readonly GnmSelectiveSmoothingPostprocessor _jawLandmarkSmoother = new();
     private readonly FaceRigSolver _faceRigSolver = new();
     private readonly PoseDeltaSolver _solver = new();
 
     private readonly float[] _fadeWeights = new float[BlendShapeNames.Count];
     private readonly float[] _calibratedWeights = new float[BlendShapeNames.Count];
     private readonly float[] _filteredWeights = new float[BlendShapeNames.Count];
+    private readonly float[] _cachedFilteredWeights = new float[BlendShapeNames.Count];
     private readonly float[] _prevCalibratedWeights = new float[BlendShapeNames.Count];
     private readonly float[] _prevFilteredWeights = new float[BlendShapeNames.Count];
     private readonly float[] _channelMultipliers = new float[BlendShapeNames.Count];
     private readonly Vector3[] _alignedLandmarks = new Vector3[CanonicalFaceData.VertexCount];
     private readonly Vector3[] _rawDisplacements = new Vector3[CanonicalFaceData.VertexCount];
     private readonly Vector3[] _filteredDisplacements = new Vector3[CanonicalFaceData.VertexCount];
+    private readonly Vector3[] _cachedFilteredDisplacements = new Vector3[CanonicalFaceData.VertexCount];
     private readonly Vector3[] _mirroredDisplacements = new Vector3[CanonicalFaceData.VertexCount];
+    private readonly float[] _mirroredSigmas = new float[CanonicalFaceData.VertexCount];
 
     private MacroSettings _settings = MacroSettings.Default;
     private FaceTrackingFrame? _lastActiveFrame;
+    private FaceTrackingFrame? _lastFilteredFrame;
     private Quaternion _lastEstimatedRawHead = Quaternion.Identity;
+    private Quaternion _cachedRawHeadForAlign = Quaternion.Identity;
+    private Quaternion _cachedFilteredHead = Quaternion.Identity;
+    private Quaternion _cachedFilteredEyeL = Quaternion.Identity;
+    private Quaternion _cachedFilteredEyeR = Quaternion.Identity;
+    private FaceMeasurements _cachedFilteredMeasures = FaceMeasurements.Neutral;
+    private bool _cachedHasAlignedLandmarks;
+    private float _cachedSmoothingIn;
+    private float _cachedSmoothingOut;
+    private float _cachedSmoothingSetting = float.NaN;
+    private float _cachedNeutralDeadzone = float.NaN;
+    private bool _cachedHasBaselineLandmarks;
+    private float _pendingPacketDeltaSeconds;
     private float _fadeElapsedSeconds;
     private bool _hasPrevFrame;
 
@@ -97,20 +112,24 @@ public sealed class TrackingPipeline : ITrackingPipeline
     public void BeginCalibration(double durationSeconds = 1.5)
     {
         _calibrator.Begin(durationSeconds);
+        _lastFilteredFrame = null;
+        _pendingPacketDeltaSeconds = 0f;
     }
 
     public void ResetCalibration()
     {
         _calibrator.Reset();
+        _lastFilteredFrame = null;
+        _pendingPacketDeltaSeconds = 0f;
     }
 
     public void ResetFilters()
     {
         _signalFilter.Reset();
         _landmarkFilter.Reset();
-        _jawBlendShapeSmoother.Reset();
-        _jawLandmarkSmoother.Reset();
         _lastEstimatedRawHead = Quaternion.Identity;
+        _lastFilteredFrame = null;
+        _pendingPacketDeltaSeconds = 0f;
         Array.Clear(_prevCalibratedWeights);
         Array.Clear(_prevFilteredWeights);
         _hasPrevFrame = false;
@@ -201,41 +220,47 @@ public sealed class TrackingPipeline : ITrackingPipeline
             }
         }
 
-        // 1b. Resolve raw head rotation (explicit from provider, or weighted LM-PnP from GNM GLR landmarks)
-        // and align 2D landmarks onto the canonical face plane.
-        Quaternion rawHeadForAlign = sourceFrame.HeadRotation;
-        if (activeLandmarkFrame is not null)
+        // 1b-3b. Deduplicate head-pose estimation, 2D alignment, and One Euro filtering across
+        // repeated game ticks reading the same FaceTrackingFrame reference so duplicate frames
+        // do not dilute One Euro velocity derivatives during rapid speech.
+        bool canReuseFilteredPacket = !isTrackingLost
+            && !_calibrator.IsCalibrating
+            && ReferenceEquals(latestFrame, _lastFilteredFrame)
+            && _cachedSmoothingSetting == _settings.Smoothing
+            && _cachedNeutralDeadzone == _settings.NeutralDeadzone
+            && _cachedHasBaselineLandmarks == _calibrator.HasBaselineLandmarks;
+
+        Quaternion rawHeadForAlign;
+        bool hasAlignedLandmarks;
+        float smoothingIn;
+        float smoothingOut;
+        Quaternion filteredHead;
+        Quaternion filteredEyeL;
+        Quaternion filteredEyeR;
+        FaceMeasurements filteredMeasures;
+
+        if (canReuseFilteredPacket)
         {
-            if (activeLandmarkFrame.HasExplicitHeadRotation)
+            _pendingPacketDeltaSeconds = MathF.Min(_pendingPacketDeltaSeconds + safeDelta, MaxAccumulatedPacketDeltaSeconds);
+            rawHeadForAlign = _cachedRawHeadForAlign;
+            hasAlignedLandmarks = _cachedHasAlignedLandmarks;
+            smoothingIn = _cachedSmoothingIn;
+            smoothingOut = _cachedSmoothingOut;
+            filteredHead = _cachedFilteredHead;
+            filteredEyeL = _cachedFilteredEyeL;
+            filteredEyeR = _cachedFilteredEyeR;
+            filteredMeasures = _cachedFilteredMeasures;
+            Array.Copy(_cachedFilteredWeights, _filteredWeights, BlendShapeNames.Count);
+            if (hasAlignedLandmarks)
             {
-                rawHeadForAlign = activeLandmarkFrame.HeadRotation;
-                _lastEstimatedRawHead = rawHeadForAlign;
-            }
-            else if (FaceGeometry.EstimateHeadPose(
-                activeLandmarkFrame.Landmarks2D,
-                activeLandmarkFrame.LandmarkSigmas,
-                activeLandmarkFrame.ImageWidth,
-                activeLandmarkFrame.ImageHeight,
-                _lastEstimatedRawHead,
-                out Quaternion estimatedHead))
-            {
-                rawHeadForAlign = estimatedHead;
-                _lastEstimatedRawHead = estimatedHead;
-            }
-            else
-            {
-                rawHeadForAlign = _lastEstimatedRawHead;
+                Array.Copy(_cachedFilteredDisplacements, _filteredDisplacements, CanonicalFaceData.VertexCount);
             }
 
-            Quaternion effectiveSourceHead = isTrackingLost && _settings.TrackingLostMode == TrackingLostMode.FadeToNeutral
-                ? Quaternion.Slerp(rawHeadForAlign, Quaternion.Identity, fadeT)
-                : rawHeadForAlign;
-
-            if (!activeLandmarkFrame.HasExplicitHeadRotation)
+            if (activeLandmarkFrame is not null && !activeLandmarkFrame.HasExplicitHeadRotation)
             {
                 sourceFrame = FaceTrackingFrame.Create(
                     sourceFrame.Weights,
-                    effectiveSourceHead,
+                    rawHeadForAlign,
                     sourceFrame.LeftEyeRotation,
                     sourceFrame.RightEyeRotation,
                     sourceFrame.TimestampUtcTicks,
@@ -243,81 +268,168 @@ public sealed class TrackingPipeline : ITrackingPipeline
                     hasExplicitHeadRotation: true);
             }
         }
-
-        bool hasAlignedLandmarks = activeLandmarkFrame is not null
-            && FaceGeometry.Align2D(
-                activeLandmarkFrame.Landmarks2D,
-                rawHeadForAlign,
-                _alignedLandmarks,
-                sigmas: activeLandmarkFrame.LandmarkSigmas);
-
-        // 2. Neutral baseline calibration (blendshapes, head rotation, and optional aligned landmarks) + deadzone.
-        if (_calibrator.IsCalibrating)
+        else
         {
-            _calibrator.Sample(
-                sourceFrame,
-                safeDelta,
-                hasAlignedLandmarks && !isTrackingLost ? _alignedLandmarks : default);
-        }
-
-        _calibrator.Apply(
-            sourceFrame.Weights,
-            sourceFrame.HeadRotation,
-            _settings.NeutralDeadzone,
-            _calibratedWeights,
-            out Quaternion calibratedHead);
-
-        // 3. Adaptive One Euro smoothing.
-        _signalFilter.Filter(
-            _calibratedWeights,
-            calibratedHead,
-            sourceFrame.LeftEyeRotation,
-            sourceFrame.RightEyeRotation,
-            _settings.Smoothing,
-            safeDelta,
-            _filteredWeights,
-            out Quaternion filteredHead,
-            out Quaternion filteredEyeL,
-            out Quaternion filteredEyeR);
-
-        float smoothingIn = 0f;
-        float smoothingOut = 0f;
-        if (_hasPrevFrame)
-        {
-            smoothingIn = ComputeMaxAbsDelta(_calibratedWeights, _prevCalibratedWeights);
-            smoothingOut = ComputeMaxAbsDelta(_filteredWeights, _prevFilteredWeights);
-        }
-
-        Array.Copy(_calibratedWeights, _prevCalibratedWeights, BlendShapeNames.Count);
-        Array.Copy(_filteredWeights, _prevFilteredWeights, BlendShapeNames.Count);
-        _hasPrevFrame = true;
-
-        // 3b. Smooth canonical landmark displacements & measurements (if present).
-        FaceMeasurements filteredMeasures = FaceMeasurements.Neutral;
-        if (hasAlignedLandmarks)
-        {
-            ReadOnlySpan<Vector3> refNeutral = _calibrator.HasBaselineLandmarks
-                ? _calibrator.BaselineAlignedLandmarks
-                : CanonicalFaceData.NeutralVertices;
-
-            for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+            bool wasCalibrating = _calibrator.IsCalibrating;
+            float filterDelta;
+            if (isTrackingLost)
             {
-                _rawDisplacements[i] = (_alignedLandmarks[i] - refNeutral[i]) * landmarkRetention;
+                _lastFilteredFrame = null;
+                _pendingPacketDeltaSeconds = 0f;
+                filterDelta = safeDelta;
+            }
+            else
+            {
+                filterDelta = MathF.Min(safeDelta + _pendingPacketDeltaSeconds, MaxAccumulatedPacketDeltaSeconds);
+                _pendingPacketDeltaSeconds = 0f;
             }
 
-            FaceMeasurements rawMeasures = FaceGeometry.Measure(_alignedLandmarks, refNeutral);
-            if (landmarkRetention < 1f)
+            // 1b. Resolve raw head rotation (explicit from provider, or weighted LM-PnP from GNM GLR landmarks)
+            // and align 2D landmarks onto the canonical face plane.
+            rawHeadForAlign = sourceFrame.HeadRotation;
+            if (activeLandmarkFrame is not null)
             {
-                rawMeasures = ScaleMeasurements(rawMeasures, landmarkRetention);
+                if (activeLandmarkFrame.HasExplicitHeadRotation)
+                {
+                    rawHeadForAlign = activeLandmarkFrame.HeadRotation;
+                    _lastEstimatedRawHead = rawHeadForAlign;
+                }
+                else if (FaceGeometry.EstimateHeadPose(
+                    activeLandmarkFrame.Landmarks2D,
+                    activeLandmarkFrame.LandmarkSigmas,
+                    activeLandmarkFrame.ImageWidth,
+                    activeLandmarkFrame.ImageHeight,
+                    _lastEstimatedRawHead,
+                    out Quaternion estimatedHead))
+                {
+                    rawHeadForAlign = estimatedHead;
+                    _lastEstimatedRawHead = estimatedHead;
+                }
+                else
+                {
+                    rawHeadForAlign = _lastEstimatedRawHead;
+                }
+
+                Quaternion effectiveSourceHead = isTrackingLost && _settings.TrackingLostMode == TrackingLostMode.FadeToNeutral
+                    ? Quaternion.Slerp(rawHeadForAlign, Quaternion.Identity, fadeT)
+                    : rawHeadForAlign;
+
+                if (!activeLandmarkFrame.HasExplicitHeadRotation)
+                {
+                    sourceFrame = FaceTrackingFrame.Create(
+                        sourceFrame.Weights,
+                        effectiveSourceHead,
+                        sourceFrame.LeftEyeRotation,
+                        sourceFrame.RightEyeRotation,
+                        sourceFrame.TimestampUtcTicks,
+                        sourceFrame.Source,
+                        hasExplicitHeadRotation: true);
+                }
             }
 
-            _landmarkFilter.Filter(
-                rawMeasures,
-                _rawDisplacements,
+            hasAlignedLandmarks = activeLandmarkFrame is not null
+                && FaceGeometry.Align2D(
+                    activeLandmarkFrame.Landmarks2D,
+                    rawHeadForAlign,
+                    _alignedLandmarks,
+                    sigmas: activeLandmarkFrame.LandmarkSigmas);
+
+            // 2. Neutral baseline calibration (blendshapes, head rotation, and optional aligned landmarks) + deadzone.
+            if (_calibrator.IsCalibrating)
+            {
+                _calibrator.Sample(
+                    sourceFrame,
+                    safeDelta,
+                    hasAlignedLandmarks && !isTrackingLost ? _alignedLandmarks : default);
+            }
+
+            _calibrator.Apply(
+                sourceFrame.Weights,
+                sourceFrame.HeadRotation,
+                _settings.NeutralDeadzone,
+                _calibratedWeights,
+                out Quaternion calibratedHead);
+
+            // 3. Adaptive One Euro smoothing.
+            _signalFilter.Filter(
+                _calibratedWeights,
+                calibratedHead,
+                sourceFrame.LeftEyeRotation,
+                sourceFrame.RightEyeRotation,
                 _settings.Smoothing,
-                safeDelta,
-                out filteredMeasures,
-                _filteredDisplacements);
+                filterDelta,
+                _filteredWeights,
+                out filteredHead,
+                out filteredEyeL,
+                out filteredEyeR);
+
+            smoothingIn = 0f;
+            smoothingOut = 0f;
+            if (_hasPrevFrame)
+            {
+                smoothingIn = ComputeMaxAbsDelta(_calibratedWeights, _prevCalibratedWeights);
+                smoothingOut = ComputeMaxAbsDelta(_filteredWeights, _prevFilteredWeights);
+            }
+
+            Array.Copy(_calibratedWeights, _prevCalibratedWeights, BlendShapeNames.Count);
+            Array.Copy(_filteredWeights, _prevFilteredWeights, BlendShapeNames.Count);
+            _hasPrevFrame = true;
+
+            // 3b. Smooth canonical landmark displacements & measurements (if present).
+            filteredMeasures = FaceMeasurements.Neutral;
+            if (hasAlignedLandmarks)
+            {
+                ReadOnlySpan<Vector3> refNeutral = _calibrator.HasBaselineLandmarks
+                    ? _calibrator.BaselineAlignedLandmarks
+                    : CanonicalFaceData.NeutralVertices;
+
+                for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+                {
+                    _rawDisplacements[i] = (_alignedLandmarks[i] - refNeutral[i]) * landmarkRetention;
+                }
+
+                FaceMeasurements rawMeasures = FaceGeometry.Measure(
+                    _alignedLandmarks,
+                    refNeutral,
+                    activeLandmarkFrame!.LandmarkSigmas);
+                if (landmarkRetention < 1f)
+                {
+                    rawMeasures = ScaleMeasurements(rawMeasures, landmarkRetention);
+                }
+
+                _landmarkFilter.Filter(
+                    rawMeasures,
+                    _rawDisplacements,
+                    _settings.Smoothing,
+                    filterDelta,
+                    out filteredMeasures,
+                    _filteredDisplacements);
+            }
+
+            if (!isTrackingLost && !_calibrator.IsCalibrating && !wasCalibrating)
+            {
+                _lastFilteredFrame = latestFrame;
+                _cachedRawHeadForAlign = rawHeadForAlign;
+                _cachedHasAlignedLandmarks = hasAlignedLandmarks;
+                _cachedSmoothingIn = smoothingIn;
+                _cachedSmoothingOut = smoothingOut;
+                _cachedFilteredHead = filteredHead;
+                _cachedFilteredEyeL = filteredEyeL;
+                _cachedFilteredEyeR = filteredEyeR;
+                _cachedFilteredMeasures = filteredMeasures;
+                _cachedSmoothingSetting = _settings.Smoothing;
+                _cachedNeutralDeadzone = _settings.NeutralDeadzone;
+                _cachedHasBaselineLandmarks = _calibrator.HasBaselineLandmarks;
+                Array.Copy(_filteredWeights, _cachedFilteredWeights, BlendShapeNames.Count);
+                if (hasAlignedLandmarks)
+                {
+                    Array.Copy(_filteredDisplacements, _cachedFilteredDisplacements, CanonicalFaceData.VertexCount);
+                }
+            }
+            else
+            {
+                _lastFilteredFrame = null;
+            }
         }
 
         // 4. Eye blink linking, GNM eye-wink rule, and side-face / sigma occlusion symmetry before Mirror Mode.
@@ -366,23 +478,10 @@ public sealed class TrackingPipeline : ITrackingPipeline
             }
         }
 
-        // 5. Macro slider shaping (with GNM selective mid-range smoothing on jaw) + live IN -> OUT indicators.
+        // 5. Macro slider shaping + live IN -> OUT indicators.
         int jawOpenIndex = (int)BlendShapeId.JawOpen;
         float mouthOpenIn = _filteredWeights[jawOpenIndex];
-        bool useSelectiveJawSmoother = _settings.Smoothing > 0f
-            && !(isTrackingLost && _settings.TrackingLostMode == TrackingLostMode.FadeToNeutral);
-        float smoothedJawWeight;
-        if (useSelectiveJawSmoother)
-        {
-            smoothedJawWeight = _jawBlendShapeSmoother.FilterMidRange(mouthOpenIn);
-        }
-        else
-        {
-            _jawBlendShapeSmoother.Reset();
-            smoothedJawWeight = mouthOpenIn;
-        }
-
-        float mouthOpenOut = ApplyThresholdRemap(smoothedJawWeight, _settings.MouthOpenThreshold);
+        float mouthOpenOut = ApplyThresholdRemap(mouthOpenIn, _settings.MouthOpenThreshold);
         _filteredWeights[jawOpenIndex] = mouthOpenOut;
 
         int blinkLeftIndex = (int)BlendShapeId.EyeBlinkLeft;
@@ -526,16 +625,18 @@ public sealed class TrackingPipeline : ITrackingPipeline
             if (hasAlignedLandmarks)
             {
                 float rawJawNorm = _faceRigSolver.ComputeRawJawNormalized(filteredMeasures);
-                float smoothedJawNorm;
-                if (useSelectiveJawSmoother)
+                ReadOnlySpan<float> solveSigmas = activeLandmarkFrame!.LandmarkSigmas;
+                if (_settings.MirrorMode && solveSigmas.Length >= CanonicalFaceData.VertexCount)
                 {
-                    smoothedJawNorm = _jawLandmarkSmoother.FilterMidRange(rawJawNorm);
+                    ReadOnlySpan<ushort> mirror = CanonicalFaceData.MirrorIndex;
+                    for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+                    {
+                        _mirroredSigmas[i] = solveSigmas[mirror[i]];
+                    }
+
+                    solveSigmas = _mirroredSigmas;
                 }
-                else
-                {
-                    _jawLandmarkSmoother.Reset();
-                    smoothedJawNorm = rawJawNorm;
-                }
+
                 boneDeltas = _faceRigSolver.SolveFromLandmarks(
                     filteredMeasures,
                     solveDisplacements,
@@ -543,9 +644,10 @@ public sealed class TrackingPipeline : ITrackingPipeline
                     _settings,
                     actorHeadScale,
                     _calibrator.HasBaselineLandmarks,
-                    smoothedJawNorm);
+                    rawJawNorm,
+                    solveSigmas);
 
-                float geomJawOut = ApplyThresholdRemap(smoothedJawNorm, _settings.MouthOpenThreshold);
+                float geomJawOut = ApplyThresholdRemap(rawJawNorm, _settings.MouthOpenThreshold);
                 if (mouthOpenIn <= 1e-4f)
                 {
                     mouthOpenIn = rawJawNorm;

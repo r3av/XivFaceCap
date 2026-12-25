@@ -49,9 +49,14 @@ public static class CanonicalFaceData
     public const int CornerLeft = 135;
 
     public const int UpperLipIn = 226;
+    public const int UpperLipInLeft = 227;
+    public const int UpperLipInRight = 597;
     public const int UpperLipOut = 128;
     public const int LowerLipIn = 233;
+    public const int LowerLipInLeft = 234;
+    public const int LowerLipInRight = 603;
     public const int LowerLipOut = 137;
+    public const int FrontChin = 92;
     public const int Chin = 96;
     public const int NoseBase = 148;
 
@@ -244,34 +249,34 @@ public static class CanonicalFaceData
         (610, 0.022082f),
     ];
 
-    private static readonly int[] LipsSubset =
+    private static readonly int[] LipsCornerSubset =
     [
-        128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 226,
-        227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 311, 312, 313,
-        314, 315, 316, 317, 318, 319, 320, 504, 505, 506, 507, 508, 509, 510, 511, 512,
-        513, 514, 515, 516, 597, 598, 599, 600, 601, 602, 603, 604, 605, 606, 607, 608,
-        665, 666, 667, 668, 669, 670, 671, 672,
+        134, 135, 136, 232, 239, 509, 510, 511, 602, 608,
     ];
 
-    private static readonly int[] LipsUpperSubset =
+    private static readonly int[] LipsOuterUpperSubset =
     [
-        128, 129, 130, 131, 132, 133, 134, 226, 227, 228, 229, 230, 231, 232, 311, 312,
-        313, 314, 315, 504, 505, 506, 507, 508, 509, 597, 598, 599, 600, 601, 602, 665,
-        666, 667, 668,
+        128, 129, 130, 131, 132, 133, 134, 504, 505, 506, 507, 508, 509,
     ];
 
-    private static readonly int[] LipsLowerSubset =
+    private static readonly int[] LipsInnerUpperSubset =
     [
-        135, 136, 137, 138, 139, 140, 141, 142, 233, 234, 235, 236, 237, 238, 239, 316,
-        317, 318, 319, 320, 510, 511, 512, 513, 514, 515, 516, 603, 604, 605, 606, 607,
-        608, 669, 670, 671, 672,
+        226, 227, 228, 229, 230, 231, 232, 597, 598, 599, 600, 601, 602,
     ];
 
-    private static readonly int[] LipsLowerAndChinSubset =
+    private static readonly int[] LipsOuterLowerSubset =
     [
-        91, 92, 94, 95, 96, 116, 135, 136, 137, 138, 139, 140, 141, 142, 233, 234,
-        235, 236, 237, 238, 239, 316, 317, 318, 319, 320, 474, 476, 477, 494, 510, 511,
-        512, 513, 514, 515, 516, 603, 604, 605, 606, 607, 608, 669, 670, 671, 672,
+        136, 137, 138, 139, 140, 141, 142, 511, 512, 513, 514, 515, 516,
+    ];
+
+    private static readonly int[] LipsInnerLowerSubset =
+    [
+        233, 234, 235, 236, 237, 238, 239, 603, 604, 605, 606, 607, 608,
+    ];
+
+    private static readonly int[] ChinSubset =
+    [
+        91, 92, 94, 95, 96, 116, 474, 476, 477, 494,
     ];
 
     private static readonly int[] BrowsSubset =
@@ -298,6 +303,8 @@ public static class CanonicalFaceData
     ];
 
     private static readonly int[] TrackedLandmarkIndicesBacking = BuildTrackedLandmarkIndices();
+    private static readonly bool[] LipLandmarkMask = BuildLipLandmarkMask();
+    private static readonly bool[] SpeechLandmarkMask = BuildSpeechLandmarkMask();
 
     public static ReadOnlySpan<Vector3> NeutralVertices => NeutralVerticesBacking;
 
@@ -313,35 +320,55 @@ public static class CanonicalFaceData
 
     public static ReadOnlySpan<int> TrackedLandmarkIndices => TrackedLandmarkIndicesBacking;
 
+    public static bool IsLipLandmark(int landmarkIndex) =>
+        (uint)landmarkIndex < VertexCount && LipLandmarkMask[landmarkIndex];
+
+    public static bool IsSpeechLandmark(int landmarkIndex) =>
+        (uint)landmarkIndex < VertexCount && SpeechLandmarkMask[landmarkIndex];
+
     public static bool TryGetFollowCandidates(string? boneCoreName, out ReadOnlySpan<int> candidates)
     {
         switch (boneCoreName)
         {
             case "uslip":
             case "dslip":
-                candidates = LipsSubset;
+                candidates = LipsCornerSubset;
                 return true;
             case "ulip_01":
             case "umlip_01":
-                candidates = LipsUpperSubset;
+            case "ulip_a":
+            case "ulip_b":
+            case "uago":
+                candidates = LipsOuterUpperSubset;
+                return true;
+            case "ulip_02":
+            case "umlip_02":
+                candidates = LipsInnerUpperSubset;
                 return true;
             case "dlip_01":
             case "dmlip_01":
-                candidates = LipsLowerSubset;
+            case "dlip_a":
+            case "dlip_b":
+                candidates = LipsOuterLowerSubset;
+                return true;
+            case "dlip_02":
+            case "dmlip_02":
+                candidates = LipsInnerLowerSubset;
+                return true;
+            case "dago":
+                candidates = ChinSubset;
                 return true;
             case "dmemoto":
-                candidates = LipsLowerAndChinSubset;
+            case "hoho":
+            case "shoho":
+            case "dhoho":
+                candidates = CheeksSubset;
                 return true;
             case "mayu":
             case "mmayu":
             case "miken_01":
             case "dmiken":
                 candidates = BrowsSubset;
-                return true;
-            case "hoho":
-            case "shoho":
-            case "dhoho":
-                candidates = CheeksSubset;
                 return true;
             case "hana":
                 candidates = NoseSubset;
@@ -441,8 +468,12 @@ public static class CanonicalFaceData
             }
         }
 
-        AddAll(set, LipsSubset);
-        AddAll(set, LipsLowerAndChinSubset);
+        AddAll(set, LipsCornerSubset);
+        AddAll(set, LipsOuterUpperSubset);
+        AddAll(set, LipsInnerUpperSubset);
+        AddAll(set, LipsOuterLowerSubset);
+        AddAll(set, LipsInnerLowerSubset);
+        AddAll(set, ChinSubset);
         AddAll(set, BrowsSubset);
         AddAll(set, CheeksSubset);
         AddAll(set, NoseSubset);
@@ -455,11 +486,47 @@ public static class CanonicalFaceData
             BrowRightOuter, BrowRightMid, BrowRightInner,
             BrowLeftOuter, BrowLeftMid, BrowLeftInner,
             CornerRight, CornerLeft,
-            UpperLipIn, UpperLipOut, LowerLipIn, LowerLipOut, Chin, NoseBase,
+            UpperLipIn, UpperLipInLeft, UpperLipInRight, UpperLipOut,
+            LowerLipIn, LowerLipInLeft, LowerLipInRight, LowerLipOut,
+            FrontChin, Chin, NoseBase,
         ]);
 
         var result = new int[set.Count];
         set.CopyTo(result);
         return result;
+    }
+
+    private static bool[] BuildLipLandmarkMask()
+    {
+        var mask = new bool[VertexCount];
+        MarkSubset(mask, LipsCornerSubset);
+        MarkSubset(mask, LipsOuterUpperSubset);
+        MarkSubset(mask, LipsInnerUpperSubset);
+        MarkSubset(mask, LipsOuterLowerSubset);
+        MarkSubset(mask, LipsInnerLowerSubset);
+        return mask;
+    }
+
+    private static bool[] BuildSpeechLandmarkMask()
+    {
+        bool[] mask = BuildLipLandmarkMask();
+        MarkSubset(mask, ChinSubset);
+        MarkSubset(mask,
+        [
+            FrontChin, Chin,
+            UpperLipIn, UpperLipInLeft, UpperLipInRight,
+            LowerLipIn, LowerLipInLeft, LowerLipInRight,
+        ]);
+        return mask;
+    }
+
+    private static void MarkSubset(bool[] mask, int[] items)
+    {
+        for (int i = 0; i < items.Length; i++)
+        {
+            int idx = items[i];
+            mask[idx] = true;
+            mask[MirrorIndexBacking[idx]] = true;
+        }
     }
 }

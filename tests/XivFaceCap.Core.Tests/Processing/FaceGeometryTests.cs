@@ -220,4 +220,80 @@ public sealed class FaceGeometryTests
         (visL, visR) = FaceGeometry.ComputeEyeVisibility(yawRight60);
         Assert.True(visL > visR * 4f, $"Expected left eye visibility ({visL}) >> right ({visR}) on -60° yaw.");
     }
+
+    [Fact]
+    public void LipAndChinSubsets_ExcludeDeepCavityAndMapLipEdgesAndCheek()
+    {
+        Assert.Equal(CanonicalFaceData.FrontChin, CanonicalFaceData.MirrorIndex[CanonicalFaceData.FrontChin]);
+        Assert.Equal(CanonicalFaceData.UpperLipInLeft, CanonicalFaceData.MirrorIndex[CanonicalFaceData.UpperLipInRight]);
+        Assert.Equal(CanonicalFaceData.LowerLipInLeft, CanonicalFaceData.MirrorIndex[CanonicalFaceData.LowerLipInRight]);
+
+        Assert.True(CanonicalFaceData.IsLipLandmark(CanonicalFaceData.UpperLipIn));
+        Assert.True(CanonicalFaceData.IsLipLandmark(CanonicalFaceData.LowerLipIn));
+        Assert.True(CanonicalFaceData.IsLipLandmark(CanonicalFaceData.CornerLeft));
+        Assert.True(CanonicalFaceData.IsLipLandmark(CanonicalFaceData.CornerRight));
+        Assert.True(CanonicalFaceData.IsSpeechLandmark(CanonicalFaceData.FrontChin));
+        Assert.True(CanonicalFaceData.IsSpeechLandmark(CanonicalFaceData.Chin));
+        Assert.False(CanonicalFaceData.IsLipLandmark(CanonicalFaceData.FrontChin));
+        Assert.False(CanonicalFaceData.IsSpeechLandmark(315));
+        Assert.False(CanonicalFaceData.IsSpeechLandmark(668));
+
+        string[] lipCores =
+        [
+            "uslip", "dslip",
+            "ulip_01", "umlip_01", "ulip_02", "umlip_02", "ulip_a", "ulip_b", "uago",
+            "dlip_01", "dmlip_01", "dlip_02", "dmlip_02", "dlip_a", "dlip_b",
+        ];
+        foreach (string core in lipCores)
+        {
+            Assert.True(CanonicalFaceData.TryGetFollowCandidates(core, out ReadOnlySpan<int> candidates));
+            foreach (int vid in candidates)
+            {
+                Assert.False(vid is >= 311 and <= 320, $"Deep mouth vertex {vid} leaked into {core}.");
+                Assert.False(vid is >= 665 and <= 672, $"Deep mouth vertex {vid} leaked into {core}.");
+            }
+        }
+
+        Assert.True(CanonicalFaceData.TryGetFollowCandidates("ulip_02", out ReadOnlySpan<int> upperInner));
+        Assert.Contains(CanonicalFaceData.UpperLipIn, upperInner.ToArray());
+        Assert.True(CanonicalFaceData.TryGetFollowCandidates("dlip_02", out ReadOnlySpan<int> lowerInner));
+        Assert.Contains(CanonicalFaceData.LowerLipIn, lowerInner.ToArray());
+
+        Assert.True(CanonicalFaceData.TryGetFollowCandidates("dmemoto", out ReadOnlySpan<int> dmemoto));
+        Assert.True(CanonicalFaceData.TryGetFollowCandidates("hoho", out ReadOnlySpan<int> hoho));
+        Assert.Equal(hoho.ToArray(), dmemoto.ToArray());
+        Assert.DoesNotContain(CanonicalFaceData.Chin, dmemoto.ToArray());
+    }
+
+    [Fact]
+    public void Measure_UsesFrontChinBlendAndSigmaWeightedThreePairLipsApart()
+    {
+        var neutral = CanonicalFaceData.NeutralVertices.ToArray();
+        var uniformSigmas = new float[CanonicalFaceData.VertexCount];
+        Array.Fill(uniformSigmas, 0.005f);
+
+        var jawPts = (Vector3[])neutral.Clone();
+        jawPts[CanonicalFaceData.FrontChin] += new Vector3(0f, -1.0f, 0f);
+        jawPts[CanonicalFaceData.Chin] += new Vector3(0f, -2.0f, 0f);
+        FaceMeasurements uniformJaw = FaceGeometry.Measure(jawPts, neutral, uniformSigmas);
+        Assert.Equal(1.30f, uniformJaw.JawOpen, 3);
+
+        var noisyChinSigmas = (float[])uniformSigmas.Clone();
+        noisyChinSigmas[CanonicalFaceData.Chin] = 0.25f;
+        FaceMeasurements weightedJaw = FaceGeometry.Measure(jawPts, neutral, noisyChinSigmas);
+        Assert.InRange(weightedJaw.JawOpen, 0.99f, 1.05f);
+
+        var lipPts = (Vector3[])neutral.Clone();
+        lipPts[CanonicalFaceData.LowerLipIn] += new Vector3(0f, -0.8f, 0f);
+        lipPts[CanonicalFaceData.LowerLipInLeft] += new Vector3(0f, -0.4f, 0f);
+        lipPts[CanonicalFaceData.LowerLipInRight] += new Vector3(0f, -0.4f, 0f);
+        FaceMeasurements uniformLips = FaceGeometry.Measure(lipPts, neutral, uniformSigmas);
+        Assert.Equal(0.60f, uniformLips.LipsApart, 3);
+
+        lipPts[CanonicalFaceData.LowerLipIn] = neutral[CanonicalFaceData.LowerLipIn] + new Vector3(0f, -2.0f, 0f);
+        var noisyCenterSigmas = (float[])uniformSigmas.Clone();
+        noisyCenterSigmas[CanonicalFaceData.LowerLipIn] = 0.30f;
+        FaceMeasurements weightedLips = FaceGeometry.Measure(lipPts, neutral, noisyCenterSigmas);
+        Assert.InRange(weightedLips.LipsApart, 0.39f, 0.48f);
+    }
 }
