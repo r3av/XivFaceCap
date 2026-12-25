@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>XivFaceCap — GNM GLR-Small Webcam Tracker</title>
+  <title>XivFaceCap — GLR-Small Face + MediaPipe Body &amp; Hands</title>
   <style>
     :root {
       color-scheme: dark;
@@ -608,10 +608,10 @@
     <header class="header">
       <div class="title-group">
         <h1>XivFaceCap Webcam Tracker</h1>
-        <p>One-click 729-point facial tracking — runs 100% locally in your browser.</p>
+        <p>729-point face tracking plus optional MediaPipe upper body &amp; hands — runs 100% locally in your browser.</p>
       </div>
       <div class="badge-row">
-        <span class="model-badge">Google GNM GLR-Small · 729 pts</span>
+        <span class="model-badge">GNM GLR-Small + MediaPipe Pose &amp; Hands</span>
         <span class="privacy-badge">Local Loopback Only (127.0.0.1)</span>
       </div>
     </header>
@@ -636,6 +636,14 @@
       <div class="pill" id="facePill" data-state="idle">
         <span class="dot"></span>
         <span>Face: <strong id="faceStatus">Idle</strong></span>
+      </div>
+      <div class="pill" id="bodyPill" data-state="idle">
+        <span class="dot"></span>
+        <span>Body: <strong id="bodyStatus">Off</strong></span>
+      </div>
+      <div class="pill" id="handsPill" data-state="idle">
+        <span class="dot"></span>
+        <span>Hands: <strong id="handsStatus">Off</strong></span>
       </div>
     </section>
 
@@ -667,6 +675,22 @@
           </div>
         </div>
 
+        <label class="toggle-row" for="bodyToggle">
+          <input type="checkbox" id="bodyToggle" checked>
+          <span class="toggle-label">
+            <strong>Track upper body (MediaPipe Pose)</strong>
+            <span>Tracks spine lean/twist, shoulders, upper arms, and forearms (~5.5 MB one-time cache).</span>
+          </span>
+        </label>
+
+        <label class="toggle-row" for="handsToggle">
+          <input type="checkbox" id="handsToggle" checked>
+          <span class="toggle-label">
+            <strong>Track hands &amp; fingers (MediaPipe Hands)</strong>
+            <span>Tracks both wrists and all 10 articulated fingers (~7.5 MB one-time cache).</span>
+          </span>
+        </label>
+
         <label class="toggle-row" for="previewToggle">
           <input type="checkbox" id="previewToggle">
           <span class="toggle-label">
@@ -678,8 +702,8 @@
         <label class="toggle-row sub-toggle" for="overlayToggle" id="overlayToggleRow" hidden>
           <input type="checkbox" id="overlayToggle" checked>
           <span class="toggle-label">
-            <strong>Show 729-point mesh overlay</strong>
-            <span>Draws tracked eye, brow, lip, and nose contours over preview.</span>
+            <strong>Show face, body &amp; hand overlay</strong>
+            <span>Draws tracked face contours, upper-body skeleton, and hand landmarks over preview.</span>
           </span>
         </label>
 
@@ -690,7 +714,7 @@
         </div>
 
         <details>
-          <summary>Advanced (Precision, Loopback URL &amp; Cache)</summary>
+          <summary>Advanced (Precision, MediaPipe Cadence, Loopback URL &amp; Cache)</summary>
           <div class="advanced-body">
             <div class="field">
               <label for="precisionSelect">WebGPU Precision</label>
@@ -701,12 +725,28 @@
               <span class="hint">FP16 speeds up inference (~0.1 px avg delta vs FP32). Recompiles on next Start.</span>
             </div>
             <div class="field">
+              <label for="mpCadenceSelect">Body &amp; Hand Cadence</label>
+              <select id="mpCadenceSelect">
+                <option value="interleaved" selected>Interleaved · Recommended (Fastest)</option>
+                <option value="every">Every Frame (High GPU)</option>
+              </select>
+              <span class="hint">Interleaved alternates Pose and Hands each frame while keeping Face tracking at full rate.</span>
+            </div>
+            <div class="field">
+              <label for="poseModelSelect">MediaPipe Pose Model</label>
+              <select id="poseModelSelect">
+                <option value="lite" selected>Pose Lite · Fast (5.5 MB)</option>
+                <option value="full">Pose Full · Precise (9.0 MB)</option>
+              </select>
+              <span class="hint">Lite is recommended when running alongside FFXIV on the same GPU.</span>
+            </div>
+            <div class="field">
               <label for="wsUrlInput">Loopback WebSocket URL</label>
               <input type="url" id="wsUrlInput" spellcheck="false" autocomplete="off">
               <span class="hint">Restricted to <code>127.0.0.1</code>, <code>localhost</code>, or <code>[::1]</code>.</span>
             </div>
             <div class="button-row">
-              <button type="button" class="subtle" id="clearCacheBtn">Clear Cached Model</button>
+              <button type="button" class="subtle" id="clearCacheBtn">Clear Cached Models</button>
             </div>
           </div>
         </details>
@@ -753,13 +793,13 @@
 
         <div class="telemetry">
           <span id="roiReadout">roi: searching…</span>
-          <span id="packetStats">sent: 0 · skipped: 0 · payload: 0 B</span>
+          <span id="packetStats">sent: 0 · skipped: 0 · payload: 0 B · infer: face 0.0 ms · mp 0.0 ms</span>
         </div>
       </section>
     </div>
 
     <footer class="footer">
-      <span>Powered by Google GNM GLR-Small (Apache-2.0) via LiteRT.js · Zero cloud upload.</span>
+      <span>Powered by Google GNM GLR-Small (LiteRT.js) &amp; Google MediaPipe Pose/Hand (Apache-2.0) · Zero cloud upload.</span>
       <span>Tip: use Pop Out Window when playing FFXIV fullscreen to keep capture unthrottled.</span>
     </footer>
   </main>

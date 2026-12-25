@@ -58,6 +58,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private readonly FaceSignalFilter _signalFilter = new();
     private readonly LandmarkDisplacementFilter _landmarkFilter = new();
     private readonly FaceRigSolver _faceRigSolver = new();
+    private readonly BodyHandRigSolver _bodyHandSolver = new();
     private readonly PoseDeltaSolver _solver = new();
 
     private readonly float[] _fadeWeights = new float[BlendShapeNames.Count];
@@ -133,12 +134,14 @@ public sealed class TrackingPipeline : ITrackingPipeline
     public void BeginCalibration(double durationSeconds = 1.5)
     {
         _calibrator.Begin(durationSeconds);
+        _bodyHandSolver.BeginCalibration();
         ResetCacheAndInterpolation();
     }
 
     public void ResetCalibration()
     {
         _calibrator.Reset();
+        _bodyHandSolver.ResetCalibration();
         ResetCacheAndInterpolation();
     }
 
@@ -146,6 +149,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
     {
         _signalFilter.Reset();
         _landmarkFilter.Reset();
+        _bodyHandSolver.ResetFilters();
         _lastEstimatedRawHead = Quaternion.Identity;
         ResetCacheAndInterpolation();
         Array.Clear(_prevCalibratedWeights);
@@ -263,6 +267,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
         bool hasAlignedLandmarks;
         float smoothingIn;
         float smoothingOut;
+        float filterDelta = 0f;
         Quaternion filteredHead;
         Quaternion filteredEyeL;
         Quaternion filteredEyeR;
@@ -302,7 +307,6 @@ public sealed class TrackingPipeline : ITrackingPipeline
         {
             bool wasCalibrating = _calibrator.IsCalibrating;
             bool hadCachedLandmarksBefore = _cachedHasAlignedLandmarks;
-            float filterDelta;
             if (isTrackingLost)
             {
                 _lastFilteredFrame = null;
@@ -755,6 +759,25 @@ public sealed class TrackingPipeline : ITrackingPipeline
             }
         }
 
+        // 6b. Solve MediaPipe upper-body, arm, wrist, and finger targets, then decouple head from torso rotation.
+        BodyPoseOutput bodyPose = _bodyHandSolver.Process(
+            isTrackingLost ? null : rawFrame.BodyPose,
+            isTrackingLost ? null : rawFrame.LeftHand,
+            isTrackingLost ? null : rawFrame.RightHand,
+            _settings,
+            isNewPacket: !canReuseFilteredPacket,
+            filterDeltaSeconds: filterDelta,
+            renderDeltaSeconds: safeDelta,
+            isTrackingLost: isTrackingLost,
+            fadeT: fadeT,
+            isCalibrating: _calibrator.IsCalibrating);
+
+        if (bodyPose.SpineWeight > 1e-4f && !IsNearIdentity(bodyPose.SpineRotationDelta))
+        {
+            Quaternion appliedSpine = SlerpShortest(Quaternion.Identity, bodyPose.SpineRotationDelta, bodyPose.SpineWeight);
+            shapedHead = Quaternion.Normalize(Quaternion.Conjugate(appliedSpine) * shapedHead);
+        }
+
         // 7. Optional per-axis head rotation inversion.
         if (_settings.InvertPitch || _settings.InvertYaw || _settings.InvertRoll)
         {
@@ -860,7 +883,8 @@ public sealed class TrackingPipeline : ITrackingPipeline
             SmoothingOut: smoothingOut,
             HeadFollowIn: headFollowIn,
             HeadFollowOut: headFollowOut,
-            HeadYawDegrees: headYawDegrees);
+            HeadYawDegrees: headYawDegrees,
+            BodyPose: bodyPose);
     }
 
     public static (float PitchDegrees, float YawDegrees, float RollDegrees) ExtractPitchYawRollDegrees(Quaternion q)

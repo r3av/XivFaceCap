@@ -8,6 +8,26 @@ const DEFAULT_GLR_MODEL_URL =
 const MODEL_CACHE_NAME = "xivfacecap-glr-v4";
 const EXPECTED_MODEL_BYTES = 33359088;
 
+const MEDIAPIPE_ESM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/vision_bundle.mjs";
+const MEDIAPIPE_WASM_DIR = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm";
+const MEDIAPIPE_CACHE_NAME = "xivfacecap-mediapipe-v1";
+const POSE_MODEL_URLS = Object.freeze({
+  lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task",
+  full: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task",
+});
+const POSE_MODEL_BYTES = Object.freeze({
+  lite: 5777746,
+  full: 9398216,
+});
+const HAND_MODEL_URL =
+  "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task";
+const HAND_MODEL_BYTES = 7819105;
+
+const POSE_LANDMARK_COUNT = 33;
+const HAND_LANDMARK_COUNT = 21;
+const POSE_HOLD_MS = 180;
+const HAND_HOLD_MS = 180;
+
 const ROI_SIZE = 448;
 const ROI_EXPANSION = 0.2;
 const LANDMARK_COUNT = 729;
@@ -20,8 +40,32 @@ const BINARY_HEADER_BYTES = 24;
 const BINARY_LM_BYTES = LANDMARK_COUNT * 2 * 4;
 const BINARY_SIG_BYTES = LANDMARK_COUNT * 4;
 const BINARY_FRAME_BYTES = BINARY_HEADER_BYTES + BINARY_LM_BYTES + BINARY_SIG_BYTES;
+const BINARY_V2_HEADER_BYTES = 28;
+const BINARY_V2_FACE_BYTES = BINARY_LM_BYTES + BINARY_SIG_BYTES;
+const BINARY_V2_POSE_BYTES = POSE_LANDMARK_COUNT * 4 * 4;
+const BINARY_V2_HAND_BYTES = HAND_LANDMARK_COUNT * 3 * 4;
+const BINARY_V2_MAX_BYTES = BINARY_V2_HEADER_BYTES + BINARY_V2_FACE_BYTES + BINARY_V2_POSE_BYTES + (BINARY_V2_HAND_BYTES * 2);
+const FLAG_HAS_FACE = 0x01;
+const FLAG_HAS_POSE = 0x02;
+const FLAG_HAS_LEFT_HAND = 0x04;
+const FLAG_HAS_RIGHT_HAND = 0x08;
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+// Upper-body pose skeleton edges (landmarks 11..24) for preview overlay.
+const POSE_OVERLAY_EDGES = [
+  [11, 12], [11, 13], [13, 15], [12, 14], [14, 16],
+  [11, 23], [12, 24], [23, 24],
+];
+
+// MediaPipe 21-landmark hand skeleton edges for preview overlay.
+const HAND_OVERLAY_EDGES = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [0, 17], [17, 18], [18, 19], [19, 20],
+];
 
 // Key GNM GLR-Small landmark indices matching CanonicalFaceData.cs.
 const LM = Object.freeze({
@@ -59,6 +103,10 @@ const ui = {
   fpsReadout: document.getElementById("fpsReadout"),
   facePill: document.getElementById("facePill"),
   faceStatus: document.getElementById("faceStatus"),
+  bodyPill: document.getElementById("bodyPill"),
+  bodyStatus: document.getElementById("bodyStatus"),
+  handsPill: document.getElementById("handsPill"),
+  handsStatus: document.getElementById("handsStatus"),
   banner: document.getElementById("banner"),
   bannerText: document.getElementById("bannerText"),
   progressCard: document.getElementById("modelProgressCard"),
@@ -68,6 +116,10 @@ const ui = {
   cameraSelect: document.getElementById("cameraSelect"),
   refreshCamerasBtn: document.getElementById("refreshCamerasBtn"),
   precisionSelect: document.getElementById("precisionSelect"),
+  bodyToggle: document.getElementById("bodyToggle"),
+  handsToggle: document.getElementById("handsToggle"),
+  mpCadenceSelect: document.getElementById("mpCadenceSelect"),
+  poseModelSelect: document.getElementById("poseModelSelect"),
   previewToggle: document.getElementById("previewToggle"),
   overlayToggleRow: document.getElementById("overlayToggleRow"),
   overlayToggle: document.getElementById("overlayToggle"),
@@ -109,6 +161,8 @@ const binaryPacketBuf = new ArrayBuffer(BINARY_FRAME_BYTES);
 const binaryPacketView = new DataView(binaryPacketBuf);
 const binaryLmView = new Float32Array(binaryPacketBuf, BINARY_HEADER_BYTES, LANDMARK_COUNT * 2);
 const binarySigView = new Float32Array(binaryPacketBuf, BINARY_HEADER_BYTES + BINARY_LM_BYTES, LANDMARK_COUNT);
+const binaryV2Buf = new ArrayBuffer(BINARY_V2_MAX_BYTES);
+const binaryV2View = new DataView(binaryV2Buf);
 const overlayCtx = ui.overlayCanvas ? ui.overlayCanvas.getContext("2d") : null;
 
 const state = {
@@ -125,6 +179,26 @@ const state = {
   webGpuFallbackReason: "",
   patchedForWebGpu: false,
   lastAcquireSigma: null,
+  mpModule: null,
+  mpVision: null,
+  mpInitPromise: null,
+  poseLandmarker: null,
+  poseModelVariant: null,
+  poseDelegate: "none",
+  handLandmarker: null,
+  handDelegate: "none",
+  mpLastTimestampMs: 0,
+  mpFrameParity: 0,
+  mpError: "",
+  lastPoseWorld: null,
+  lastPoseImage: null,
+  lastPoseTimeMs: -Infinity,
+  lastLeftHandWorld: null,
+  lastLeftHandImage: null,
+  lastRightHandWorld: null,
+  lastRightHandImage: null,
+  lastHandsTimeMs: -Infinity,
+  avgMpInferMs: 0,
   mediaStream: null,
   ws: null,
   wsUrl: "",
@@ -292,16 +366,16 @@ async function enumerateCameras(preferredDeviceId) {
   }
 }
 
-async function loadModelBytesWithCache(modelUrl) {
+async function loadCachedBytes(cacheName, url, downloadLabel, cachedLabel, expectedBytes) {
   const hasCache = typeof caches !== "undefined";
   if (hasCache) {
     try {
-      const cache = await caches.open(MODEL_CACHE_NAME);
-      const cached = await cache.match(modelUrl);
+      const cache = await caches.open(cacheName);
+      const cached = await cache.match(url);
       if (cached && cached.ok) {
-        setProgress(true, "Loading cached GLR-Small model…", EXPECTED_MODEL_BYTES, EXPECTED_MODEL_BYTES);
+        setProgress(true, cachedLabel, expectedBytes, expectedBytes);
         const buf = await cached.arrayBuffer();
-        if (buf.byteLength > 1000000) {
+        if (buf.byteLength > 100000) {
           return new Uint8Array(buf);
         }
       }
@@ -310,13 +384,13 @@ async function loadModelBytesWithCache(modelUrl) {
     }
   }
 
-  setProgress(true, "Downloading Google GNM GLR-Small (one-time cache)…", 0, EXPECTED_MODEL_BYTES);
-  const response = await fetch(modelUrl, { mode: "cors", credentials: "omit" });
+  setProgress(true, downloadLabel, 0, expectedBytes);
+  const response = await fetch(url, { mode: "cors", credentials: "omit" });
   if (!response.ok) {
-    throw new Error(`Failed to download GLR-Small model (HTTP ${response.status}).`);
+    throw new Error(`Failed to download model from ${url} (HTTP ${response.status}).`);
   }
 
-  const totalBytes = Number(response.headers.get("content-length")) || EXPECTED_MODEL_BYTES;
+  const totalBytes = Number(response.headers.get("content-length")) || expectedBytes;
   if (!response.body || typeof response.body.getReader !== "function") {
     const bytes = new Uint8Array(await response.arrayBuffer());
     setProgress(true, "Model downloaded.", bytes.byteLength, bytes.byteLength);
@@ -333,7 +407,7 @@ async function loadModelBytesWithCache(modelUrl) {
     }
     chunks.push(value);
     loaded += value.byteLength;
-    setProgress(true, "Downloading Google GNM GLR-Small (one-time cache)…", loaded, totalBytes);
+    setProgress(true, downloadLabel, loaded, totalBytes);
   }
 
   const combined = new Uint8Array(loaded);
@@ -343,11 +417,11 @@ async function loadModelBytesWithCache(modelUrl) {
     offset += chunks[i].byteLength;
   }
 
-  if (hasCache && combined.byteLength > 1000000) {
+  if (hasCache && combined.byteLength > 100000) {
     try {
-      const cache = await caches.open(MODEL_CACHE_NAME);
+      const cache = await caches.open(cacheName);
       await cache.put(
-        modelUrl,
+        url,
         new Response(combined.slice(), {
           status: 200,
           headers: {
@@ -362,6 +436,339 @@ async function loadModelBytesWithCache(modelUrl) {
   }
 
   return combined;
+}
+
+async function loadModelBytesWithCache(modelUrl) {
+  return loadCachedBytes(
+    MODEL_CACHE_NAME,
+    modelUrl,
+    "Downloading Google GNM GLR-Small (one-time cache)…",
+    "Loading cached GLR-Small model…",
+    EXPECTED_MODEL_BYTES
+  );
+}
+
+function nextMpTimestampMs(nowPerf) {
+  const rounded = Number.isFinite(nowPerf) ? Math.round(nowPerf) : state.mpLastTimestampMs + 1;
+  const ts = rounded > state.mpLastTimestampMs ? rounded : state.mpLastTimestampMs + 1;
+  state.mpLastTimestampMs = ts;
+  return ts;
+}
+
+function clearMediaPipeDetections() {
+  state.lastPoseWorld = null;
+  state.lastPoseImage = null;
+  state.lastPoseTimeMs = -Infinity;
+  state.lastLeftHandWorld = null;
+  state.lastLeftHandImage = null;
+  state.lastRightHandWorld = null;
+  state.lastRightHandImage = null;
+  state.lastHandsTimeMs = -Infinity;
+}
+
+function closeMediaPipeTasks() {
+  if (state.poseLandmarker) {
+    try { state.poseLandmarker.close(); } catch { /* ignore */ }
+    state.poseLandmarker = null;
+    state.poseModelVariant = null;
+    state.poseDelegate = "none";
+  }
+  if (state.handLandmarker) {
+    try { state.handLandmarker.close(); } catch { /* ignore */ }
+    state.handLandmarker = null;
+    state.handDelegate = "none";
+  }
+  clearMediaPipeDetections();
+  updateMediaPipePills(performance.now());
+}
+
+async function createMediaPipeLandmarker(factory, vision, bytes, extraOptions, runningMode) {
+  const createWithDelegate = async (delegate) =>
+    factory.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetBuffer: bytes.slice(),
+        delegate,
+      },
+      runningMode,
+      ...extraOptions,
+    });
+
+  try {
+    const instance = await createWithDelegate("GPU");
+    return { instance, delegate: "GPU" };
+  } catch (gpuErr) {
+    console.warn(`MediaPipe GPU delegate unavailable; falling back to CPU:`, gpuErr);
+    const instance = await createWithDelegate("CPU");
+    return { instance, delegate: "CPU" };
+  }
+}
+
+async function ensureMediaPipeTasks(options = {}) {
+  const wantBody = options.wantBody !== undefined ? Boolean(options.wantBody) : Boolean(ui.bodyToggle?.checked);
+  const wantHands = options.wantHands !== undefined ? Boolean(options.wantHands) : Boolean(ui.handsToggle?.checked);
+  const poseVariant = options.poseVariant || (ui.poseModelSelect?.value === "full" ? "full" : "lite");
+  const runningMode = options.runningMode || "VIDEO";
+
+  if (!wantBody && !wantHands) {
+    return;
+  }
+
+  if (state.mpInitPromise) {
+    await state.mpInitPromise;
+  }
+
+  const run = async () => {
+    try {
+      state.mpError = "";
+      if (!state.mpModule) {
+        state.mpModule = await import(MEDIAPIPE_ESM_URL);
+      }
+      if (!state.mpVision) {
+        state.mpVision = await state.mpModule.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_DIR);
+      }
+
+      if (wantBody && (!state.poseLandmarker || state.poseModelVariant !== poseVariant || state.poseRunningMode !== runningMode)) {
+        if (state.poseLandmarker) {
+          try { state.poseLandmarker.close(); } catch { /* ignore */ }
+          state.poseLandmarker = null;
+        }
+        setPill(ui.bodyPill, ui.bodyStatus, "Loading…", "info");
+        const poseUrl = POSE_MODEL_URLS[poseVariant];
+        const poseBytes = await loadCachedBytes(
+          MEDIAPIPE_CACHE_NAME,
+          poseUrl,
+          `Downloading MediaPipe Pose (${poseVariant})…`,
+          `Loading cached MediaPipe Pose (${poseVariant})…`,
+          POSE_MODEL_BYTES[poseVariant]
+        );
+        const { instance, delegate } = await createMediaPipeLandmarker(
+          state.mpModule.PoseLandmarker,
+          state.mpVision,
+          poseBytes,
+          {
+            numPoses: 1,
+            minPoseDetectionConfidence: 0.5,
+            minPosePresenceConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+          },
+          runningMode
+        );
+        state.poseLandmarker = instance;
+        state.poseModelVariant = poseVariant;
+        state.poseRunningMode = runningMode;
+        state.poseDelegate = delegate;
+        setPill(ui.bodyPill, ui.bodyStatus, `Ready (${delegate})`, "info");
+      }
+
+      if (wantHands && (!state.handLandmarker || state.handRunningMode !== runningMode)) {
+        if (state.handLandmarker) {
+          try { state.handLandmarker.close(); } catch { /* ignore */ }
+          state.handLandmarker = null;
+        }
+        setPill(ui.handsPill, ui.handsStatus, "Loading…", "info");
+        const handBytes = await loadCachedBytes(
+          MEDIAPIPE_CACHE_NAME,
+          HAND_MODEL_URL,
+          "Downloading MediaPipe Hands…",
+          "Loading cached MediaPipe Hands…",
+          HAND_MODEL_BYTES
+        );
+        const { instance, delegate } = await createMediaPipeLandmarker(
+          state.mpModule.HandLandmarker,
+          state.mpVision,
+          handBytes,
+          {
+            numHands: 2,
+            minHandDetectionConfidence: 0.5,
+            minHandPresenceConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+          },
+          runningMode
+        );
+        state.handLandmarker = instance;
+        state.handRunningMode = runningMode;
+        state.handDelegate = delegate;
+        setPill(ui.handsPill, ui.handsStatus, `Ready (${delegate})`, "info");
+      }
+    } catch (err) {
+      state.mpError = err?.message || String(err);
+      console.warn("MediaPipe initialization error:", err);
+      if (wantBody && !state.poseLandmarker) {
+        setPill(ui.bodyPill, ui.bodyStatus, "Error", "error");
+      }
+      if (wantHands && !state.handLandmarker) {
+        setPill(ui.handsPill, ui.handsStatus, "Error", "error");
+      }
+    } finally {
+      setProgress(false, "", 0, 0);
+    }
+  };
+
+  state.mpInitPromise = run();
+  try {
+    await state.mpInitPromise;
+  } finally {
+    state.mpInitPromise = null;
+  }
+}
+
+function extractHandsBySide(handResult, poseImageLandmarks) {
+  let left = null;
+  let right = null;
+  const worldList = handResult?.worldLandmarks;
+  const imageList = handResult?.landmarks;
+  const handednessList = handResult?.handedness || handResult?.handednesses;
+
+  if (!Array.isArray(worldList) || worldList.length === 0) {
+    return { leftWorld: null, leftImage: null, rightWorld: null, rightImage: null };
+  }
+
+  const candidates = [];
+  for (let i = 0; i < worldList.length; i++) {
+    const world = worldList[i];
+    if (!Array.isArray(world) || world.length < HAND_LANDMARK_COUNT) {
+      continue;
+    }
+    const image = Array.isArray(imageList) ? imageList[i] || null : null;
+    const cls = Array.isArray(handednessList?.[i]) ? handednessList[i][0] : null;
+    const label = cls?.categoryName || cls?.displayName || "";
+    const score = Number.isFinite(cls?.score) ? cls.score : 0;
+    candidates.push({ world, image, label, score });
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+
+  for (const c of candidates) {
+    const isLeft = c.label.toLowerCase() === "left";
+    const isRight = c.label.toLowerCase() === "right";
+    if (isLeft && !left) {
+      left = c;
+    } else if (isRight && !right) {
+      right = c;
+    } else if (poseImageLandmarks && poseImageLandmarks.length > 16 && c.image && c.image.length > 0) {
+      // Disambiguate colliding handedness labels using proximity to pose wrist 15 (left) vs 16 (right).
+      const w = c.image[0];
+      const dL = Math.hypot(w.x - poseImageLandmarks[15].x, w.y - poseImageLandmarks[15].y);
+      const dR = Math.hypot(w.x - poseImageLandmarks[16].x, w.y - poseImageLandmarks[16].y);
+      if (dL <= dR && !left) {
+        left = c;
+      } else if (!right) {
+        right = c;
+      } else if (!left) {
+        left = c;
+      }
+    }
+  }
+
+  return {
+    leftWorld: left?.world || null,
+    leftImage: left?.image || null,
+    rightWorld: right?.world || null,
+    rightImage: right?.image || null,
+  };
+}
+
+function updateMediaPipePills(nowPerf) {
+  const wantBody = Boolean(ui.bodyToggle?.checked);
+  const wantHands = Boolean(ui.handsToggle?.checked);
+
+  if (!wantBody) {
+    setPill(ui.bodyPill, ui.bodyStatus, "Off", "idle");
+  } else if (!state.poseLandmarker) {
+    setPill(ui.bodyPill, ui.bodyStatus, state.mpError ? "Error" : "Idle", state.mpError ? "error" : "idle");
+  } else if (nowPerf - state.lastPoseTimeMs <= POSE_HOLD_MS && state.lastPoseWorld) {
+    setPill(ui.bodyPill, ui.bodyStatus, `Tracked (${state.poseDelegate})`, "ok");
+  } else {
+    setPill(ui.bodyPill, ui.bodyStatus, "Searching", "warn");
+  }
+
+  if (!wantHands) {
+    setPill(ui.handsPill, ui.handsStatus, "Off", "idle");
+  } else if (!state.handLandmarker) {
+    setPill(ui.handsPill, ui.handsStatus, state.mpError ? "Error" : "Idle", state.mpError ? "error" : "idle");
+  } else {
+    const hasL = nowPerf - state.lastHandsTimeMs <= HAND_HOLD_MS && Boolean(state.lastLeftHandWorld);
+    const hasR = nowPerf - state.lastHandsTimeMs <= HAND_HOLD_MS && Boolean(state.lastRightHandWorld);
+    const count = (hasL ? 1 : 0) + (hasR ? 1 : 0);
+    if (count > 0) {
+      setPill(ui.handsPill, ui.handsStatus, `${count} hand${count === 1 ? "" : "s"} (${state.handDelegate})`, "ok");
+    } else {
+      setPill(ui.handsPill, ui.handsStatus, "Searching", "warn");
+    }
+  }
+}
+
+function stepMediaPipeVideo(source, nowPerf) {
+  const wantBody = Boolean(ui.bodyToggle?.checked) && Boolean(state.poseLandmarker);
+  const wantHands = Boolean(ui.handsToggle?.checked) && Boolean(state.handLandmarker);
+  if (!wantBody && !wantHands) {
+    return {
+      poseWorld: null,
+      poseImage: null,
+      leftHandWorld: null,
+      leftHandImage: null,
+      rightHandWorld: null,
+      rightHandImage: null,
+    };
+  }
+
+  const cadence = ui.mpCadenceSelect?.value === "every" ? "every" : "interleaved";
+  const runPose = wantBody && (cadence === "every" || !wantHands || (state.mpFrameParity & 1) === 0);
+  const runHands = wantHands && (cadence === "every" || !wantBody || (state.mpFrameParity & 1) === 1);
+  state.mpFrameParity += 1;
+
+  const mpStart = performance.now();
+  let ranAny = false;
+  if (runPose) {
+    ranAny = true;
+    try {
+      const ts = nextMpTimestampMs(nowPerf);
+      const pRes = state.poseLandmarker.detectForVideo(source, ts);
+      const world = pRes?.worldLandmarks?.[0];
+      const img = pRes?.landmarks?.[0];
+      if (Array.isArray(world) && world.length >= POSE_LANDMARK_COUNT) {
+        state.lastPoseWorld = world;
+        state.lastPoseImage = Array.isArray(img) && img.length >= POSE_LANDMARK_COUNT ? img : null;
+        state.lastPoseTimeMs = nowPerf;
+      }
+    } catch (err) {
+      console.warn("PoseLandmarker frame error:", err);
+    }
+  }
+
+  if (runHands) {
+    ranAny = true;
+    try {
+      const ts = nextMpTimestampMs(nowPerf);
+      const hRes = state.handLandmarker.detectForVideo(source, ts);
+      const hands = extractHandsBySide(hRes, state.lastPoseImage);
+      if (hands.leftWorld || hands.rightWorld) {
+        state.lastLeftHandWorld = hands.leftWorld;
+        state.lastLeftHandImage = hands.leftImage;
+        state.lastRightHandWorld = hands.rightWorld;
+        state.lastRightHandImage = hands.rightImage;
+        state.lastHandsTimeMs = nowPerf;
+      }
+    } catch (err) {
+      console.warn("HandLandmarker frame error:", err);
+    }
+  }
+
+  if (ranAny) {
+    const mpMs = performance.now() - mpStart;
+    state.avgMpInferMs = state.avgMpInferMs <= 0 ? mpMs : state.avgMpInferMs * 0.8 + mpMs * 0.2;
+  }
+
+  const poseFresh = wantBody && state.lastPoseWorld && (nowPerf - state.lastPoseTimeMs <= POSE_HOLD_MS);
+  const handsFresh = wantHands && (nowPerf - state.lastHandsTimeMs <= HAND_HOLD_MS);
+  return {
+    poseWorld: poseFresh ? state.lastPoseWorld : null,
+    poseImage: poseFresh ? state.lastPoseImage : null,
+    leftHandWorld: handsFresh ? state.lastLeftHandWorld : null,
+    leftHandImage: handsFresh ? state.lastLeftHandImage : null,
+    rightHandWorld: handsFresh ? state.lastRightHandWorld : null,
+    rightHandImage: handsFresh ? state.lastRightHandImage : null,
+  };
 }
 
 // Rewrites GLR-Small ops 65-71 (28x28 -> 10x10 separable downsample) in-memory so both BATCH_MATMUL ops
@@ -1179,6 +1586,76 @@ function buildBinaryPacket(coords, sigmas, imgW, imgH, nowEpochMs) {
   return binaryPacketBuf;
 }
 
+function writeHandSection(view, offset, handWorld) {
+  for (let i = 0; i < HAND_LANDMARK_COUNT; i++) {
+    const p = handWorld[i];
+    const base = offset + i * 12;
+    view.setFloat32(base, Number.isFinite(p?.x) ? p.x : 0, true);
+    view.setFloat32(base + 4, Number.isFinite(p?.y) ? p.y : 0, true);
+    view.setFloat32(base + 8, Number.isFinite(p?.z) ? p.z : 0, true);
+  }
+  return offset + BINARY_V2_HAND_BYTES;
+}
+
+function buildBinaryV2Packet(coords, sigmas, poseWorld, leftHandWorld, rightHandWorld, imgW, imgH, nowEpochMs) {
+  let flags = 0;
+  const hasFace = Boolean(coords && sigmas && coords.length >= LANDMARK_COUNT * 2 && sigmas.length >= LANDMARK_COUNT);
+  const hasPose = Boolean(poseWorld && poseWorld.length >= POSE_LANDMARK_COUNT);
+  const hasLeftHand = Boolean(leftHandWorld && leftHandWorld.length >= HAND_LANDMARK_COUNT);
+  const hasRightHand = Boolean(rightHandWorld && rightHandWorld.length >= HAND_LANDMARK_COUNT);
+
+  if (hasFace) flags |= FLAG_HAS_FACE;
+  if (hasPose) flags |= FLAG_HAS_POSE;
+  if (hasLeftHand) flags |= FLAG_HAS_LEFT_HAND;
+  if (hasRightHand) flags |= FLAG_HAS_RIGHT_HAND;
+  if (flags === 0) {
+    return null;
+  }
+
+  binaryV2View.setUint8(0, 0x58); // 'X'
+  binaryV2View.setUint8(1, 0x46); // 'F'
+  binaryV2View.setUint8(2, 0x43); // 'C'
+  binaryV2View.setUint8(3, 0x32); // '2'
+  binaryV2View.setUint16(4, 2, true);
+  binaryV2View.setUint16(6, flags, true);
+  binaryV2View.setBigInt64(8, BigInt(Math.trunc(nowEpochMs)), true);
+  binaryV2View.setFloat32(16, Number.isFinite(imgW) && imgW >= 0 ? imgW : 0, true);
+  binaryV2View.setFloat32(20, Number.isFinite(imgH) && imgH >= 0 ? imgH : 0, true);
+  binaryV2View.setUint16(24, hasFace ? LANDMARK_COUNT : 0, true);
+  binaryV2View.setUint16(26, 0, true);
+
+  let offset = BINARY_V2_HEADER_BYTES;
+  if (hasFace) {
+    const lmOut = new Float32Array(binaryV2Buf, offset, LANDMARK_COUNT * 2);
+    const sigOut = new Float32Array(binaryV2Buf, offset + BINARY_LM_BYTES, LANDMARK_COUNT);
+    lmOut.set(coords instanceof Float32Array ? coords.subarray(0, LANDMARK_COUNT * 2) : coords);
+    sigOut.set(sigmas instanceof Float32Array ? sigmas.subarray(0, LANDMARK_COUNT) : sigmas);
+    offset += BINARY_V2_FACE_BYTES;
+  }
+
+  if (hasPose) {
+    for (let i = 0; i < POSE_LANDMARK_COUNT; i++) {
+      const p = poseWorld[i];
+      const base = offset + i * 16;
+      binaryV2View.setFloat32(base, Number.isFinite(p?.x) ? p.x : 0, true);
+      binaryV2View.setFloat32(base + 4, Number.isFinite(p?.y) ? p.y : 0, true);
+      binaryV2View.setFloat32(base + 8, Number.isFinite(p?.z) ? p.z : 0, true);
+      const vis = Number.isFinite(p?.visibility) ? Math.max(0, Math.min(1, p.visibility)) : 0;
+      binaryV2View.setFloat32(base + 12, vis, true);
+    }
+    offset += BINARY_V2_POSE_BYTES;
+  }
+
+  if (hasLeftHand) {
+    offset = writeHandSection(binaryV2View, offset, leftHandWorld);
+  }
+  if (hasRightHand) {
+    offset = writeHandSection(binaryV2View, offset, rightHandWorld);
+  }
+
+  return new Uint8Array(binaryV2Buf, 0, offset);
+}
+
 function buildProtocolPacket(coords, sigmas, imgW, imgH, nowEpochMs) {
   const lm = new Array(LANDMARK_COUNT * 2);
   const sig = new Array(LANDMARK_COUNT);
@@ -1234,7 +1711,25 @@ function computePreviewSignals(coords, medianSigma) {
   return { confidence, jawOpen, blinkL, blinkR, smile };
 }
 
-function drawOverlay(coords, box, imgW, imgH) {
+function drawNormalizedEdges(ctx, landmarks, edges, imgW, imgH, strokeStyle, lineWidth) {
+  if (!landmarks || landmarks.length === 0) {
+    return;
+  }
+  ctx.strokeStyle = strokeStyle;
+  ctx.lineWidth = lineWidth;
+  ctx.beginPath();
+  for (let i = 0; i < edges.length; i++) {
+    const [a, b] = edges[i];
+    const pa = landmarks[a];
+    const pb = landmarks[b];
+    if (!pa || !pb) continue;
+    ctx.moveTo(pa.x * imgW, pa.y * imgH);
+    ctx.lineTo(pb.x * imgW, pb.y * imgH);
+  }
+  ctx.stroke();
+}
+
+function drawOverlay(coords, box, imgW, imgH, mp) {
   if (!overlayCtx || !ui.previewToggle.checked || !ui.overlayToggle.checked) {
     return;
   }
@@ -1245,21 +1740,33 @@ function drawOverlay(coords, box, imgW, imgH) {
   }
   overlayCtx.clearRect(0, 0, canvas.width, canvas.height);
 
+  if (mp?.poseImage) {
+    drawNormalizedEdges(overlayCtx, mp.poseImage, POSE_OVERLAY_EDGES, imgW, imgH, "rgba(88, 210, 255, 0.8)", 2.25);
+  }
+  if (mp?.leftHandImage) {
+    drawNormalizedEdges(overlayCtx, mp.leftHandImage, HAND_OVERLAY_EDGES, imgW, imgH, "rgba(245, 176, 65, 0.9)", 2.0);
+  }
+  if (mp?.rightHandImage) {
+    drawNormalizedEdges(overlayCtx, mp.rightHandImage, HAND_OVERLAY_EDGES, imgW, imgH, "rgba(195, 130, 255, 0.9)", 2.0);
+  }
+
   if (box) {
     overlayCtx.strokeStyle = "rgba(88, 166, 255, 0.45)";
     overlayCtx.lineWidth = 1.5;
     overlayCtx.strokeRect(box.minX, box.minY, box.w, box.h);
   }
 
-  overlayCtx.strokeStyle = "rgba(63, 185, 80, 0.72)";
-  overlayCtx.lineWidth = 1.25;
-  overlayCtx.beginPath();
-  for (let i = 0; i < PREVIEW_EDGES.length; i++) {
-    const [a, b] = PREVIEW_EDGES[i];
-    overlayCtx.moveTo(coords[a * 2], coords[a * 2 + 1]);
-    overlayCtx.lineTo(coords[b * 2], coords[b * 2 + 1]);
+  if (coords) {
+    overlayCtx.strokeStyle = "rgba(63, 185, 80, 0.72)";
+    overlayCtx.lineWidth = 1.25;
+    overlayCtx.beginPath();
+    for (let i = 0; i < PREVIEW_EDGES.length; i++) {
+      const [a, b] = PREVIEW_EDGES[i];
+      overlayCtx.moveTo(coords[a * 2], coords[a * 2 + 1]);
+      overlayCtx.lineTo(coords[b * 2], coords[b * 2 + 1]);
+    }
+    overlayCtx.stroke();
   }
-  overlayCtx.stroke();
 }
 
 function updateReadout(locked, result, nowMs) {
@@ -1297,7 +1804,9 @@ function updateReadout(locked, result, nowMs) {
     }
   }
 
-  ui.packetStats.textContent = `sent: ${state.framesSent} · skipped: ${state.framesSkipped} · payload: ${state.lastPayloadBytes} B · infer: ${state.avgInferMs.toFixed(1)} ms`;
+  updateMediaPipePills(nowMs);
+  ui.packetStats.textContent =
+    `sent: ${state.framesSent} · skipped: ${state.framesSkipped} · payload: ${state.lastPayloadBytes} B · infer: face ${state.avgInferMs.toFixed(1)} ms · mp ${state.avgMpInferMs.toFixed(1)} ms`;
 }
 
 function updateFps(nowMs) {
@@ -1318,6 +1827,8 @@ function updateFps(nowMs) {
 function resetReadout() {
   setPill(ui.facePill, ui.faceStatus, "Idle", "idle");
   setPill(ui.fpsPill, ui.fpsReadout, "0.0", "idle");
+  setPill(ui.bodyPill, ui.bodyStatus, ui.bodyToggle?.checked ? "Idle" : "Off", "idle");
+  setPill(ui.handsPill, ui.handsStatus, ui.handsToggle?.checked ? "Idle" : "Off", "idle");
   for (const key of Object.keys(ui.bars)) {
     ui.bars[key].style.width = "0%";
   }
@@ -1327,7 +1838,8 @@ function resetReadout() {
   ui.vals.blinkR.textContent = "0.00";
   ui.vals.smile.textContent = "0.00";
   ui.roiReadout.textContent = "roi: searching…";
-  ui.packetStats.textContent = `sent: ${state.framesSent} · skipped: ${state.framesSkipped} · payload: ${state.lastPayloadBytes} B · infer: 0.0 ms`;
+  ui.packetStats.textContent =
+    `sent: ${state.framesSent} · skipped: ${state.framesSkipped} · payload: ${state.lastPayloadBytes} B · infer: face 0.0 ms · mp 0.0 ms`;
   if (overlayCtx) {
     overlayCtx.clearRect(0, 0, ui.overlayCanvas.width, ui.overlayCanvas.height);
   }
@@ -1413,7 +1925,7 @@ function connectWebSocket(runToken) {
 
 function sendPacket(payload) {
   const ws = state.ws;
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
+  if (!payload || !ws || ws.readyState !== WebSocket.OPEN) {
     return;
   }
   if (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
@@ -1423,10 +1935,36 @@ function sendPacket(payload) {
   try {
     ws.send(payload);
     state.framesSent += 1;
-    state.lastPayloadBytes = payload instanceof ArrayBuffer ? payload.byteLength : payload.length;
+    state.lastPayloadBytes =
+      payload instanceof ArrayBuffer
+        ? payload.byteLength
+        : (typeof payload.byteLength === "number" ? payload.byteLength : payload.length);
   } catch {
     state.framesSkipped += 1;
   }
+}
+
+function buildOutgoingPacket(coords, sigmas, mp, imgW, imgH, nowEpochMs) {
+  const useV2 = Boolean(
+    ui.bodyToggle?.checked ||
+    ui.handsToggle?.checked ||
+    mp?.poseWorld ||
+    mp?.leftHandWorld ||
+    mp?.rightHandWorld
+  );
+  if (useV2) {
+    return buildBinaryV2Packet(
+      coords,
+      sigmas,
+      mp?.poseWorld || null,
+      mp?.leftHandWorld || null,
+      mp?.rightHandWorld || null,
+      imgW,
+      imgH,
+      nowEpochMs
+    );
+  }
+  return coords && sigmas ? buildBinaryPacket(coords, sigmas, imgW, imgH, nowEpochMs) : null;
 }
 
 async function processFrame(runToken, mediaTime) {
@@ -1449,21 +1987,27 @@ async function processFrame(runToken, mediaTime) {
   const nowPerf = performance.now();
 
   try {
+    const mp = stepMediaPipeVideo(video, nowPerf);
     if (!state.currentRoi) {
       const acquired = await acquireFaceOnSource(video, w, h);
       if (!state.isTracking || runToken !== state.activeRunToken) {
         return;
       }
       if (!acquired) {
+        const bodyOnlyPacket = buildOutgoingPacket(null, null, mp, w, h, Date.now());
+        if (bodyOnlyPacket) {
+          sendPacket(bodyOnlyPacket);
+        }
+        drawOverlay(null, null, w, h, mp);
         updateFps(nowPerf);
         updateReadout(false, null, nowPerf);
         return;
       }
       state.currentRoi = acquired.roi;
       state.consecutiveLostFrames = 0;
-      const packet = buildBinaryPacket(acquired.result.coords, acquired.result.sigmas, w, h, Date.now());
+      const packet = buildOutgoingPacket(acquired.result.coords, acquired.result.sigmas, mp, w, h, Date.now());
       sendPacket(packet);
-      drawOverlay(acquired.result.coords, acquired.result.box, w, h);
+      drawOverlay(acquired.result.coords, acquired.result.box, w, h, mp);
       updateFps(nowPerf);
       updateReadout(true, acquired.result, nowPerf);
       return;
@@ -1484,6 +2028,11 @@ async function processFrame(runToken, mediaTime) {
         state.currentRoi = null;
         state.consecutiveLostFrames = 0;
       }
+      const bodyOnlyPacket = buildOutgoingPacket(null, null, mp, w, h, Date.now());
+      if (bodyOnlyPacket) {
+        sendPacket(bodyOnlyPacket);
+      }
+      drawOverlay(null, null, w, h, mp);
       updateReadout(false, null, nowPerf);
       return;
     }
@@ -1498,9 +2047,9 @@ async function processFrame(runToken, mediaTime) {
       size: state.currentRoi.size * (1 - alpha) + nextRoi.size * alpha,
     };
 
-    const packet = buildBinaryPacket(res.coords, res.sigmas, w, h, Date.now());
+    const packet = buildOutgoingPacket(res.coords, res.sigmas, mp, w, h, Date.now());
     sendPacket(packet);
-    drawOverlay(res.coords, res.box, w, h);
+    drawOverlay(res.coords, res.box, w, h, mp);
     updateFps(nowPerf);
     updateReadout(true, res, nowPerf);
   } catch (err) {
@@ -1631,6 +2180,9 @@ async function startTracking() {
   state.fpsFrameCount = 0;
   state.fpsWindowStartMs = 0;
   state.avgInferMs = 0;
+  state.avgMpInferMs = 0;
+  state.mpFrameParity = 0;
+  clearMediaPipeDetections();
   state.framesSent = 0;
   state.framesSkipped = 0;
   state.lastPayloadBytes = 0;
@@ -1653,14 +2205,18 @@ async function startTracking() {
     if (!state.isTracking || runToken !== state.activeRunToken) {
       return;
     }
+    if (ui.bodyToggle?.checked || ui.handsToggle?.checked) {
+      void ensureMediaPipeTasks({ runningMode: "VIDEO" });
+    }
     const pTag = state.precision === "fp16" ? "FP16" : "FP32";
     const zeroCopyTag = state.gpuZeroCopy ? " · zero-copy GPU crop" : "";
+    const mpTag = (ui.bodyToggle?.checked || ui.handsToggle?.checked) ? " + MediaPipe Body/Hands" : "";
     showBanner(
       state.accelerator === "webgpu"
         ? state.isFullyAccelerated
-          ? `Tracking live with Google GNM GLR-Small on WebGPU ${pTag}${zeroCopyTag}.`
-          : `Tracking live with Google GNM GLR-Small on WebGPU ${pTag} (hybrid GPU + WASM)${zeroCopyTag}.`
-        : `Tracking live with Google GNM GLR-Small on WASM CPU (${state.webGpuFallbackReason || "WebGPU unavailable"}).`,
+          ? `Tracking live with Google GNM GLR-Small on WebGPU ${pTag}${zeroCopyTag}${mpTag}.`
+          : `Tracking live with Google GNM GLR-Small on WebGPU ${pTag} (hybrid GPU + WASM)${zeroCopyTag}${mpTag}.`
+        : `Tracking live with Google GNM GLR-Small on WASM CPU (${state.webGpuFallbackReason || "WebGPU unavailable"})${mpTag}.`,
       state.accelerator === "webgpu" ? "ok" : "warn"
     );
     scheduleNextFrame(runToken);
@@ -1687,6 +2243,7 @@ function stopTracking() {
   stopBackgroundTicker();
   closeWebSocket();
   stopCamera();
+  clearMediaPipeDetections();
   setProgress(false, "", 0, 0);
   ui.startBtn.disabled = false;
   ui.stopBtn.disabled = true;
@@ -1698,7 +2255,10 @@ function stopTracking() {
 async function clearCachedModel() {
   try {
     if (typeof caches !== "undefined") {
-      await caches.delete(MODEL_CACHE_NAME);
+      await Promise.all([
+        caches.delete(MODEL_CACHE_NAME),
+        caches.delete(MEDIAPIPE_CACHE_NAME),
+      ]);
     }
     teardownGpuPreprocess();
     if (state.model && !state.model.deleted) {
@@ -1707,8 +2267,9 @@ async function clearCachedModel() {
     state.model = null;
     state.isFullyAccelerated = false;
     state.webGpuFallbackReason = "";
+    closeMediaPipeTasks();
     setPill(ui.enginePill, ui.engineStatus, "Not loaded", "idle");
-    showBanner("Cleared cached GLR-Small model. It will re-download next time you click Start Tracking.", "info");
+    showBanner("Cleared cached GLR-Small and MediaPipe models. They will re-download next time you click Start Tracking.", "info");
   } catch (err) {
     showBanner(`Could not clear cache: ${err.message || err}`, "error");
   }
@@ -1727,6 +2288,60 @@ function initUi() {
       overlayCtx.clearRect(0, 0, ui.overlayCanvas.width, ui.overlayCanvas.height);
     }
   });
+  if (ui.bodyToggle) {
+    ui.bodyToggle.addEventListener("change", () => {
+      if (!ui.bodyToggle.checked) {
+        if (state.poseLandmarker) {
+          try { state.poseLandmarker.close(); } catch { /* ignore */ }
+          state.poseLandmarker = null;
+          state.poseModelVariant = null;
+          state.poseDelegate = "none";
+        }
+        state.lastPoseWorld = null;
+        state.lastPoseImage = null;
+        state.lastPoseTimeMs = -Infinity;
+      } else if (state.isTracking) {
+        void ensureMediaPipeTasks({ wantBody: true, wantHands: false, runningMode: "VIDEO" });
+      }
+      updateMediaPipePills(performance.now());
+    });
+  }
+  if (ui.handsToggle) {
+    ui.handsToggle.addEventListener("change", () => {
+      if (!ui.handsToggle.checked) {
+        if (state.handLandmarker) {
+          try { state.handLandmarker.close(); } catch { /* ignore */ }
+          state.handLandmarker = null;
+          state.handDelegate = "none";
+        }
+        state.lastLeftHandWorld = null;
+        state.lastLeftHandImage = null;
+        state.lastRightHandWorld = null;
+        state.lastRightHandImage = null;
+        state.lastHandsTimeMs = -Infinity;
+      } else if (state.isTracking) {
+        void ensureMediaPipeTasks({ wantBody: false, wantHands: true, runningMode: "VIDEO" });
+      }
+      updateMediaPipePills(performance.now());
+    });
+  }
+  if (ui.poseModelSelect) {
+    ui.poseModelSelect.addEventListener("change", () => {
+      if (state.poseLandmarker) {
+        try { state.poseLandmarker.close(); } catch { /* ignore */ }
+        state.poseLandmarker = null;
+        state.poseModelVariant = null;
+        state.poseDelegate = "none";
+      }
+      state.lastPoseWorld = null;
+      state.lastPoseImage = null;
+      state.lastPoseTimeMs = -Infinity;
+      if (state.isTracking && ui.bodyToggle?.checked) {
+        void ensureMediaPipeTasks({ wantBody: true, wantHands: false, runningMode: "VIDEO" });
+      }
+      updateMediaPipePills(performance.now());
+    });
+  }
   if (ui.precisionSelect) {
     ui.precisionSelect.addEventListener("change", () => {
       if (!state.isTracking && state.model) {
@@ -1750,24 +2365,51 @@ function initUi() {
 
   window.addEventListener("beforeunload", () => stopTracking());
   void enumerateCameras();
+  updateMediaPipePills(performance.now());
 
   // Expose minimal self-test hook for automated headless verification without leaking camera streams.
   window.__xivFaceCapTest = {
     initModel: initGlrModel,
+    initMediaPipe: (opts) => ensureMediaPipeTasks(opts),
     acquireOnImage: (img) => acquireFaceOnSource(img, img.naturalWidth, img.naturalHeight),
+    detectMediaPipeOnImage: (img) => {
+      const pRes = state.poseLandmarker ? state.poseLandmarker.detect(img) : null;
+      const hRes = state.handLandmarker ? state.handLandmarker.detect(img) : null;
+      const poseWorld = pRes?.worldLandmarks?.[0] || null;
+      const poseImage = pRes?.landmarks?.[0] || null;
+      const hands = hRes ? extractHandsBySide(hRes, poseImage) : { leftWorld: null, rightWorld: null };
+      return {
+        poseWorld,
+        poseImage,
+        leftHandWorld: hands.leftWorld,
+        rightHandWorld: hands.rightWorld,
+      };
+    },
     buildPacket: buildProtocolPacket,
     buildBinaryPacket: (coords, sigmas, imgW, imgH, ts) => buildBinaryPacket(coords, sigmas, imgW, imgH, ts).slice(0),
+    buildBinaryV2Packet: (coords, sigmas, poseWorld, leftHandWorld, rightHandWorld, imgW, imgH, ts) => {
+      const pkt = buildBinaryV2Packet(coords, sigmas, poseWorld, leftHandWorld, rightHandWorld, imgW, imgH, ts);
+      return pkt ? pkt.slice(0) : null;
+    },
     getState: () => ({
       accelerator: state.accelerator,
       precision: state.precision,
       gpuZeroCopy: state.gpuZeroCopy,
       binaryProtocol: true,
       avgInferMs: state.avgInferMs,
+      avgMpInferMs: state.avgMpInferMs,
       isFullyAccelerated: state.isFullyAccelerated,
       webGpuFallbackReason: state.webGpuFallbackReason,
       patchedForWebGpu: state.patchedForWebGpu,
       previewDefaultOn: ui.previewToggle.checked,
       landmarkCount: LANDMARK_COUNT,
+      bodyEnabled: Boolean(ui.bodyToggle?.checked),
+      handsEnabled: Boolean(ui.handsToggle?.checked),
+      poseLoaded: Boolean(state.poseLandmarker),
+      handLoaded: Boolean(state.handLandmarker),
+      poseDelegate: state.poseDelegate,
+      handDelegate: state.handDelegate,
+      mpError: state.mpError,
     }),
   };
 }

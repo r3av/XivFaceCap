@@ -864,4 +864,59 @@ public sealed class TrackingPipelineTests
         Assert.Equal(JawDeg(z3), JawDeg(z0), 3);
         Assert.Equal(z3.HeadYawDegrees, z0.HeadYawDegrees, 3);
     }
+
+    [Fact]
+    public void Process_DecouplesHeadRotationFromSpineRotation()
+    {
+        var settings = new MacroSettings(
+            Smoothing: 0f,
+            MirrorMode: false,
+            NeutralDeadzone: 0f,
+            EnableBody: true,
+            EnableSpineTracking: true,
+            EnableArmTracking: false,
+            EnableHands: false,
+            BodyGain: 1.0f);
+
+        float spineYawRad = 20f * (MathF.PI / 180f);
+        var pts = new PoseLandmark3D[BodyPoseFrame.LandmarkCount];
+        static PoseLandmark3D ToMp(Vector3 ffxiv) => new(new Vector3(ffxiv.X, -ffxiv.Y, -ffxiv.Z), 0.95f);
+        pts[11] = ToMp(new Vector3(0.2f * MathF.Cos(spineYawRad), 0.5f, -0.2f * MathF.Sin(spineYawRad)));
+        pts[12] = ToMp(new Vector3(-0.2f * MathF.Cos(spineYawRad), 0.5f, 0.2f * MathF.Sin(spineYawRad)));
+        pts[23] = ToMp(new Vector3(0.15f, 0f, 0f));
+        pts[24] = ToMp(new Vector3(-0.15f, 0f, 0f));
+        Assert.True(BodyPoseFrame.TryCreate(pts, out BodyPoseFrame? twistedPose));
+
+        long t0 = TimeSpan.TicksPerSecond * 20;
+        var weights = new float[BlendShapeNames.Count];
+        Quaternion headSameAsSpine = Quaternion.CreateFromYawPitchRoll(spineYawRad, 0f, 0f);
+
+        var pipeSame = new TrackingPipeline(settings: settings);
+        TrackingPipelineResult sameResult = default!;
+        for (int i = 0; i < 10; i++)
+        {
+            long t = t0 + (i * TimeSpan.FromMilliseconds(33).Ticks);
+            FaceTrackingFrame sameFrame = FaceTrackingFrame.Create(
+                weights, headSameAsSpine, Quaternion.Identity, Quaternion.Identity, t, TrackingSourceKind.BrowserWebcam, bodyPose: twistedPose);
+            sameResult = pipeSame.Process(sameFrame, t, t, 1f / 30f, 1.0f);
+        }
+
+        Assert.NotNull(sameResult.BodyPose);
+        Assert.True(sameResult.BodyPose!.SpineWeight > 0.99f);
+        (_, float sameHeadYaw, _) = TrackingPipeline.ExtractPitchYawRollDegrees(sameResult.ConditionedFrame.HeadRotation);
+        Assert.InRange(sameHeadYaw, -1.5f, 1.5f);
+
+        var pipeForward = new TrackingPipeline(settings: settings);
+        TrackingPipelineResult fwdResult = default!;
+        for (int i = 0; i < 10; i++)
+        {
+            long t = t0 + (i * TimeSpan.FromMilliseconds(33).Ticks);
+            FaceTrackingFrame forwardFrame = FaceTrackingFrame.Create(
+                weights, Quaternion.Identity, Quaternion.Identity, Quaternion.Identity, t, TrackingSourceKind.BrowserWebcam, bodyPose: twistedPose);
+            fwdResult = pipeForward.Process(forwardFrame, t, t, 1f / 30f, 1.0f);
+        }
+
+        (_, float fwdHeadYaw, _) = TrackingPipeline.ExtractPitchYawRollDegrees(fwdResult.ConditionedFrame.HeadRotation);
+        Assert.InRange(fwdHeadYaw, -21.5f, -18.5f);
+    }
 }

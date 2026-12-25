@@ -425,7 +425,7 @@ public sealed class MainWindow : Window
         }
 
         ImGui.SameLine();
-        UiHelpers.HelpMarker("When enabled, turning or winking behaves like looking into a mirror (pitch stays natural; yaw, roll, eye gaze, and left/right expressions mirror).");
+        UiHelpers.HelpMarker("When enabled, turning, winking, raising arms, or moving hands behaves like looking into a mirror (pitch stays natural; yaw, roll, gaze, expressions, and left/right limbs mirror).");
 
         bool invertPitch = _configuration.InvertPitch;
         if (ImGui.Checkbox("Invert Pitch", ref invertPitch))
@@ -473,6 +473,12 @@ public sealed class MainWindow : Window
         ImGui.Spacing();
 
         DrawExpressionGainsSection();
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        DrawBodyAndHandSection(pipelineResult);
 
         ImGui.Spacing();
         ImGui.Separator();
@@ -615,6 +621,141 @@ public sealed class MainWindow : Window
 
         ImGui.TableNextColumn();
         if (ImGui.SmallButton($"1.0x##regionRst_{label}"))
+        {
+            setGain(1.0f);
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private void DrawBodyAndHandSection(TrackingPipelineResult? pipelineResult)
+    {
+        if (!ImGui.CollapsingHeader("Body & Hand Tracking (MediaPipe)", ImGuiTreeNodeFlags.DefaultOpen))
+        {
+            return;
+        }
+
+        BodyPoseOutput? body = pipelineResult?.BodyPose;
+        bool bodyTracked = body is not null && (body.SpineWeight > 0.05f || body.LeftArm.UpperArmWeight > 0.05f || body.RightArm.UpperArmWeight > 0.05f);
+        bool leftHandTracked = body is { LeftHand.Weight: > 0.05f };
+        bool rightHandTracked = body is { RightHand.Weight: > 0.05f };
+
+        UiHelpers.StatusPill(
+            bodyTracked ? "Body: Tracked" : (_configuration.EnableBody ? "Body: Waiting" : "Body: Off"),
+            bodyTracked ? StatusColors.Connected : (_configuration.EnableBody ? StatusColors.Listening : StatusColors.Muted));
+        ImGui.SameLine();
+        string handsLabel = (leftHandTracked, rightHandTracked) switch
+        {
+            (true, true) => "Hands: L + R",
+            (true, false) => "Hands: Left",
+            (false, true) => "Hands: Right",
+            _ => _configuration.EnableHands ? "Hands: Waiting" : "Hands: Off",
+        };
+        UiHelpers.StatusPill(
+            handsLabel,
+            (leftHandTracked || rightHandTracked) ? StatusColors.Connected : (_configuration.EnableHands ? StatusColors.Listening : StatusColors.Muted));
+
+        ImGui.Spacing();
+        bool changed = false;
+
+        if (ImGui.BeginTable("##bodyHandGainsTable", 3, MacroTableFlags))
+        {
+            ImGui.TableSetupColumn("Enable", ImGuiTableColumnFlags.WidthFixed, 92f);
+            ImGui.TableSetupColumn("Gain", ImGuiTableColumnFlags.WidthStretch, 1.0f);
+            ImGui.TableSetupColumn("Reset", ImGuiTableColumnFlags.WidthFixed, 48f);
+
+            changed |= DrawClampedRegionGainRow(
+                "Body",
+                "spine, clavicles, upper arms, forearms",
+                _configuration.EnableBody,
+                v => _configuration.EnableBody = v,
+                _configuration.BodyGain,
+                v => _configuration.BodyGain = v,
+                maxGain: 1.5f);
+            changed |= DrawClampedRegionGainRow(
+                "Hands",
+                "wrists and articulated fingers",
+                _configuration.EnableHands,
+                v => _configuration.EnableHands = v,
+                _configuration.HandsGain,
+                v => _configuration.HandsGain = v,
+                maxGain: 1.5f);
+
+            ImGui.EndTable();
+        }
+
+        ImGui.BeginDisabled(!_configuration.EnableBody);
+        bool spine = _configuration.EnableSpineTracking;
+        if (ImGui.Checkbox("Spine / Torso", ref spine))
+        {
+            _configuration.EnableSpineTracking = spine;
+            changed = true;
+        }
+
+        ImGui.SameLine();
+        bool arms = _configuration.EnableArmTracking;
+        if (ImGui.Checkbox("Arms & Forearms", ref arms))
+        {
+            _configuration.EnableArmTracking = arms;
+            changed = true;
+        }
+
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("Disable Arms & Forearms to animate fingers only while keeping a custom GPose arm pose.");
+
+        if (changed)
+        {
+            _callbacks.SaveConfiguration();
+        }
+    }
+
+    private static bool DrawClampedRegionGainRow(
+        string label,
+        string tooltip,
+        bool enabled,
+        Action<bool> setEnabled,
+        float gain,
+        Action<float> setGain,
+        float maxGain)
+    {
+        bool changed = false;
+        ImGui.TableNextRow();
+
+        ImGui.TableNextColumn();
+        bool localEnabled = enabled;
+        if (ImGui.Checkbox($"{label}##bodyEn_{label}", ref localEnabled))
+        {
+            setEnabled(localEnabled);
+            changed = true;
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip($"Enable or mute {tooltip}.");
+        }
+
+        ImGui.TableNextColumn();
+        ImGui.BeginDisabled(!localEnabled);
+        ImGui.SetNextItemWidth(-1f);
+        float localGain = Math.Clamp(gain, 0.0f, maxGain);
+        if (ImGui.SliderFloat($"##bodyGain_{label}", ref localGain, 0.0f, maxGain, "%.2fx"))
+        {
+            setGain(localGain);
+            changed = true;
+        }
+
+        if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+        {
+            setGain(1.0f);
+            changed = true;
+        }
+
+        ImGui.EndDisabled();
+
+        ImGui.TableNextColumn();
+        if (ImGui.SmallButton($"1.0x##bodyRst_{label}"))
         {
             setGain(1.0f);
             changed = true;
@@ -1080,13 +1221,13 @@ public sealed class MainWindow : Window
         ImGui.Spacing();
         ImGui.TextUnformatted("Local Webcam Tracker");
         ImGui.SameLine();
-        UiHelpers.StatusPill("Google GNM GLR-Small · 729 pts", StatusColors.Info);
+        UiHelpers.StatusPill("GNM GLR-Small + MediaPipe Pose & Hands", StatusColors.Info);
 
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
         ImGui.TextWrapped(
             "One strong input path: your browser runs Google GNM GLR-Small (WebGPU with WASM CPU fallback) " +
-            "and streams 729 facial landmarks + per-point confidence to XivFaceCap strictly over 127.0.0.1 loopback.");
+            "plus optional Google MediaPipe Pose & Hands, streaming face, body, and finger tracking strictly over 127.0.0.1 loopback.");
         ImGui.PopStyleColor();
 
         ImGui.Spacing();

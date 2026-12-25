@@ -395,6 +395,16 @@ public sealed class DebugTab
                         string.Create(
                             CultureInfo.InvariantCulture,
                             $"Head Pose (conditioned): P={pitch:+0.0;-0.0;0.0}° Y={yaw:+0.0;-0.0;0.0}° R={roll:+0.0;-0.0;0.0}°"));
+                    if (pipe.BodyPose is { HasAnyActive: true } bp)
+                    {
+                        (float spP, float spY, float spR) = XivFaceCap.Core.Processing.TrackingPipeline.ExtractPitchYawRollDegrees(
+                            bp.SpineRotationDelta);
+                        UiHelpers.ColoredText(
+                            StatusColors.Muted,
+                            string.Create(
+                                CultureInfo.InvariantCulture,
+                                $"Body/Hands: Spine w={bp.SpineWeight:0.00} (P={spP:+0.0;-0.0;0.0}° Y={spY:+0.0;-0.0;0.0}° R={spR:+0.0;-0.0;0.0}°) | Arms L={bp.LeftArm.UpperArmWeight:0.00}/{bp.LeftArm.ForearmWeight:0.00} R={bp.RightArm.UpperArmWeight:0.00}/{bp.RightArm.ForearmWeight:0.00} | Hands L={bp.LeftHand.Weight:0.00} R={bp.RightHand.Weight:0.00}"));
+                    }
                 }
             }
             else

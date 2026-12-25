@@ -23,7 +23,10 @@ public sealed class FaceTrackingFrame
         float[] landmarkSigmas,
         float imageWidth,
         float imageHeight,
-        bool hasExplicitHeadRotation)
+        bool hasExplicitHeadRotation,
+        BodyPoseFrame? bodyPose,
+        HandLandmarksFrame? leftHand,
+        HandLandmarksFrame? rightHand)
     {
         _weights = weights;
         HeadRotation = headRotation;
@@ -36,6 +39,9 @@ public sealed class FaceTrackingFrame
         ImageWidth = imageWidth;
         ImageHeight = imageHeight;
         HasExplicitHeadRotation = hasExplicitHeadRotation;
+        BodyPose = bodyPose;
+        LeftHand = leftHand;
+        RightHand = rightHand;
     }
 
     public static FaceTrackingFrame Neutral { get; } = new(
@@ -49,7 +55,10 @@ public sealed class FaceTrackingFrame
         [],
         0f,
         0f,
-        true);
+        true,
+        null,
+        null,
+        null);
 
     public ReadOnlySpan<float> Weights => _weights;
 
@@ -60,6 +69,18 @@ public sealed class FaceTrackingFrame
     public bool HasLandmarks => _landmarks2D.Length >= CanonicalFaceData.VertexCount;
 
     public bool HasLandmarkSigmas => _landmarkSigmas.Length >= CanonicalFaceData.VertexCount;
+
+    public BodyPoseFrame? BodyPose { get; }
+
+    public HandLandmarksFrame? LeftHand { get; }
+
+    public HandLandmarksFrame? RightHand { get; }
+
+    public bool HasBodyPose => BodyPose is not null;
+
+    public bool HasLeftHand => LeftHand is not null;
+
+    public bool HasRightHand => RightHand is not null;
 
     public float ImageWidth { get; }
 
@@ -94,7 +115,8 @@ public sealed class FaceTrackingFrame
     /// <summary>
     /// Creates an immutable frame by copying and sanitizing weights into [0, 1], normalizing rotations,
     /// and optionally copying isotropic 2D image landmarks (at least 729 GNM GLR points), per-point
-    /// normalized sigmas, source image dimensions, and whether an explicit head quaternion was supplied.
+    /// normalized sigmas, source image dimensions, whether an explicit head quaternion was supplied,
+    /// and optional MediaPipe body pose / hand world landmarks.
     /// </summary>
     public static FaceTrackingFrame Create(
         ReadOnlySpan<float> weights,
@@ -107,7 +129,10 @@ public sealed class FaceTrackingFrame
         ReadOnlyMemory<float> landmarkSigmas = default,
         float imageWidth = 0f,
         float imageHeight = 0f,
-        bool hasExplicitHeadRotation = true)
+        bool hasExplicitHeadRotation = true,
+        BodyPoseFrame? bodyPose = null,
+        HandLandmarksFrame? leftHand = null,
+        HandLandmarksFrame? rightHand = null)
     {
         if (weights.Length != BlendShapeNames.Count)
         {
@@ -137,7 +162,10 @@ public sealed class FaceTrackingFrame
             sigmaCopy,
             safeWidth,
             safeHeight,
-            hasExplicitHeadRotation);
+            hasExplicitHeadRotation,
+            bodyPose,
+            leftHand,
+            rightHand);
     }
 
     private static Vector2[] SanitizeLandmarks(ReadOnlySpan<Vector2> input)

@@ -45,7 +45,7 @@ public sealed class StreamRigConfiguration
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 5;
+    public int Version { get; set; } = 6;
 
     public bool MirrorMode { get; set; } = true;
 
@@ -76,6 +76,18 @@ public sealed class Configuration : IPluginConfiguration
     public bool EnableJaw { get; set; } = true;
 
     public bool EnableGaze { get; set; } = true;
+
+    public bool EnableBody { get; set; } = true;
+
+    public bool EnableHands { get; set; } = true;
+
+    public bool EnableSpineTracking { get; set; } = true;
+
+    public bool EnableArmTracking { get; set; } = true;
+
+    public float BodyGain { get; set; } = 1.0f;
+
+    public float HandsGain { get; set; } = 1.0f;
 
     public bool SideFaceSymmetry { get; set; } = true;
 

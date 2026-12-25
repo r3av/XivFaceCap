@@ -22,10 +22,22 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
     public const int ProtocolVersion = 1;
     public const int BinaryHeaderBytes = 24;
     public const int BinaryFrameBytes = BinaryHeaderBytes + (XivFaceCap.Core.Processing.CanonicalFaceData.VertexCount * 3 * sizeof(float));
+    public const int ProtocolVersionV2 = 2;
+    public const int BinaryV2HeaderBytes = 28;
+    public const ushort BinaryV2FlagHasFace = 0x01;
+    public const ushort BinaryV2FlagHasPose = 0x02;
+    public const ushort BinaryV2FlagHasLeftHand = 0x04;
+    public const ushort BinaryV2FlagHasRightHand = 0x08;
+    public const ushort BinaryV2ValidFlagsMask = BinaryV2FlagHasFace | BinaryV2FlagHasPose | BinaryV2FlagHasLeftHand | BinaryV2FlagHasRightHand;
+    public const int BinaryV2FaceSectionBytes = XivFaceCap.Core.Processing.CanonicalFaceData.VertexCount * 3 * sizeof(float);
+    public const int BinaryV2PoseSectionBytes = BodyPoseFrame.LandmarkCount * 4 * sizeof(float);
+    public const int BinaryV2HandSectionBytes = HandLandmarksFrame.LandmarkCount * 3 * sizeof(float);
+    public const int BinaryV2MaxFrameBytes = BinaryV2HeaderBytes + BinaryV2FaceSectionBytes + BinaryV2PoseSectionBytes + (BinaryV2HandSectionBytes * 2);
 
     private const string WebSocketMagicGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private const string HealthJson = "{\"status\":\"ok\",\"protocolVersion\":1,\"wsPath\":\"/ws\"}";
     private static readonly byte[] BinaryMagic = "XFC1"u8.ToArray();
+    private static readonly byte[] BinaryV2Magic = "XFC2"u8.ToArray();
     private static readonly float[] ZeroWeights = new float[BlendShapeNames.Count];
     private static readonly byte[] StatusConnectedBytes = "{\"v\":1,\"type\":\"status\",\"connected\":true}"u8.ToArray();
     private static readonly ReadOnlyMemory<byte> HeaderTerminator = "\r\n\r\n"u8.ToArray();
@@ -365,6 +377,11 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
     public static bool TryParseBinaryFrame(ReadOnlySpan<byte> payload, long fallbackTimestampUtcTicks, out FaceTrackingFrame? frame)
     {
         frame = null;
+        if (payload.Length >= 4 && payload[..4].SequenceEqual(BinaryV2Magic))
+        {
+            return TryParseBinaryFrameV2(payload, fallbackTimestampUtcTicks, out frame);
+        }
+
         if (payload.Length != BinaryFrameBytes || payload.Length > MaxWebSocketFrameBytes)
         {
             return false;
@@ -437,6 +454,177 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
             imageHeight,
             hasExplicitHeadRotation: false);
         return true;
+    }
+
+    private static bool TryParseBinaryFrameV2(ReadOnlySpan<byte> payload, long fallbackTimestampUtcTicks, out FaceTrackingFrame? frame)
+    {
+        frame = null;
+        if (payload.Length < BinaryV2HeaderBytes || payload.Length > MaxWebSocketFrameBytes)
+        {
+            return false;
+        }
+
+        ushort version = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(4, 2));
+        ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(6, 2));
+        if (version != ProtocolVersionV2 || flags == 0 || (flags & ~BinaryV2ValidFlagsMask) != 0)
+        {
+            return false;
+        }
+
+        long unixMs = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(8, 8));
+        long timestampUtcTicks = unixMs > 0 && unixMs <= MaxUnixMilliseconds
+            ? DateTimeOffset.FromUnixTimeMilliseconds(unixMs).UtcTicks
+            : fallbackTimestampUtcTicks;
+
+        float imageWidth = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(16, 4));
+        float imageHeight = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(20, 4));
+        if (!float.IsFinite(imageWidth) || imageWidth < 0f || !float.IsFinite(imageHeight) || imageHeight < 0f)
+        {
+            return false;
+        }
+
+        bool hasFace = (flags & BinaryV2FlagHasFace) != 0;
+        bool hasPose = (flags & BinaryV2FlagHasPose) != 0;
+        bool hasLeftHand = (flags & BinaryV2FlagHasLeftHand) != 0;
+        bool hasRightHand = (flags & BinaryV2FlagHasRightHand) != 0;
+
+        ushort faceLandmarkCount = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(24, 2));
+        int expectedFaceCount = XivFaceCap.Core.Processing.CanonicalFaceData.VertexCount;
+        if (hasFace ? faceLandmarkCount != expectedFaceCount : faceLandmarkCount != 0)
+        {
+            return false;
+        }
+
+        int expectedLength = BinaryV2HeaderBytes
+            + (hasFace ? BinaryV2FaceSectionBytes : 0)
+            + (hasPose ? BinaryV2PoseSectionBytes : 0)
+            + (hasLeftHand ? BinaryV2HandSectionBytes : 0)
+            + (hasRightHand ? BinaryV2HandSectionBytes : 0);
+
+        if (payload.Length != expectedLength)
+        {
+            return false;
+        }
+
+        int offset = BinaryV2HeaderBytes;
+        Vector2[]? landmarks2D = null;
+        float[]? sigmas = null;
+        if (hasFace)
+        {
+            int sigmasOffset = offset + (expectedFaceCount * 2 * sizeof(float));
+            landmarks2D = new Vector2[expectedFaceCount];
+            for (int i = 0; i < expectedFaceCount; i++)
+            {
+                int off = offset + (i * 8);
+                float x = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(off, 4));
+                float y = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(off + 4, 4));
+                if (!float.IsFinite(x) || !float.IsFinite(y))
+                {
+                    return false;
+                }
+
+                landmarks2D[i] = new Vector2(x, y);
+            }
+
+            sigmas = new float[expectedFaceCount];
+            for (int i = 0; i < expectedFaceCount; i++)
+            {
+                float s = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(sigmasOffset + (i * 4), 4));
+                if (!float.IsFinite(s) || s < 0f)
+                {
+                    return false;
+                }
+
+                sigmas[i] = s;
+            }
+
+            offset += BinaryV2FaceSectionBytes;
+        }
+
+        BodyPoseFrame? bodyPose = null;
+        if (hasPose)
+        {
+            Span<PoseLandmark3D> posePts = stackalloc PoseLandmark3D[BodyPoseFrame.LandmarkCount];
+            for (int i = 0; i < BodyPoseFrame.LandmarkCount; i++)
+            {
+                int off = offset + (i * 16);
+                float x = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(off, 4));
+                float y = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(off + 4, 4));
+                float z = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(off + 8, 4));
+                float vis = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(off + 12, 4));
+                if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z) || !float.IsFinite(vis))
+                {
+                    return false;
+                }
+
+                posePts[i] = new PoseLandmark3D(new Vector3(x, y, z), Math.Clamp(vis, 0f, 1f));
+            }
+
+            if (!BodyPoseFrame.TryCreate(posePts, out bodyPose))
+            {
+                return false;
+            }
+
+            offset += BinaryV2PoseSectionBytes;
+        }
+
+        HandLandmarksFrame? leftHand = null;
+        if (hasLeftHand)
+        {
+            if (!TryReadHandSection(payload.Slice(offset, BinaryV2HandSectionBytes), out leftHand))
+            {
+                return false;
+            }
+
+            offset += BinaryV2HandSectionBytes;
+        }
+
+        HandLandmarksFrame? rightHand = null;
+        if (hasRightHand)
+        {
+            if (!TryReadHandSection(payload.Slice(offset, BinaryV2HandSectionBytes), out rightHand))
+            {
+                return false;
+            }
+        }
+
+        frame = FaceTrackingFrame.Create(
+            ZeroWeights,
+            Quaternion.Identity,
+            Quaternion.Identity,
+            Quaternion.Identity,
+            timestampUtcTicks,
+            TrackingSourceKind.BrowserWebcam,
+            landmarks2D is not null ? landmarks2D.AsMemory() : default,
+            sigmas is not null ? sigmas.AsMemory() : default,
+            imageWidth,
+            imageHeight,
+            hasExplicitHeadRotation: false,
+            bodyPose: bodyPose,
+            leftHand: leftHand,
+            rightHand: rightHand);
+        return true;
+    }
+
+    private static bool TryReadHandSection(ReadOnlySpan<byte> section, out HandLandmarksFrame? hand)
+    {
+        hand = null;
+        Span<Vector3> pts = stackalloc Vector3[HandLandmarksFrame.LandmarkCount];
+        for (int i = 0; i < HandLandmarksFrame.LandmarkCount; i++)
+        {
+            int off = i * 12;
+            float x = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(off, 4));
+            float y = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(off + 4, 4));
+            float z = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(off + 8, 4));
+            if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
+            {
+                return false;
+            }
+
+            pts[i] = new Vector3(x, y, z);
+        }
+
+        return HandLandmarksFrame.TryCreate(pts, out hand);
     }
 
     private static bool TryReadBlendShapes(ref Utf8JsonReader reader, float[] weights)

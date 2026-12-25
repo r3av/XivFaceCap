@@ -497,4 +497,170 @@ public sealed class WebSocketTrackerServerTests
 
         return null;
     }
+
+    [Fact]
+    public void TryParseBinaryFrame_Xfc2FullPacket_ParsesFacePoseAndBothHands()
+    {
+        byte[] packet = BuildBinaryV2Frame(
+            unixMs: 1700000001234L,
+            flags: WebSocketTrackerServer.BinaryV2FlagHasFace
+                | WebSocketTrackerServer.BinaryV2FlagHasPose
+                | WebSocketTrackerServer.BinaryV2FlagHasLeftHand
+                | WebSocketTrackerServer.BinaryV2FlagHasRightHand,
+            imgW: 640f,
+            imgH: 480f);
+
+        Assert.Equal(WebSocketTrackerServer.BinaryV2MaxFrameBytes, packet.Length);
+        Assert.True(WebSocketTrackerServer.TryParseBinaryFrame(packet, 0L, out FaceTrackingFrame? frame));
+        Assert.NotNull(frame);
+        Assert.True(frame!.HasLandmarks);
+        Assert.True(frame.HasLandmarkSigmas);
+        Assert.True(frame.HasBodyPose);
+        Assert.True(frame.HasLeftHand);
+        Assert.True(frame.HasRightHand);
+        Assert.False(frame.HasExplicitHeadRotation);
+        Assert.Equal(640f, frame.ImageWidth, 3);
+        Assert.Equal(480f, frame.ImageHeight, 3);
+        Assert.Equal(0.25f, frame.BodyPose!.Landmarks[11].Position.X, 4);
+        Assert.Equal(0.8f, frame.BodyPose.Landmarks[11].Visibility, 4);
+        Assert.Equal(0.05f, frame.LeftHand!.Landmarks[8].X, 4);
+        Assert.Equal(-0.07f, frame.RightHand!.Landmarks[4].Z, 4);
+    }
+
+    [Fact]
+    public void TryParseBinaryFrame_Xfc2PoseAndHandsWithoutFace_Succeeds()
+    {
+        byte[] packet = BuildBinaryV2Frame(
+            unixMs: 1700000002000L,
+            flags: WebSocketTrackerServer.BinaryV2FlagHasPose | WebSocketTrackerServer.BinaryV2FlagHasLeftHand,
+            imgW: 640f,
+            imgH: 480f);
+
+        Assert.True(WebSocketTrackerServer.TryParseBinaryFrame(packet, 0L, out FaceTrackingFrame? frame));
+        Assert.NotNull(frame);
+        Assert.False(frame!.HasLandmarks);
+        Assert.True(frame.HasBodyPose);
+        Assert.True(frame.HasLeftHand);
+        Assert.False(frame.HasRightHand);
+    }
+
+    [Fact]
+    public void TryParseBinaryFrame_Xfc2FaceOnly_Succeeds()
+    {
+        byte[] packet = BuildBinaryV2Frame(
+            unixMs: 1700000003000L,
+            flags: WebSocketTrackerServer.BinaryV2FlagHasFace,
+            imgW: 1280f,
+            imgH: 720f);
+
+        Assert.True(WebSocketTrackerServer.TryParseBinaryFrame(packet, 0L, out FaceTrackingFrame? frame));
+        Assert.NotNull(frame);
+        Assert.True(frame!.HasLandmarks);
+        Assert.False(frame.HasBodyPose);
+        Assert.False(frame.HasLeftHand);
+        Assert.False(frame.HasRightHand);
+    }
+
+    [Fact]
+    public void TryParseBinaryFrame_Xfc2RejectsInvalidFlagsTruncatedAndNonFiniteValues()
+    {
+        byte[] badFlags = BuildBinaryV2Frame(1L, 0x10, 640f, 480f);
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(badFlags, 0L, out _));
+
+        byte[] zeroFlags = BuildBinaryV2Frame(1L, 0x00, 640f, 480f);
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(zeroFlags, 0L, out _));
+
+        byte[] valid = BuildBinaryV2Frame(1L, WebSocketTrackerServer.BinaryV2FlagHasPose, 640f, 480f);
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(valid.AsSpan(0, valid.Length - 4), 0L, out _));
+
+        byte[] nanPose = (byte[])valid.Clone();
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
+            nanPose.AsSpan(WebSocketTrackerServer.BinaryV2HeaderBytes, 4),
+            float.NaN);
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(nanPose, 0L, out _));
+
+        byte[] badFaceCount = BuildBinaryV2Frame(1L, WebSocketTrackerServer.BinaryV2FlagHasPose, 640f, 480f);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(badFaceCount.AsSpan(24, 2), 729);
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(badFaceCount, 0L, out _));
+    }
+
+    private static byte[] BuildBinaryV2Frame(long unixMs, ushort flags, float imgW, float imgH)
+    {
+        bool hasFace = (flags & WebSocketTrackerServer.BinaryV2FlagHasFace) != 0;
+        bool hasPose = (flags & WebSocketTrackerServer.BinaryV2FlagHasPose) != 0;
+        bool hasLeft = (flags & WebSocketTrackerServer.BinaryV2FlagHasLeftHand) != 0;
+        bool hasRight = (flags & WebSocketTrackerServer.BinaryV2FlagHasRightHand) != 0;
+
+        int total = WebSocketTrackerServer.BinaryV2HeaderBytes
+            + (hasFace ? WebSocketTrackerServer.BinaryV2FaceSectionBytes : 0)
+            + (hasPose ? WebSocketTrackerServer.BinaryV2PoseSectionBytes : 0)
+            + (hasLeft ? WebSocketTrackerServer.BinaryV2HandSectionBytes : 0)
+            + (hasRight ? WebSocketTrackerServer.BinaryV2HandSectionBytes : 0);
+
+        byte[] buf = new byte[total];
+        buf[0] = (byte)'X';
+        buf[1] = (byte)'F';
+        buf[2] = (byte)'C';
+        buf[3] = (byte)'2';
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(4, 2), WebSocketTrackerServer.ProtocolVersionV2);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(6, 2), flags);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(8, 8), unixMs);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(16, 4), imgW);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(20, 4), imgH);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(24, 2), hasFace ? (ushort)729 : (ushort)0);
+
+        int offset = WebSocketTrackerServer.BinaryV2HeaderBytes;
+        if (hasFace)
+        {
+            int sigOff = offset + (729 * 2 * sizeof(float));
+            for (int i = 0; i < 729; i++)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(offset + (i * 8), 4), i + 1f);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(offset + (i * 8) + 4, 4), i + 2f);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(sigOff + (i * 4), 4), 0.01f);
+            }
+
+            offset += WebSocketTrackerServer.BinaryV2FaceSectionBytes;
+        }
+
+        if (hasPose)
+        {
+            for (int i = 0; i < BodyPoseFrame.LandmarkCount; i++)
+            {
+                int off = offset + (i * 16);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off, 4), i == 11 ? 0.25f : 0f);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off + 4, 4), 0.1f);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off + 8, 4), -0.05f);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off + 12, 4), 0.8f);
+            }
+
+            offset += WebSocketTrackerServer.BinaryV2PoseSectionBytes;
+        }
+
+        if (hasLeft)
+        {
+            for (int i = 0; i < HandLandmarksFrame.LandmarkCount; i++)
+            {
+                int off = offset + (i * 12);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off, 4), i == 8 ? 0.05f : 0f);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off + 4, 4), -0.02f);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off + 8, 4), 0.01f);
+            }
+
+            offset += WebSocketTrackerServer.BinaryV2HandSectionBytes;
+        }
+
+        if (hasRight)
+        {
+            for (int i = 0; i < HandLandmarksFrame.LandmarkCount; i++)
+            {
+                int off = offset + (i * 12);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off, 4), 0.01f);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off + 4, 4), -0.03f);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off + 8, 4), i == 4 ? -0.07f : 0f);
+            }
+        }
+
+        return buf;
+    }
 }

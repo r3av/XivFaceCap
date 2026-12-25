@@ -161,6 +161,18 @@ public sealed class Plugin : IAsyncDalamudPlugin
             configDirty = true;
         }
 
+        if (Configuration.Version < 6)
+        {
+            Configuration.EnableBody = true;
+            Configuration.EnableHands = true;
+            Configuration.EnableSpineTracking = true;
+            Configuration.EnableArmTracking = true;
+            Configuration.BodyGain = 1.0f;
+            Configuration.HandsGain = 1.0f;
+            Configuration.Version = 6;
+            configDirty = true;
+        }
+
         Configuration.ActiveSource = TrackingSourceKind.BrowserWebcam;
         Configuration.MacroSettings = BuildSyncedMacroSettings();
         if (configDirty)
@@ -396,7 +408,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
             result.ConditionedFrame.HeadRotation,
             result.ConditionedFrame.LeftEyeRotation,
             result.ConditionedFrame.RightEyeRotation,
-            suspendForBootstrap);
+            suspendForBootstrap,
+            result.BodyPose);
     }
 
     private void PollHotkeys()
@@ -504,6 +517,12 @@ public sealed class Plugin : IAsyncDalamudPlugin
             EnableGaze = Configuration.EnableGaze,
             SideFaceSymmetry = Configuration.SideFaceSymmetry,
             SideFaceSymmetryYawDegrees = Configuration.SideFaceSymmetryYawDegrees,
+            EnableBody = Configuration.EnableBody,
+            EnableHands = Configuration.EnableHands,
+            EnableSpineTracking = Configuration.EnableSpineTracking,
+            EnableArmTracking = Configuration.EnableArmTracking,
+            BodyGain = Configuration.BodyGain,
+            HandsGain = Configuration.HandsGain,
         }).Clamp();
     }
 
