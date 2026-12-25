@@ -159,13 +159,13 @@ public sealed class NetworkDiagnostics
         return status.State switch
         {
             TrackingConnectionState.Connected =>
-                $"Browser webcam connected via loopback ({url}). Tracking runs locally in your browser; camera preview defaults to OFF for privacy.",
+                $"GNM GLR-Small webcam tracker connected via loopback ({url}). Runs locally in your browser with camera preview OFF by default.",
             TrackingConnectionState.Faulted =>
-                $"Could not bind loopback address {url}. Check whether another app is using port {activePort} or choose a different port.",
+                $"Could not bind loopback address {url}. Check whether another app is using port {activePort} or choose a different local port.",
             TrackingConnectionState.Stopped =>
-                $"Click Apply & Start, then open {url}. The tracker binds strictly to loopback (127.0.0.1) and keeps camera preview OFF by default.",
+                $"Click Apply & Restart Server, then open {url}. Binds strictly to loopback (127.0.0.1) with camera preview OFF by default.",
             _ =>
-                $"Waiting for browser webcam at {url}. Bound strictly to loopback (127.0.0.1) — click Launch Webcam Tracker and allow camera access. Preview defaults to OFF for privacy.",
+                $"Waiting for webcam tracker at {url}. Click \"Open Webcam Tracker in Browser\", allow camera access, and click Start Tracking. (Use Pop Out Window if tracking while fullscreen; preview defaults to OFF.)",
         };
     }
 

@@ -322,26 +322,34 @@ public sealed class WebSocketTrackerServerTests
     }
 
     [Fact]
-    public void TryParseJsonFrame_WithLandmarks_PopulatesLandmarks2D()
+    public void TryParseJsonFrame_WithLandmarksAndSigmas_PopulatesGlrFields()
     {
-        var coords = new List<string>(468 * 2);
-        for (int i = 0; i < 468; i++)
+        var coords = new List<string>(729 * 2);
+        var sigmas = new List<string>(729);
+        for (int i = 0; i < 729; i++)
         {
             coords.Add((i + 0.5).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
             coords.Add((200.0 - (i * 0.1)).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
+            sigmas.Add((0.005 + (i * 0.00001)).ToString("0.0000", System.Globalization.CultureInfo.InvariantCulture));
         }
 
-        string json = "{\"v\":1,\"ts\":1700000000000,\"bs\":{\"jawOpen\":0.4},\"head\":[0,0,0,1],\"eyeL\":[0,0,0,1],\"eyeR\":[0,0,0,1],\"img\":[640,480],\"lm\":[" + string.Join(",", coords) + "]}";
+        string json = "{\"v\":1,\"ts\":1700000000000,\"img\":[640,480],\"lm\":[" + string.Join(",", coords) + "],\"sig\":[" + string.Join(",", sigmas) + "]}";
         byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(json);
+        Assert.True(utf8.Length < WebSocketTrackerServer.MaxWebSocketFrameBytes, $"Expected payload < 64 KB, got {utf8.Length} bytes.");
 
         Assert.True(WebSocketTrackerServer.TryParseJsonFrame(utf8, 0L, out FaceTrackingFrame? frame));
         Assert.NotNull(frame);
         Assert.True(frame!.HasLandmarks);
-        Assert.Equal(468, frame.Landmarks2D.Length);
+        Assert.True(frame.HasLandmarkSigmas);
+        Assert.False(frame.HasExplicitHeadRotation);
+        Assert.Equal(729, frame.Landmarks2D.Length);
+        Assert.Equal(729, frame.LandmarkSigmas.Length);
+        Assert.Equal(640f, frame.ImageWidth, 3);
+        Assert.Equal(480f, frame.ImageHeight, 3);
         Assert.Equal(0.5f, frame.Landmarks2D[0].X, 3);
         Assert.Equal(200.0f, frame.Landmarks2D[0].Y, 3);
-        Assert.Equal(467.5f, frame.Landmarks2D[467].X, 3);
-        Assert.Equal(0.4f, frame[BlendShapeId.JawOpen], 4);
+        Assert.Equal(728.5f, frame.Landmarks2D[728].X, 3);
+        Assert.Equal(0.005f, frame.LandmarkSigmas[0], 4);
     }
 
     [Fact]
@@ -352,6 +360,8 @@ public sealed class WebSocketTrackerServerTests
         Assert.True(WebSocketTrackerServer.TryParseJsonFrame(utf8, 0L, out FaceTrackingFrame? frame));
         Assert.NotNull(frame);
         Assert.False(frame!.HasLandmarks);
+        Assert.False(frame.HasLandmarkSigmas);
+        Assert.True(frame.HasExplicitHeadRotation);
         Assert.Equal(0, frame.Landmarks2D.Length);
         Assert.Equal(0.7f, frame[BlendShapeId.EyeBlinkLeft], 4);
     }

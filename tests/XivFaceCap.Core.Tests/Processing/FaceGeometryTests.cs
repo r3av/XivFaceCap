@@ -9,11 +9,13 @@ public sealed class FaceGeometryTests
     [Fact]
     public void CanonicalFaceData_SatisfiesGeometryAndMirrorInvariants()
     {
-        Assert.Equal(468, CanonicalFaceData.NeutralVertices.Length);
-        Assert.Equal(468, CanonicalFaceData.MirrorIndex.Length);
-        Assert.Equal(33, CanonicalFaceData.ProcrustesBasis.Length);
-        Assert.True(CanonicalFaceData.ProcrustesWeightSum > 0.5f);
-        Assert.True(CanonicalFaceData.TrackedLandmarkIndices.Length > 80);
+        Assert.Equal(729, CanonicalFaceData.NeutralVertices.Length);
+        Assert.Equal(729, CanonicalFaceData.MirrorIndex.Length);
+        Assert.Equal(31, CanonicalFaceData.ProcrustesBasis.Length);
+        Assert.True(CanonicalFaceData.ProcrustesWeightSum > 0.99f);
+        Assert.True(CanonicalFaceData.TrackedLandmarkIndices.Length > 100);
+        Assert.Equal(8, CanonicalFaceData.LeftIrisIndices.Length);
+        Assert.Equal(8, CanonicalFaceData.RightIrisIndices.Length);
 
         for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
         {
@@ -74,6 +76,112 @@ public sealed class FaceGeometryTests
         Assert.InRange(m.CornerOutLeft, 0.35f, 0.55f);
         Assert.InRange(m.JawOpen, 1.05f, 1.35f);
         Assert.InRange(m.EyeOpenLeft, 0.98f, 1.02f);
+    }
+
+    [Theory]
+    [InlineData(0f, 0f, 0f)]
+    [InlineData(35f, -20f, 15f)]
+    [InlineData(-50f, 25f, -20f)]
+    [InlineData(65f, 10f, -5f)]
+    public void EstimateHeadPose_RecoversPoseDespiteOccludedHighSigmaEar(float yawDeg, float pitchDeg, float rollDeg)
+    {
+        const float degToRad = MathF.PI / 180f;
+        Quaternion gt = Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(yawDeg * degToRad, pitchDeg * degToRad, rollDeg * degToRad));
+        const float focal = 640f;
+        const float cx = 320f;
+        const float cy = 240f;
+        const float tz = 55f;
+
+        ReadOnlySpan<Vector3> neutral = CanonicalFaceData.NeutralVertices;
+        var landmarks2D = new Vector2[CanonicalFaceData.VertexCount];
+        var sigmas = new float[CanonicalFaceData.VertexCount];
+        Array.Fill(sigmas, 0.005f);
+
+        for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+        {
+            Vector3 r = Vector3.Transform(neutral[i], gt);
+            float u = cx + (focal * (r.X + 2.0f) / (tz - r.Z));
+            float v = cy + (focal * (-r.Y - 1.5f) / (tz - r.Z));
+            if (i is 204 or 220 or 212)
+            {
+                u += 40f;
+                v -= 30f;
+                sigmas[i] = 0.25f;
+            }
+
+            landmarks2D[i] = new Vector2(u, v);
+        }
+
+        Assert.True(FaceGeometry.EstimateHeadPose(landmarks2D, sigmas, 640f, 480f, Quaternion.Identity, out Quaternion estimated));
+        float dot = Math.Clamp(MathF.Abs(Quaternion.Dot(gt, estimated)), 0f, 1f);
+        float angleErrDeg = 2f * MathF.Acos(dot) * (180f / MathF.PI);
+        Assert.True(angleErrDeg < 1.0f, $"Expected < 1° error for ({yawDeg}, {pitchDeg}, {rollDeg}), got {angleErrDeg:0.000}°.");
+    }
+
+    [Fact]
+    public void EstimateIrisGaze_TracksDirectionAndAttenuatesClosedOrNoisyEyes()
+    {
+        var neutral = CanonicalFaceData.NeutralVertices.ToArray();
+        var aligned = (Vector3[])neutral.Clone();
+        var sigmas = new float[CanonicalFaceData.VertexCount];
+        Array.Fill(sigmas, 0.005f);
+
+        // Shift both iris rings left (+X) and up (+Y).
+        foreach (int idx in CanonicalFaceData.LeftIrisIndices)
+        {
+            aligned[idx] += new Vector3(0.35f, 0.20f, 0f);
+        }
+
+        foreach (int idx in CanonicalFaceData.RightIrisIndices)
+        {
+            aligned[idx] += new Vector3(0.35f, 0.20f, 0f);
+        }
+
+        Quaternion gaze = FaceGeometry.EstimateIrisGaze(aligned, neutral, sigmas, Quaternion.Identity, 1.0f, 1.0f);
+        (float pitchDeg, float yawDeg, _) = TrackingPipeline.ExtractPitchYawRollDegrees(gaze);
+        Assert.True(yawDeg > 8f, $"Expected positive yaw looking left, got {yawDeg}.");
+        Assert.True(pitchDeg < -3f, $"Expected negative pitch looking up, got {pitchDeg}.");
+
+        // Closed eyes suppress gaze output.
+        Quaternion closedGaze = FaceGeometry.EstimateIrisGaze(aligned, neutral, sigmas, Quaternion.Identity, 0.1f, 0.1f);
+        Assert.True(Quaternion.Dot(closedGaze, Quaternion.Identity) > 0.9999f);
+
+        // High sigma on left eye causes right eye to dominate cleanly.
+        var shiftedMixed = (Vector3[])neutral.Clone();
+        foreach (int idx in CanonicalFaceData.LeftIrisIndices)
+        {
+            shiftedMixed[idx] += new Vector3(-0.4f, 0f, 0f);
+            sigmas[idx] = 0.20f;
+        }
+
+        foreach (int idx in CanonicalFaceData.RightIrisIndices)
+        {
+            shiftedMixed[idx] += new Vector3(0.35f, 0f, 0f);
+            sigmas[idx] = 0.003f;
+        }
+
+        Quaternion sigmaWeighted = FaceGeometry.EstimateIrisGaze(shiftedMixed, neutral, sigmas, Quaternion.Identity, 1.0f, 1.0f);
+        (_, float weightedYaw, _) = TrackingPipeline.ExtractPitchYawRollDegrees(sigmaWeighted);
+        Assert.True(weightedYaw > 8f, $"Expected right eye to dominate, got yaw={weightedYaw}.");
+    }
+
+    [Fact]
+    public void ComputeSigmaOcclusionBlend_DetectsAsymmetricOcclusion()
+    {
+        var sigmas = new float[CanonicalFaceData.VertexCount];
+        Array.Fill(sigmas, 0.008f);
+
+        Assert.Equal(0f, FaceGeometry.ComputeSigmaOcclusionBlend(sigmas, out _), 4);
+
+        sigmas[CanonicalFaceData.EyeLeftUpper] = 0.06f;
+        sigmas[CanonicalFaceData.EyeLeftLower] = 0.06f;
+        sigmas[CanonicalFaceData.EyeLeftOuter] = 0.06f;
+        sigmas[CanonicalFaceData.CornerLeft] = 0.06f;
+        sigmas[CanonicalFaceData.BrowLeftMid] = 0.06f;
+
+        float blend = FaceGeometry.ComputeSigmaOcclusionBlend(sigmas, out bool hideLeft);
+        Assert.True(hideLeft);
+        Assert.Equal(1.0f, blend, 4);
     }
 
     [Fact]

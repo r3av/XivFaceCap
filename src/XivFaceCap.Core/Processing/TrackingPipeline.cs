@@ -52,6 +52,8 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private readonly NeutralCalibrator _calibrator = new();
     private readonly FaceSignalFilter _signalFilter = new();
     private readonly LandmarkDisplacementFilter _landmarkFilter = new();
+    private readonly GnmSelectiveSmoothingPostprocessor _jawBlendShapeSmoother = new();
+    private readonly GnmSelectiveSmoothingPostprocessor _jawLandmarkSmoother = new();
     private readonly FaceRigSolver _faceRigSolver = new();
     private readonly PoseDeltaSolver _solver = new();
 
@@ -68,6 +70,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
 
     private MacroSettings _settings = MacroSettings.Default;
     private FaceTrackingFrame? _lastActiveFrame;
+    private Quaternion _lastEstimatedRawHead = Quaternion.Identity;
     private float _fadeElapsedSeconds;
     private bool _hasPrevFrame;
 
@@ -105,6 +108,9 @@ public sealed class TrackingPipeline : ITrackingPipeline
     {
         _signalFilter.Reset();
         _landmarkFilter.Reset();
+        _jawBlendShapeSmoother.Reset();
+        _jawLandmarkSmoother.Reset();
+        _lastEstimatedRawHead = Quaternion.Identity;
         Array.Clear(_prevCalibratedWeights);
         Array.Clear(_prevFilteredWeights);
         _hasPrevFrame = false;
@@ -130,6 +136,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
         float landmarkRetention = 1f;
         FaceTrackingFrame? activeLandmarkFrame = null;
 
+        float fadeT = 0f;
         if (!isTrackingLost)
         {
             _fadeElapsedSeconds = 0f;
@@ -158,7 +165,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
             else
             {
                 _fadeElapsedSeconds += safeDelta;
-                float fadeT = Math.Clamp(_fadeElapsedSeconds / _settings.FadeToNeutralSeconds, 0f, 1f);
+                fadeT = Math.Clamp(_fadeElapsedSeconds / _settings.FadeToNeutralSeconds, 0f, 1f);
                 if (fadeT >= 1f)
                 {
                     sourceFrame = FaceTrackingFrame.Neutral;
@@ -184,7 +191,8 @@ public sealed class TrackingPipeline : ITrackingPipeline
                         fadedEyeL,
                         fadedEyeR,
                         baseFrame.TimestampUtcTicks,
-                        baseFrame.Source);
+                        baseFrame.Source,
+                        hasExplicitHeadRotation: baseFrame.HasExplicitHeadRotation);
                     if (baseFrame.HasLandmarks)
                     {
                         activeLandmarkFrame = baseFrame;
@@ -193,9 +201,55 @@ public sealed class TrackingPipeline : ITrackingPipeline
             }
         }
 
-        // 1b. Depth-free 2D-to-face-plane landmark alignment using RAW MediaPipe head rotation.
+        // 1b. Resolve raw head rotation (explicit from provider, or weighted LM-PnP from GNM GLR landmarks)
+        // and align 2D landmarks onto the canonical face plane.
+        Quaternion rawHeadForAlign = sourceFrame.HeadRotation;
+        if (activeLandmarkFrame is not null)
+        {
+            if (activeLandmarkFrame.HasExplicitHeadRotation)
+            {
+                rawHeadForAlign = activeLandmarkFrame.HeadRotation;
+                _lastEstimatedRawHead = rawHeadForAlign;
+            }
+            else if (FaceGeometry.EstimateHeadPose(
+                activeLandmarkFrame.Landmarks2D,
+                activeLandmarkFrame.LandmarkSigmas,
+                activeLandmarkFrame.ImageWidth,
+                activeLandmarkFrame.ImageHeight,
+                _lastEstimatedRawHead,
+                out Quaternion estimatedHead))
+            {
+                rawHeadForAlign = estimatedHead;
+                _lastEstimatedRawHead = estimatedHead;
+            }
+            else
+            {
+                rawHeadForAlign = _lastEstimatedRawHead;
+            }
+
+            Quaternion effectiveSourceHead = isTrackingLost && _settings.TrackingLostMode == TrackingLostMode.FadeToNeutral
+                ? Quaternion.Slerp(rawHeadForAlign, Quaternion.Identity, fadeT)
+                : rawHeadForAlign;
+
+            if (!activeLandmarkFrame.HasExplicitHeadRotation)
+            {
+                sourceFrame = FaceTrackingFrame.Create(
+                    sourceFrame.Weights,
+                    effectiveSourceHead,
+                    sourceFrame.LeftEyeRotation,
+                    sourceFrame.RightEyeRotation,
+                    sourceFrame.TimestampUtcTicks,
+                    sourceFrame.Source,
+                    hasExplicitHeadRotation: true);
+            }
+        }
+
         bool hasAlignedLandmarks = activeLandmarkFrame is not null
-            && FaceGeometry.Align2D(activeLandmarkFrame.Landmarks2D, activeLandmarkFrame.HeadRotation, _alignedLandmarks);
+            && FaceGeometry.Align2D(
+                activeLandmarkFrame.Landmarks2D,
+                rawHeadForAlign,
+                _alignedLandmarks,
+                sigmas: activeLandmarkFrame.LandmarkSigmas);
 
         // 2. Neutral baseline calibration (blendshapes, head rotation, and optional aligned landmarks) + deadzone.
         if (_calibrator.IsCalibrating)
@@ -266,7 +320,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
                 _filteredDisplacements);
         }
 
-        // 4. Eye blink linking and side-face symmetry completion before Mirror Mode.
+        // 4. Eye blink linking, GNM eye-wink rule, and side-face / sigma occlusion symmetry before Mirror Mode.
         EyeBlinkLinker.Apply(
             _filteredWeights,
             filteredHead,
@@ -274,34 +328,61 @@ public sealed class TrackingPipeline : ITrackingPipeline
             _settings.BlinkLinkYawDegrees,
             out float headYawDegrees);
 
+        GnmEyeWinkPostprocessor.ApplyToBlendShapes(_filteredWeights);
+
         float symmetryBlend = SideFaceSymmetryFilter.Apply(
             _filteredWeights,
             headYawDegrees,
             _settings.SideFaceSymmetry,
             _settings.SideFaceSymmetryYawDegrees);
 
-        if (hasAlignedLandmarks && symmetryBlend > 0f)
+        if (hasAlignedLandmarks && _settings.SideFaceSymmetry)
         {
-            (float visL, float visR) = FaceGeometry.ComputeEyeVisibility(activeLandmarkFrame!.HeadRotation);
+            (float visL, float visR) = FaceGeometry.ComputeEyeVisibility(rawHeadForAlign);
             bool hideLeft = visL < visR;
-            FaceGeometry.FillHalfDisplacements(_filteredDisplacements, hideLeft, symmetryBlend);
-            filteredMeasures = hideLeft
-                ? filteredMeasures with
-                {
-                    EyeOpenLeft = Lerp(filteredMeasures.EyeOpenLeft, filteredMeasures.EyeOpenRight, symmetryBlend),
-                    LowerLidLeft = Lerp(filteredMeasures.LowerLidLeft, filteredMeasures.LowerLidRight, symmetryBlend),
-                }
-                : filteredMeasures with
-                {
-                    EyeOpenRight = Lerp(filteredMeasures.EyeOpenRight, filteredMeasures.EyeOpenLeft, symmetryBlend),
-                    LowerLidRight = Lerp(filteredMeasures.LowerLidRight, filteredMeasures.LowerLidLeft, symmetryBlend),
-                };
+            float effectiveBlend = symmetryBlend;
+
+            float sigmaBlend = FaceGeometry.ComputeSigmaOcclusionBlend(activeLandmarkFrame!.LandmarkSigmas, out bool sigmaHideLeft);
+            if (sigmaBlend > effectiveBlend)
+            {
+                effectiveBlend = sigmaBlend;
+                hideLeft = sigmaHideLeft;
+            }
+
+            if (effectiveBlend > 0f)
+            {
+                FaceGeometry.FillHalfDisplacements(_filteredDisplacements, hideLeft, effectiveBlend);
+                filteredMeasures = hideLeft
+                    ? filteredMeasures with
+                    {
+                        EyeOpenLeft = Lerp(filteredMeasures.EyeOpenLeft, filteredMeasures.EyeOpenRight, effectiveBlend),
+                        LowerLidLeft = Lerp(filteredMeasures.LowerLidLeft, filteredMeasures.LowerLidRight, effectiveBlend),
+                    }
+                    : filteredMeasures with
+                    {
+                        EyeOpenRight = Lerp(filteredMeasures.EyeOpenRight, filteredMeasures.EyeOpenLeft, effectiveBlend),
+                        LowerLidRight = Lerp(filteredMeasures.LowerLidRight, filteredMeasures.LowerLidLeft, effectiveBlend),
+                    };
+            }
         }
 
-        // 5. Macro slider shaping with live IN -> OUT indicators.
+        // 5. Macro slider shaping (with GNM selective mid-range smoothing on jaw) + live IN -> OUT indicators.
         int jawOpenIndex = (int)BlendShapeId.JawOpen;
         float mouthOpenIn = _filteredWeights[jawOpenIndex];
-        float mouthOpenOut = ApplyThresholdRemap(mouthOpenIn, _settings.MouthOpenThreshold);
+        bool useSelectiveJawSmoother = _settings.Smoothing > 0f
+            && !(isTrackingLost && _settings.TrackingLostMode == TrackingLostMode.FadeToNeutral);
+        float smoothedJawWeight;
+        if (useSelectiveJawSmoother)
+        {
+            smoothedJawWeight = _jawBlendShapeSmoother.FilterMidRange(mouthOpenIn);
+        }
+        else
+        {
+            _jawBlendShapeSmoother.Reset();
+            smoothedJawWeight = mouthOpenIn;
+        }
+
+        float mouthOpenOut = ApplyThresholdRemap(smoothedJawWeight, _settings.MouthOpenThreshold);
         _filteredWeights[jawOpenIndex] = mouthOpenOut;
 
         int blinkLeftIndex = (int)BlendShapeId.EyeBlinkLeft;
@@ -338,7 +419,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
         float headAngleOut = PoseDeltaSolver.QuaternionToRotationVector(shapedHead).Length();
         float headFollowOut = Math.Clamp(headAngleOut / HalfPi, 0f, 1f);
 
-        // 5b. Posegraph visibility-weighted conjugate eye gaze when provider supplies no eye quaternions (e.g. webcam).
+        // 5b. Iris-ring gaze (preferred for GNM GLR-Small) or conjugate blendshape gaze when provider supplies no eye quaternions.
         if (!_settings.EnableGaze || _settings.GazeGain <= 1e-4f)
         {
             filteredEyeL = Quaternion.Identity;
@@ -348,17 +429,35 @@ public sealed class TrackingPipeline : ITrackingPipeline
         {
             if (IsNearIdentity(sourceFrame.LeftEyeRotation) && IsNearIdentity(sourceFrame.RightEyeRotation))
             {
-                Quaternion rawRotForVis = activeLandmarkFrame is not null
-                    ? activeLandmarkFrame.HeadRotation
-                    : sourceFrame.HeadRotation;
-                Quaternion conjugateGaze = FaceRigSolver.ComputeConjugateGaze(
-                    _filteredWeights,
-                    rawRotForVis,
-                    _faceRigSolver.EyeGazeLimitDegrees);
-                if (!IsNearIdentity(conjugateGaze))
+                Quaternion estimatedGaze = Quaternion.Identity;
+                if (hasAlignedLandmarks)
                 {
-                    filteredEyeL = conjugateGaze;
-                    filteredEyeR = conjugateGaze;
+                    ReadOnlySpan<Vector3> refNeutral = _calibrator.HasBaselineLandmarks
+                        ? _calibrator.BaselineAlignedLandmarks
+                        : CanonicalFaceData.NeutralVertices;
+
+                    estimatedGaze = FaceGeometry.EstimateIrisGaze(
+                        _alignedLandmarks,
+                        refNeutral,
+                        activeLandmarkFrame!.LandmarkSigmas,
+                        rawHeadForAlign,
+                        filteredMeasures.EyeOpenLeft,
+                        filteredMeasures.EyeOpenRight,
+                        _faceRigSolver.EyeGazeLimitDegrees);
+                }
+
+                if (IsNearIdentity(estimatedGaze))
+                {
+                    estimatedGaze = FaceRigSolver.ComputeConjugateGaze(
+                        _filteredWeights,
+                        rawHeadForAlign,
+                        _faceRigSolver.EyeGazeLimitDegrees);
+                }
+
+                if (!IsNearIdentity(estimatedGaze))
+                {
+                    filteredEyeL = estimatedGaze;
+                    filteredEyeR = estimatedGaze;
                 }
             }
 
@@ -426,18 +525,55 @@ public sealed class TrackingPipeline : ITrackingPipeline
         {
             if (hasAlignedLandmarks)
             {
+                float rawJawNorm = _faceRigSolver.ComputeRawJawNormalized(filteredMeasures);
+                float smoothedJawNorm;
+                if (useSelectiveJawSmoother)
+                {
+                    smoothedJawNorm = _jawLandmarkSmoother.FilterMidRange(rawJawNorm);
+                }
+                else
+                {
+                    _jawLandmarkSmoother.Reset();
+                    smoothedJawNorm = rawJawNorm;
+                }
                 boneDeltas = _faceRigSolver.SolveFromLandmarks(
                     filteredMeasures,
                     solveDisplacements,
                     _filteredWeights,
                     _settings,
                     actorHeadScale,
-                    _calibrator.HasBaselineLandmarks);
+                    _calibrator.HasBaselineLandmarks,
+                    smoothedJawNorm);
 
-                float geomClose = MathF.Max(
-                    Math.Clamp((1f - filteredMeasures.EyeOpenLeft) / (1f - FaceRigSolver.EyeClosedRatio), 0f, 1f),
-                    Math.Clamp((1f - filteredMeasures.EyeOpenRight) / (1f - FaceRigSolver.EyeClosedRatio), 0f, 1f));
-                eyeBlinkOut = Math.Clamp(MathF.Max(eyeBlinkOut, geomClose + _settings.EyeBlinkOffset), 0f, 1f);
+                float geomJawOut = ApplyThresholdRemap(smoothedJawNorm, _settings.MouthOpenThreshold);
+                if (mouthOpenIn <= 1e-4f)
+                {
+                    mouthOpenIn = rawJawNorm;
+                    mouthOpenOut = geomJawOut;
+                }
+
+                float squintL = Math.Clamp(filteredMeasures.LowerLidLeft / FaceRigSolver.LowerLidFullCm, 0f, 1f);
+                float squintR = Math.Clamp(filteredMeasures.LowerLidRight / FaceRigSolver.LowerLidFullCm, 0f, 1f);
+                float geomCloseL = Math.Clamp((1f - filteredMeasures.EyeOpenLeft) / (1f - FaceRigSolver.EyeClosedRatio), 0f, 1f);
+                float geomCloseR = Math.Clamp((1f - filteredMeasures.EyeOpenRight) / (1f - FaceRigSolver.EyeClosedRatio), 0f, 1f);
+                float geomCloseIn = MathF.Max(geomCloseL, geomCloseR);
+                float geomCloseOut = MathF.Max(
+                    GnmEyeWinkPostprocessor.ApplyEyeCloseRule(Math.Clamp(geomCloseL + _settings.EyeBlinkOffset, 0f, 1f), squintL),
+                    GnmEyeWinkPostprocessor.ApplyEyeCloseRule(Math.Clamp(geomCloseR + _settings.EyeBlinkOffset, 0f, 1f), squintR));
+                if (eyeBlinkIn <= 1e-4f)
+                {
+                    eyeBlinkIn = geomCloseIn;
+                }
+
+                eyeBlinkOut = Math.Clamp(MathF.Max(eyeBlinkOut, geomCloseOut), 0f, 1f);
+
+                if (smileBrowIn <= 1e-4f)
+                {
+                    float smileGeom = Math.Clamp(MathF.Max(filteredMeasures.CornerUpLeft, filteredMeasures.CornerUpRight) / 1.0f, 0f, 1f);
+                    float browGeom = Math.Clamp(MathF.Max(MathF.Abs(filteredMeasures.BrowInnerLeft), MathF.Abs(filteredMeasures.BrowInnerRight)) / 0.8f, 0f, 1f);
+                    smileBrowIn = MathF.Max(smileGeom, browGeom);
+                    smileBrowOut = Math.Clamp(smileBrowIn * sensitivity, 0f, 1f);
+                }
             }
             else
             {

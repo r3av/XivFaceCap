@@ -8,7 +8,7 @@ namespace XivFaceCap.Core.Processing;
 /// <summary>
 /// C# port of Posegraph's geometric <c>face_rig.py</c> solver.
 /// Drives eyelids and jaw from learned animation extremes, drives lips/corners/brows/cheeks/nose
-/// from canonical landmark displacements (real MediaPipe 468 points or synthesized ARKit-52 offsets)
+/// from canonical landmark displacements (real GNM GLR-Small 729 points or GNM OpenXR-baked ARKit-52 offsets)
 /// with learned <c>tr_to_rot</c> coupling, and clamps every bone strictly to game-legal bounds.
 /// </summary>
 public sealed partial class FaceRigSolver
@@ -181,13 +181,26 @@ public sealed partial class FaceRigSolver
         HasRig = true;
     }
 
+    public float ComputeRawJawNormalized(FaceMeasurements measures)
+    {
+        if (!HasRig || _jaw.Length == 0 || _gameChinDropMeters <= 1e-5f)
+        {
+            return 0f;
+        }
+
+        float dropCm = MathF.Max(measures.JawOpen, JawPerLipGap * measures.LipsApart);
+        float rawJawNorm = (dropCm * _cmToMeters) / _gameChinDropMeters;
+        return float.IsFinite(rawJawNorm) ? Math.Clamp(rawJawNorm, 0f, 1f) : 0f;
+    }
+
     public IReadOnlyList<BoneDelta> SolveFromLandmarks(
         FaceMeasurements measures,
         ReadOnlySpan<Vector3> canonicalDisplacements,
         ReadOnlySpan<float> conditionedWeights,
         MacroSettings settings,
         float actorHeadScale,
-        bool isPersonallyCalibrated)
+        bool isPersonallyCalibrated,
+        float? smoothedJawNorm = null)
     {
         if (!HasRig)
         {
@@ -210,7 +223,8 @@ public sealed partial class FaceRigSolver
         float mouthGain = settings.EnableMouth ? strength * settings.MouthGain : 0f;
         float smileCornerGain = settings.EnableMouth ? strength * settings.MouthGain * settings.SmileBrowSensitivity : 0f;
 
-        // 1. Eyelids: extreme interpolation from max(geometric eye-open ratio, eyeBlink blendshape).
+        // 1. Eyelids: extreme interpolation from max(geometric eye-open ratio, eyeBlink blendshape)
+        // refined with Google GNM's eye-wink closure rule.
         if (eyesGain > 1e-5f)
         {
             float blinkL = conditionedWeights.Length == BlendShapeNames.Count ? conditionedWeights[(int)BlendShapeId.EyeBlinkLeft] : 0f;
@@ -221,13 +235,17 @@ public sealed partial class FaceRigSolver
             float clsCloseL = Math.Clamp((blinkL - BlinkLow) / (BlinkHigh - BlinkLow), 0f, 1f);
             float clsCloseR = Math.Clamp((blinkR - BlinkLow) / (BlinkHigh - BlinkLow), 0f, 1f);
 
+            float squintL = Math.Clamp(measures.LowerLidLeft / LowerLidFullCm, 0f, 1f);
+            float squintR = Math.Clamp(measures.LowerLidRight / LowerLidFullCm, 0f, 1f);
+
             // Conditioned blink weights already include EyeBlinkOffset; add offset to the geometric path without double-adding.
             float closeL = Math.Clamp(MathF.Max(geomCloseL + settings.EyeBlinkOffset, clsCloseL), 0f, 1f);
             float closeR = Math.Clamp(MathF.Max(geomCloseR + settings.EyeBlinkOffset, clsCloseR), 0f, 1f);
+            closeL = GnmEyeWinkPostprocessor.ApplyEyeCloseRule(closeL, squintL);
+            closeR = GnmEyeWinkPostprocessor.ApplyEyeCloseRule(closeR, squintR);
+
             float wideL = Math.Clamp((measures.EyeOpenLeft - 1f) / (EyeWideRatio - 1f), 0f, 1f);
             float wideR = Math.Clamp((measures.EyeOpenRight - 1f) / (EyeWideRatio - 1f), 0f, 1f);
-            float squintL = Math.Clamp(measures.LowerLidLeft / LowerLidFullCm, 0f, 1f);
-            float squintR = Math.Clamp(measures.LowerLidRight / LowerLidFullCm, 0f, 1f);
 
             AddExtreme(_closeL, closeL * eyesGain);
             AddExtreme(_closeR, closeR * eyesGain);
@@ -240,8 +258,9 @@ public sealed partial class FaceRigSolver
         // 2. Jaw: physically scaled extreme frame based on chin drop (or parted inner lips).
         if (jawGain > 1e-5f && _jaw.Length > 0 && _gameChinDropMeters > 1e-5f)
         {
-            float dropCm = MathF.Max(measures.JawOpen, JawPerLipGap * measures.LipsApart);
-            float rawJawNorm = Math.Clamp((dropCm * _cmToMeters) / _gameChinDropMeters, 0f, 1f);
+            float rawJawNorm = smoothedJawNorm.HasValue && float.IsFinite(smoothedJawNorm.Value)
+                ? Math.Clamp(smoothedJawNorm.Value, 0f, 1f)
+                : ComputeRawJawNormalized(measures);
             float thresholded = ApplyThresholdRemap(rawJawNorm, settings.MouthOpenThreshold);
             float jawWeight = Math.Clamp(thresholded * jawGain, 0f, 1f);
             AddExtreme(_jaw, jawWeight);

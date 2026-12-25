@@ -3,7 +3,7 @@ using System.Numerics;
 namespace XivFaceCap.Core.Processing;
 
 /// <summary>
-/// Anatomical measurements derived from canonical-space MediaPipe 468 face landmarks
+/// Anatomical measurements derived from canonical-space GNM 729 face landmarks
 /// relative to a neutral baseline (units in centimeters except dimensionless eye-open ratios).
 /// </summary>
 public readonly record struct FaceMeasurements(
@@ -42,28 +42,175 @@ public readonly record struct FaceMeasurements(
 }
 
 /// <summary>
-/// C# port of Posegraph's depth-free 2D-to-face-plane landmark alignment, geometric measurement,
-/// half-face occlusion completion, mirroring, and eye-visibility weighting.
+/// Weighted 2D-to-3D head pose estimation, depth-free 2D-to-face-plane landmark alignment,
+/// iris gaze estimation, geometric measurement, half-face occlusion completion, mirroring,
+/// and eye-visibility weighting for the GNM 729-point canonical face.
 /// </summary>
 public static class FaceGeometry
 {
     public const float DefaultFlatLimit = 0.35f;
     private const float HalfFaceXThresholdCm = 0.05f;
     private const float MinDenominator = 1e-6f;
+    private const double SigmaVarianceFloor = 0.0004;
+    private const double HuberDeltaPixels = 12.0;
+    private const double PnpRmsFallbackThreshold = 6.0;
+    private const float GazeDeadzoneDegrees = 2.0f;
+
+    /// <summary>
+    /// Estimates the 3D head orientation (canonical face -> camera, OpenGL convention) from
+    /// 2D GNM GLR landmarks using Huber-reweighted, sigma-weighted Levenberg-Marquardt PnP.
+    /// </summary>
+    public static bool EstimateHeadPose(
+        ReadOnlySpan<Vector2> landmarks2D,
+        ReadOnlySpan<float> sigmas,
+        float imageWidth,
+        float imageHeight,
+        Quaternion initialRotation,
+        out Quaternion headRotation)
+    {
+        headRotation = Quaternion.Identity;
+        if (landmarks2D.Length < CanonicalFaceData.VertexCount)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<Vector3> neutral = CanonicalFaceData.NeutralVertices;
+        ReadOnlySpan<(int LandmarkId, float Weight)> basis = CanonicalFaceData.ProcrustesBasis;
+        bool hasSigmas = sigmas.Length >= CanonicalFaceData.VertexCount;
+
+        Span<int> ids = stackalloc int[basis.Length];
+        Span<double> weights = stackalloc double[basis.Length];
+        double weightSum = 0.0;
+        double minX = double.MaxValue;
+        double maxX = double.MinValue;
+        double minY = double.MaxValue;
+        double maxY = double.MinValue;
+
+        for (int i = 0; i < basis.Length; i++)
+        {
+            (int id, float bw) = basis[i];
+            Vector2 p = landmarks2D[id];
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y))
+            {
+                return false;
+            }
+
+            double w = bw;
+            if (hasSigmas)
+            {
+                float s = sigmas[id];
+                if (!float.IsFinite(s) || s < 0f)
+                {
+                    return false;
+                }
+
+                w = bw / (((double)s * s) + SigmaVarianceFloor);
+            }
+
+            ids[i] = id;
+            weights[i] = w;
+            weightSum += w;
+
+            if (p.X < minX) minX = p.X;
+            if (p.X > maxX) maxX = p.X;
+            if (p.Y < minY) minY = p.Y;
+            if (p.Y > maxY) maxY = p.Y;
+        }
+
+        if (!double.IsFinite(weightSum) || weightSum <= 1e-12)
+        {
+            return false;
+        }
+
+        double mpx = 0.0;
+        double mpy = 0.0;
+        double mqx = 0.0;
+        double mqy = 0.0;
+        for (int i = 0; i < basis.Length; i++)
+        {
+            int id = ids[i];
+            double w = weights[i] / weightSum;
+            mpx += w * landmarks2D[id].X;
+            mpy += w * landmarks2D[id].Y;
+            mqx += w * neutral[id].X;
+            mqy += w * (-neutral[id].Y);
+        }
+
+        double spread2DSq = 0.0;
+        double spread3DSq = 0.0;
+        for (int i = 0; i < basis.Length; i++)
+        {
+            int id = ids[i];
+            double w = weights[i] / weightSum;
+            double dpx = landmarks2D[id].X - mpx;
+            double dpy = landmarks2D[id].Y - mpy;
+            double dqx = neutral[id].X - mqx;
+            double dqy = (-neutral[id].Y) - mqy;
+            spread2DSq += w * ((dpx * dpx) + (dpy * dpy));
+            spread3DSq += w * ((dqx * dqx) + (dqy * dqy));
+        }
+
+        double scale = Math.Sqrt(spread2DSq) / Math.Max(Math.Sqrt(spread3DSq), 1e-3);
+        if (!double.IsFinite(scale) || scale <= 1e-4)
+        {
+            return false;
+        }
+
+        double focal;
+        double cx;
+        double cy;
+        if (float.IsFinite(imageWidth) && imageWidth > 0f && float.IsFinite(imageHeight) && imageHeight > 0f)
+        {
+            focal = Math.Max(imageWidth, imageHeight);
+            cx = imageWidth * 0.5;
+            cy = imageHeight * 0.5;
+        }
+        else
+        {
+            double bboxMax = Math.Max(maxX - minX, maxY - minY);
+            focal = Math.Max(bboxMax * 2.5, 640.0);
+            cx = mpx;
+            cy = mpy;
+        }
+
+        bool hasNonIdentityInit = IsValidQuaternion(initialRotation, out Quaternion initNorm)
+            && ((initNorm.X * initNorm.X) + (initNorm.Y * initNorm.Y) + (initNorm.Z * initNorm.Z) > 1e-6f);
+
+        Quaternion startQ = hasNonIdentityInit ? initNorm : Quaternion.Identity;
+        if (!SolvePnpFromSeed(landmarks2D, neutral, ids, weights, weightSum, mpx, mpy, scale, focal, cx, cy, startQ, out Quaternion bestQ, out double bestRms))
+        {
+            return false;
+        }
+
+        if (hasNonIdentityInit && bestRms > PnpRmsFallbackThreshold)
+        {
+            if (SolvePnpFromSeed(landmarks2D, neutral, ids, weights, weightSum, mpx, mpy, scale, focal, cx, cy, Quaternion.Identity, out Quaternion altQ, out double altRms)
+                && altRms < bestRms)
+            {
+                bestQ = altQ;
+            }
+        }
+
+        headRotation = EnsurePositiveW(Quaternion.Normalize(bestQ));
+        return true;
+    }
 
     /// <summary>
     /// Aligns isotropic 2D image landmarks (Y downward, equal X/Y pixel scale) onto the canonical
-    /// neutral face plane without relying on noisy MediaPipe Z depth.
+    /// neutral face plane without relying on noisy depth. Optionally weights the Procrustes fit
+    /// by inverse landmark variance when per-point normalized sigmas are supplied.
     /// </summary>
-    /// <param name="landmarks2D">At least 468 image-space landmark points (pixel X right, pixel Y down).</param>
-    /// <param name="rawFaceRotation">Raw MediaPipe head rotation (standard face -> camera, OpenGL convention).</param>
-    /// <param name="alignedOut">Output span of length 468 receiving <c>neutral + facePlaneDisplacement</c> in cm.</param>
+    /// <param name="landmarks2D">At least 729 image-space landmark points (pixel X right, pixel Y down).</param>
+    /// <param name="rawFaceRotation">Head rotation (canonical face -> camera, OpenGL convention).</param>
+    /// <param name="alignedOut">Output span of length 729 receiving <c>neutral + facePlaneDisplacement</c> in cm.</param>
     /// <param name="flatLimit">Regularization limit preventing noise blow-up on steep side profiles.</param>
+    /// <param name="sigmas">Optional per-point normalized uncertainty sigmas.</param>
     public static bool Align2D(
         ReadOnlySpan<Vector2> landmarks2D,
         Quaternion rawFaceRotation,
         Span<Vector3> alignedOut,
-        float flatLimit = DefaultFlatLimit)
+        float flatLimit = DefaultFlatLimit,
+        ReadOnlySpan<float> sigmas = default)
     {
         if (landmarks2D.Length < CanonicalFaceData.VertexCount || alignedOut.Length < CanonicalFaceData.VertexCount)
         {
@@ -77,13 +224,10 @@ public static class FaceGeometry
 
         ReadOnlySpan<Vector3> neutral = CanonicalFaceData.NeutralVertices;
         ReadOnlySpan<(int LandmarkId, float Weight)> basis = CanonicalFaceData.ProcrustesBasis;
-        double invWeightSum = 1.0 / CanonicalFaceData.ProcrustesWeightSum;
+        bool hasSigmas = sigmas.Length >= CanonicalFaceData.VertexCount;
 
-        // Weighted centroids of projected neutral face (Y flipped down) and observed 2D landmarks.
-        double mqx = 0.0;
-        double mqy = 0.0;
-        double mpx = 0.0;
-        double mpy = 0.0;
+        Span<double> normWeights = stackalloc double[basis.Length];
+        double weightSum = 0.0;
         for (int i = 0; i < basis.Length; i++)
         {
             (int id, float weight) = basis[i];
@@ -93,8 +237,40 @@ public static class FaceGeometry
                 return false;
             }
 
+            double w = weight;
+            if (hasSigmas)
+            {
+                float s = sigmas[id];
+                if (!float.IsFinite(s) || s < 0f)
+                {
+                    return false;
+                }
+
+                w = weight / (((double)s * s) + SigmaVarianceFloor);
+            }
+
+            normWeights[i] = w;
+            weightSum += w;
+        }
+
+        if (!double.IsFinite(weightSum) || weightSum <= 1e-12)
+        {
+            return false;
+        }
+
+        double invWeightSum = 1.0 / weightSum;
+
+        // Weighted centroids of projected neutral face (Y flipped down) and observed 2D landmarks.
+        double mqx = 0.0;
+        double mqy = 0.0;
+        double mpx = 0.0;
+        double mpy = 0.0;
+        for (int i = 0; i < basis.Length; i++)
+        {
+            int id = basis[i].LandmarkId;
+            Vector2 p = landmarks2D[id];
             Vector3 q = Vector3.Transform(neutral[id], rot);
-            double w = weight * invWeightSum;
+            double w = normWeights[i] * invWeightSum;
             mqx += w * q.X;
             mqy += w * (-q.Y);
             mpx += w * p.X;
@@ -105,13 +281,13 @@ public static class FaceGeometry
         double denominator = 0.0;
         for (int i = 0; i < basis.Length; i++)
         {
-            (int id, float weight) = basis[i];
+            int id = basis[i].LandmarkId;
             Vector3 q = Vector3.Transform(neutral[id], rot);
             double dqx = q.X - mqx;
             double dqy = (-q.Y) - mqy;
             double dpx = landmarks2D[id].X - mpx;
             double dpy = landmarks2D[id].Y - mpy;
-            double w = weight * invWeightSum;
+            double w = normWeights[i] * invWeightSum;
             numerator += w * ((dqx * dpx) + (dqy * dpy));
             denominator += w * ((dqx * dqx) + (dqy * dqy));
         }
@@ -341,6 +517,516 @@ public static class FaceGeometry
     private static float VerticalGap(ReadOnlySpan<Vector3> pts, int upperIdx, int lowerIdx)
     {
         return pts[upperIdx].Y - pts[lowerIdx].Y;
+    }
+
+    /// <summary>
+    /// Computes visibility-, open-gate-, and sigma-weighted conjugate eye gaze from GNM iris ring
+    /// displacements relative to each eye's corner midpoint.
+    /// </summary>
+    public static Quaternion EstimateIrisGaze(
+        ReadOnlySpan<Vector3> aligned,
+        ReadOnlySpan<Vector3> referenceNeutral,
+        ReadOnlySpan<float> sigmas,
+        Quaternion rawFaceRotation,
+        float eyeOpenLeft,
+        float eyeOpenRight,
+        float limitDegrees = FaceRigSolver.DefaultGazeLimitDegrees)
+    {
+        if (aligned.Length < CanonicalFaceData.VertexCount || referenceNeutral.Length < CanonicalFaceData.VertexCount)
+        {
+            return Quaternion.Identity;
+        }
+
+        (float visL, float visR) = ComputeEyeVisibility(rawFaceRotation);
+        bool hasSigmas = sigmas.Length >= CanonicalFaceData.VertexCount;
+
+        float weightL = ComputeEyeGazeSample(
+            aligned, referenceNeutral, sigmas, hasSigmas,
+            CanonicalFaceData.LeftIrisIndices,
+            CanonicalFaceData.EyeLeftOuter, CanonicalFaceData.EyeLeftInner,
+            visL, eyeOpenLeft,
+            out float dxL, out float dyL);
+
+        float weightR = ComputeEyeGazeSample(
+            aligned, referenceNeutral, sigmas, hasSigmas,
+            CanonicalFaceData.RightIrisIndices,
+            CanonicalFaceData.EyeRightOuter, CanonicalFaceData.EyeRightInner,
+            visR, eyeOpenRight,
+            out float dxR, out float dyR);
+
+        float totalWeight = weightL + weightR;
+        if (totalWeight <= 1e-6f)
+        {
+            return Quaternion.Identity;
+        }
+
+        float dx = ((dxL * weightL) + (dxR * weightR)) / totalWeight;
+        float dy = ((dyL * weightL) + (dyR * weightR)) / totalWeight;
+
+        float radius = CanonicalFaceData.EyeballRadiusCm;
+        float yawDeg = MathF.Asin(Math.Clamp(dx / radius, -0.7f, 0.7f)) * (180f / MathF.PI);
+        float upDeg = MathF.Asin(Math.Clamp(dy / radius, -0.7f, 0.7f)) * (180f / MathF.PI);
+
+        float safeLimit = float.IsFinite(limitDegrees) && limitDegrees > 1.0f
+            ? limitDegrees
+            : FaceRigSolver.DefaultGazeLimitDegrees;
+        yawDeg = Math.Clamp(yawDeg, -safeLimit, safeLimit);
+        upDeg = Math.Clamp(upDeg, -safeLimit, safeLimit);
+
+        float mag = MathF.Sqrt((yawDeg * yawDeg) + (upDeg * upDeg));
+        if (!float.IsFinite(mag) || mag < GazeDeadzoneDegrees)
+        {
+            return Quaternion.Identity;
+        }
+
+        // Smooth deadzone exit so small eye movements don't jump at 2 degrees.
+        float scale = (mag - GazeDeadzoneDegrees) / mag;
+        const float degToRad = MathF.PI / 180f;
+        return Quaternion.Normalize(
+            Quaternion.CreateFromYawPitchRoll(yawDeg * scale * degToRad, -upDeg * scale * degToRad, 0f));
+    }
+
+    /// <summary>
+    /// Detects asymmetric landmark uncertainty (e.g. hand/hair/profile occlusion) from GLR sigmas
+    /// and returns a [0, 1] blend weight toward mirroring the cleaner side onto the occluded side.
+    /// </summary>
+    public static float ComputeSigmaOcclusionBlend(ReadOnlySpan<float> sigmas, out bool hideLeft)
+    {
+        hideLeft = false;
+        if (sigmas.Length < CanonicalFaceData.VertexCount)
+        {
+            return 0f;
+        }
+
+        float leftMean = MeanSigma(
+            sigmas,
+            CanonicalFaceData.EyeLeftUpper,
+            CanonicalFaceData.EyeLeftLower,
+            CanonicalFaceData.EyeLeftOuter,
+            CanonicalFaceData.CornerLeft,
+            CanonicalFaceData.BrowLeftMid);
+
+        float rightMean = MeanSigma(
+            sigmas,
+            CanonicalFaceData.EyeRightUpper,
+            CanonicalFaceData.EyeRightLower,
+            CanonicalFaceData.EyeRightOuter,
+            CanonicalFaceData.CornerRight,
+            CanonicalFaceData.BrowRightMid);
+
+        if (!float.IsFinite(leftMean) || !float.IsFinite(rightMean))
+        {
+            return 0f;
+        }
+
+        float noisier;
+        float cleaner;
+        if (leftMean >= rightMean)
+        {
+            hideLeft = true;
+            noisier = leftMean;
+            cleaner = MathF.Max(rightMean, 1e-4f);
+        }
+        else
+        {
+            hideLeft = false;
+            noisier = rightMean;
+            cleaner = MathF.Max(leftMean, 1e-4f);
+        }
+
+        if (noisier <= 0.025f)
+        {
+            return 0f;
+        }
+
+        float ratio = noisier / cleaner;
+        if (ratio <= 1.8f)
+        {
+            return 0f;
+        }
+
+        return Math.Clamp((ratio - 1.8f) / 1.2f, 0f, 1f);
+    }
+
+    private static float ComputeEyeGazeSample(
+        ReadOnlySpan<Vector3> aligned,
+        ReadOnlySpan<Vector3> referenceNeutral,
+        ReadOnlySpan<float> sigmas,
+        bool hasSigmas,
+        ReadOnlySpan<int> irisIndices,
+        int outerCornerIdx,
+        int innerCornerIdx,
+        float visibility,
+        float eyeOpen,
+        out float dx,
+        out float dy)
+    {
+        dx = 0f;
+        dy = 0f;
+        float openGate = Math.Clamp((eyeOpen - 0.25f) / 0.45f, 0f, 1f);
+        if (openGate <= 1e-4f || visibility <= 1e-4f)
+        {
+            return 0f;
+        }
+
+        double irisX = 0.0;
+        double irisY = 0.0;
+        double sigmaSum = 0.0;
+        for (int i = 0; i < irisIndices.Length; i++)
+        {
+            int idx = irisIndices[i];
+            Vector3 d = aligned[idx] - referenceNeutral[idx];
+            irisX += d.X;
+            irisY += d.Y;
+            if (hasSigmas)
+            {
+                sigmaSum += sigmas[idx];
+            }
+        }
+
+        double invCount = 1.0 / irisIndices.Length;
+        Vector3 dOuter = aligned[outerCornerIdx] - referenceNeutral[outerCornerIdx];
+        Vector3 dInner = aligned[innerCornerIdx] - referenceNeutral[innerCornerIdx];
+        float midX = 0.5f * (dOuter.X + dInner.X);
+        float midY = 0.5f * (dOuter.Y + dInner.Y);
+
+        dx = (float)(irisX * invCount) - midX;
+        dy = (float)(irisY * invCount) - midY;
+        if (!float.IsFinite(dx) || !float.IsFinite(dy))
+        {
+            dx = 0f;
+            dy = 0f;
+            return 0f;
+        }
+
+        double meanSigma = hasSigmas ? sigmaSum * invCount : 0.01;
+        double invSigmaSq = 1.0 / ((meanSigma * meanSigma) + SigmaVarianceFloor);
+        return (float)(visibility * openGate * invSigmaSq);
+    }
+
+    private static float MeanSigma(ReadOnlySpan<float> sigmas, int i0, int i1, int i2, int i3, int i4)
+    {
+        return 0.2f * (sigmas[i0] + sigmas[i1] + sigmas[i2] + sigmas[i3] + sigmas[i4]);
+    }
+
+    private static bool SolvePnpFromSeed(
+        ReadOnlySpan<Vector2> landmarks2D,
+        ReadOnlySpan<Vector3> neutral,
+        ReadOnlySpan<int> ids,
+        ReadOnlySpan<double> weights,
+        double weightSum,
+        double mpx,
+        double mpy,
+        double scale,
+        double focal,
+        double cx,
+        double cy,
+        Quaternion initialQ,
+        out Quaternion solvedQ,
+        out double rmsPixels)
+    {
+        solvedQ = initialQ;
+        rmsPixels = double.MaxValue;
+
+        double qx = initialQ.X;
+        double qy = initialQ.Y;
+        double qz = initialQ.Z;
+        double qw = initialQ.W;
+
+        double tz = Math.Max(focal / scale, 20.0);
+        double tx = (mpx - cx) * tz / focal;
+        double ty = (mpy - cy) * tz / focal;
+
+        double currentCost = EvaluatePnpCost(landmarks2D, neutral, ids, weights, focal, cx, cy, qx, qy, qz, qw, tx, ty, tz);
+        if (!double.IsFinite(currentCost) || currentCost >= 1e29)
+        {
+            return false;
+        }
+
+        double lambda = 1e-2;
+        Span<double> h = stackalloc double[36];
+        Span<double> g = stackalloc double[6];
+        Span<double> ju = stackalloc double[6];
+        Span<double> jv = stackalloc double[6];
+        Span<double> step = stackalloc double[6];
+
+        for (int iter = 0; iter < 15; iter++)
+        {
+            h.Clear();
+            g.Clear();
+
+            for (int i = 0; i < ids.Length; i++)
+            {
+                int id = ids[i];
+                Vector3 n = neutral[id];
+                RotateVector(qx, qy, qz, qw, n.X, n.Y, n.Z, out double rx, out double ry, out double rz);
+                double denom = tz - rz;
+                if (denom < 5.0)
+                {
+                    continue;
+                }
+
+                double invD = 1.0 / denom;
+                double x = rx + tx;
+                double y = -ry + ty;
+                double u = cx + (focal * x * invD);
+                double v = cy + (focal * y * invD);
+                double ru = u - landmarks2D[id].X;
+                double rv = v - landmarks2D[id].Y;
+
+                double fInv = focal * invD;
+                double fInv2 = fInv * invD;
+
+                ju[0] = fInv2 * (x * ry);
+                ju[1] = (fInv * rz) - (fInv2 * x * rx);
+                ju[2] = -fInv * ry;
+                ju[3] = fInv;
+                ju[4] = 0.0;
+                ju[5] = -fInv2 * x;
+
+                jv[0] = (fInv * rz) + (fInv2 * y * ry);
+                jv[1] = -fInv2 * y * rx;
+                jv[2] = -fInv * rx;
+                jv[3] = 0.0;
+                jv[4] = fInv;
+                jv[5] = -fInv2 * y;
+
+                double err = Math.Sqrt((ru * ru) + (rv * rv));
+                double huber = err <= HuberDeltaPixels ? 1.0 : (HuberDeltaPixels / err);
+                double wi = weights[i] * huber;
+
+                for (int r = 0; r < 6; r++)
+                {
+                    g[r] -= wi * ((ju[r] * ru) + (jv[r] * rv));
+                    int rowBase = r * 6;
+                    for (int c = r; c < 6; c++)
+                    {
+                        h[rowBase + c] += wi * ((ju[r] * ju[c]) + (jv[r] * jv[c]));
+                    }
+                }
+            }
+
+            for (int r = 0; r < 6; r++)
+            {
+                int rowBase = r * 6;
+                for (int c = 0; c < r; c++)
+                {
+                    h[rowBase + c] = h[(c * 6) + r];
+                }
+
+                double diag = h[rowBase + r];
+                h[rowBase + r] = diag + (lambda * Math.Max(diag, 1.0));
+            }
+
+            if (!SolveLinear6x6(h, g, step))
+            {
+                break;
+            }
+
+            double angSq = (step[0] * step[0]) + (step[1] * step[1]) + (step[2] * step[2]);
+            double ang = Math.Sqrt(angSq);
+            double dqx = 0.0;
+            double dqy = 0.0;
+            double dqz = 0.0;
+            double dqw = 1.0;
+            if (ang > 1e-10)
+            {
+                double s = Math.Sin(0.5 * ang) / ang;
+                dqx = step[0] * s;
+                dqy = step[1] * s;
+                dqz = step[2] * s;
+                dqw = Math.Cos(0.5 * ang);
+            }
+
+            // Left perturbation: nq = dq * q.
+            double nqx = (dqw * qx) + (dqx * qw) + (dqy * qz) - (dqz * qy);
+            double nqy = (dqw * qy) - (dqx * qz) + (dqy * qw) + (dqz * qx);
+            double nqz = (dqw * qz) + (dqx * qy) - (dqy * qx) + (dqz * qw);
+            double nqw = (dqw * qw) - (dqx * qx) - (dqy * qy) - (dqz * qz);
+            double qNorm = Math.Sqrt((nqx * nqx) + (nqy * nqy) + (nqz * nqz) + (nqw * nqw));
+            if (qNorm < 1e-12 || !double.IsFinite(qNorm))
+            {
+                break;
+            }
+
+            nqx /= qNorm;
+            nqy /= qNorm;
+            nqz /= qNorm;
+            nqw /= qNorm;
+            if (nqw < 0.0)
+            {
+                nqx = -nqx;
+                nqy = -nqy;
+                nqz = -nqz;
+                nqw = -nqw;
+            }
+
+            double ntx = tx + step[3];
+            double nty = ty + step[4];
+            double ntz = tz + step[5];
+
+            double nextCost = EvaluatePnpCost(landmarks2D, neutral, ids, weights, focal, cx, cy, nqx, nqy, nqz, nqw, ntx, nty, ntz);
+            if (nextCost < currentCost)
+            {
+                qx = nqx;
+                qy = nqy;
+                qz = nqz;
+                qw = nqw;
+                tx = ntx;
+                ty = nty;
+                tz = ntz;
+                currentCost = nextCost;
+                lambda = Math.Max(lambda * 0.3, 1e-6);
+                if (angSq < 1e-10)
+                {
+                    break;
+                }
+            }
+            else
+            {
+                lambda = Math.Min(lambda * 5.0, 1e6);
+            }
+        }
+
+        solvedQ = new Quaternion((float)qx, (float)qy, (float)qz, (float)qw);
+        rmsPixels = Math.Sqrt(currentCost / weightSum);
+        return double.IsFinite(rmsPixels);
+    }
+
+    private static double EvaluatePnpCost(
+        ReadOnlySpan<Vector2> landmarks2D,
+        ReadOnlySpan<Vector3> neutral,
+        ReadOnlySpan<int> ids,
+        ReadOnlySpan<double> weights,
+        double focal,
+        double cx,
+        double cy,
+        double qx,
+        double qy,
+        double qz,
+        double qw,
+        double tx,
+        double ty,
+        double tz)
+    {
+        double cost = 0.0;
+        for (int i = 0; i < ids.Length; i++)
+        {
+            int id = ids[i];
+            Vector3 n = neutral[id];
+            RotateVector(qx, qy, qz, qw, n.X, n.Y, n.Z, out double rx, out double ry, out double rz);
+            double denom = tz - rz;
+            if (denom < 5.0)
+            {
+                return 1e30;
+            }
+
+            double invD = 1.0 / denom;
+            double du = cx + (focal * (rx + tx) * invD) - landmarks2D[id].X;
+            double dv = cy + (focal * (-ry + ty) * invD) - landmarks2D[id].Y;
+            cost += weights[i] * ((du * du) + (dv * dv));
+        }
+
+        return cost;
+    }
+
+    private static void RotateVector(
+        double qx,
+        double qy,
+        double qz,
+        double qw,
+        double vx,
+        double vy,
+        double vz,
+        out double rx,
+        out double ry,
+        out double rz)
+    {
+        double tx = 2.0 * ((qy * vz) - (qz * vy));
+        double ty = 2.0 * ((qz * vx) - (qx * vz));
+        double tz = 2.0 * ((qx * vy) - (qy * vx));
+        rx = vx + (qw * tx) + ((qy * tz) - (qz * ty));
+        ry = vy + (qw * ty) + ((qz * tx) - (qx * tz));
+        rz = vz + (qw * tz) + ((qx * ty) - (qy * tx));
+    }
+
+    private static bool SolveLinear6x6(ReadOnlySpan<double> a, ReadOnlySpan<double> b, Span<double> x)
+    {
+        Span<double> m = stackalloc double[6 * 7];
+        for (int r = 0; r < 6; r++)
+        {
+            for (int c = 0; c < 6; c++)
+            {
+                m[(r * 7) + c] = a[(r * 6) + c];
+            }
+
+            m[(r * 7) + 6] = b[r];
+        }
+
+        for (int col = 0; col < 6; col++)
+        {
+            int pivot = col;
+            double maxVal = Math.Abs(m[(col * 7) + col]);
+            for (int r = col + 1; r < 6; r++)
+            {
+                double v = Math.Abs(m[(r * 7) + col]);
+                if (v > maxVal)
+                {
+                    maxVal = v;
+                    pivot = r;
+                }
+            }
+
+            if (maxVal < 1e-15 || !double.IsFinite(maxVal))
+            {
+                return false;
+            }
+
+            if (pivot != col)
+            {
+                for (int j = col; j < 7; j++)
+                {
+                    (m[(col * 7) + j], m[(pivot * 7) + j]) = (m[(pivot * 7) + j], m[(col * 7) + j]);
+                }
+            }
+
+            double invPivot = 1.0 / m[(col * 7) + col];
+            for (int j = col; j < 7; j++)
+            {
+                m[(col * 7) + j] *= invPivot;
+            }
+
+            for (int r = 0; r < 6; r++)
+            {
+                if (r == col)
+                {
+                    continue;
+                }
+
+                double factor = m[(r * 7) + col];
+                for (int j = col; j < 7; j++)
+                {
+                    m[(r * 7) + j] -= factor * m[(col * 7) + j];
+                }
+            }
+        }
+
+        for (int i = 0; i < 6; i++)
+        {
+            if (!double.IsFinite(m[(i * 7) + 6]))
+            {
+                return false;
+            }
+
+            x[i] = m[(i * 7) + 6];
+        }
+
+        return true;
+    }
+
+    private static Quaternion EnsurePositiveW(Quaternion q)
+    {
+        return q.W < 0f ? new Quaternion(-q.X, -q.Y, -q.Z, -q.W) : q;
     }
 
     private static bool IsValidQuaternion(Quaternion q, out Quaternion normalized)

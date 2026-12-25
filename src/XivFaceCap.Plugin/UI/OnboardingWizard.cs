@@ -15,12 +15,11 @@ namespace XivFaceCap.Plugin.UI;
 /// </summary>
 public sealed class OnboardingWizard
 {
-    private const int PhoneIpMaxLength = 64;
     private const int MinPort = 1;
     private const int MaxPort = 65535;
     private const int StepCount = 3;
 
-    private static readonly string[] StepLabels = ["1. Pick Source", "2. Teach Face", "3. Calibrate"];
+    private static readonly string[] StepLabels = ["1. Connect Webcam", "2. Teach Face", "3. Calibrate"];
 
     private readonly Configuration _configuration;
     private readonly GposeActorService _gposeActorService;
@@ -33,7 +32,6 @@ public sealed class OnboardingWizard
     private bool _calibrationStarted;
     private string _connectionNotice = string.Empty;
     private string _connectionError = string.Empty;
-    private string _copyNotice = string.Empty;
     private string _profileNotice = string.Empty;
     private string _profileError = string.Empty;
     private RigPoseProfile? _lastAutoExportedProfile;
@@ -66,7 +64,6 @@ public sealed class OnboardingWizard
         _calibrationStarted = false;
         Volatile.Write(ref _connectionNotice, string.Empty);
         Volatile.Write(ref _connectionError, string.Empty);
-        _copyNotice = string.Empty;
         _profileNotice = string.Empty;
         _profileError = string.Empty;
         // Avoid re-exporting a profile generated prior to entering the wizard.
@@ -87,7 +84,7 @@ public sealed class OnboardingWizard
         switch (_step)
         {
             case 0:
-                DrawPickSourceStep();
+                DrawConnectWebcamStep();
                 break;
             case 1:
                 DrawProfileStep();
@@ -132,86 +129,20 @@ public sealed class OnboardingWizard
         }
     }
 
-    private void DrawPickSourceStep()
+    private void DrawConnectWebcamStep()
     {
-        ImGui.TextUnformatted("Choose how you want to send facial tracking data:");
+        ImGui.TextUnformatted("Local Webcam Tracking (Google GNM GLR-Small)");
+        ImGui.Spacing();
+        ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
+        ImGui.TextWrapped(
+            "XivFaceCap tracks 729 facial landmarks and per-point confidence locally in your browser using Google GNM GLR-Small (WebGPU with WASM CPU fallback). " +
+            "Everything stays on 127.0.0.1 loopback and the camera preview defaults to OFF for privacy.");
+        ImGui.PopStyleColor();
         ImGui.Spacing();
 
-        MainWindow.DrawSourceRadioSelector(_configuration, () =>
+        if (ImGui.Button("Open Webcam Tracker in Browser###wizLaunchWebcam", Vector2.Zero))
         {
-            Volatile.Write(ref _connectionNotice, string.Empty);
-            Volatile.Write(ref _connectionError, string.Empty);
-            _callbacks.SaveConfiguration();
-        });
-
-        ImGui.Spacing();
-
-        if (_configuration.ActiveSource == TrackingSourceKind.VTubeStudioIos)
-        {
-            string phoneIp = _configuration.PhoneIpAddress;
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted("iPhone IP Address:");
-            ImGui.SameLine(176f);
-            ImGui.SetNextItemWidth(190f);
-            if (ImGui.InputText("##wizPhoneIp", ref phoneIp, PhoneIpMaxLength))
-            {
-                _configuration.PhoneIpAddress = phoneIp;
-            }
-
-            if (ImGui.IsItemDeactivatedAfterEdit())
-            {
-                _callbacks.SaveConfiguration();
-            }
-        }
-        else if (_configuration.ActiveSource == TrackingSourceKind.VTubeStudioDesktop)
-        {
-            string host = _configuration.VTubeStudioDesktopHost;
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted("VTS Desktop Host:");
-            ImGui.SameLine(176f);
-            ImGui.SetNextItemWidth(190f);
-            if (ImGui.InputText("##wizVtsHost", ref host, PhoneIpMaxLength))
-            {
-                _configuration.VTubeStudioDesktopHost = host;
-            }
-
-            if (ImGui.IsItemDeactivatedAfterEdit())
-            {
-                _callbacks.SaveConfiguration();
-            }
-        }
-
-        DrawActiveSourcePortInput();
-
-        ImGui.Spacing();
-        bool isRestarting = Volatile.Read(ref _isRestarting);
-        ImGui.BeginDisabled(isRestarting);
-        if (ImGui.Button(isRestarting ? "Starting…###wizApplyBtn" : "Apply & Start###wizApplyBtn", Vector2.Zero))
-        {
-            TriggerRestartSource();
-        }
-
-        ImGui.EndDisabled();
-
-        if (_configuration.ActiveSource == TrackingSourceKind.BrowserWebcam)
-        {
-            ImGui.SameLine();
-            if (ImGui.Button("Launch Webcam Tracker", Vector2.Zero))
-            {
-                _callbacks.OpenWebTrackerInBrowser();
-            }
-        }
-
-        string notice = Volatile.Read(ref _connectionNotice);
-        if (!string.IsNullOrEmpty(notice))
-        {
-            UiHelpers.ColoredText(StatusColors.Connected, notice);
-        }
-
-        string error = Volatile.Read(ref _connectionError);
-        if (!string.IsNullOrEmpty(error))
-        {
-            UiHelpers.ColoredText(StatusColors.Error, error);
+            _callbacks.OpenWebTrackerInBrowser();
         }
 
         ImGui.Spacing();
@@ -224,32 +155,39 @@ public sealed class OnboardingWizard
         }
 
         int activePort = MainWindow.GetActivePort(_configuration);
-        string hint = _networkDiagnostics.GetConnectionHint(_configuration.ActiveSource, status, activePort);
+        string hint = _networkDiagnostics.GetConnectionHint(TrackingSourceKind.BrowserWebcam, status, activePort);
+        ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
         ImGui.TextWrapped(hint);
         ImGui.PopStyleColor();
 
         ImGui.Spacing();
-        MainWindow.DrawLocalIpv4Table(_networkDiagnostics, "##wizIpv4Table", ref _copyNotice);
-    }
-
-    private void DrawActiveSourcePortInput()
-    {
-        switch (_configuration.ActiveSource)
+        if (ImGui.TreeNode("Advanced (Local Port)"))
         {
-            case TrackingSourceKind.VTubeStudioIos:
-                DrawPortRow("iPhone VTS Port:", "##wizVtsIosPhonePort", _configuration.VTubeStudioIosPhonePort, value => _configuration.VTubeStudioIosPhonePort = value);
-                DrawPortRow("PC Listen UDP Port:", "##wizVtsIosListenPort", _configuration.VTubeStudioIosListenPort, value => _configuration.VTubeStudioIosListenPort = value);
-                break;
-            case TrackingSourceKind.VTubeStudioDesktop:
-                DrawPortRow("VTS API Port:", "##wizVtsDesktopPort", _configuration.VTubeStudioDesktopPort, value => _configuration.VTubeStudioDesktopPort = value);
-                break;
-            case TrackingSourceKind.BrowserWebcam:
-                DrawPortRow("Web Tracker Port:", "##wizWebPort", _configuration.WebTrackerPort, value => _configuration.WebTrackerPort = value);
-                break;
-            case TrackingSourceKind.VmcOsc:
-                DrawPortRow("VMC OSC UDP Port:", "##wizVmcPort", _configuration.VmcOscPort, value => _configuration.VmcOscPort = value);
-                break;
+            DrawPortRow("Local Tracker Port:", "##wizWebPort", _configuration.WebTrackerPort, value => _configuration.WebTrackerPort = value);
+
+            bool isRestarting = Volatile.Read(ref _isRestarting);
+            ImGui.BeginDisabled(isRestarting);
+            if (ImGui.Button(isRestarting ? "Restarting…###wizApplyBtn" : "Apply & Restart Server###wizApplyBtn", Vector2.Zero))
+            {
+                TriggerRestartSource();
+            }
+
+            ImGui.EndDisabled();
+
+            string notice = Volatile.Read(ref _connectionNotice);
+            if (!string.IsNullOrEmpty(notice))
+            {
+                UiHelpers.ColoredText(StatusColors.Connected, notice);
+            }
+
+            string error = Volatile.Read(ref _connectionError);
+            if (!string.IsNullOrEmpty(error))
+            {
+                UiHelpers.ColoredText(StatusColors.Error, error);
+            }
+
+            ImGui.TreePop();
         }
     }
 

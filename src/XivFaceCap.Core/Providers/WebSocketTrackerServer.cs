@@ -215,12 +215,16 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
             }
 
             bool hasValidVersion = false;
+            bool hasExplicitHead = false;
             long timestampUtcTicks = fallbackTimestampUtcTicks;
             float[] weights = new float[BlendShapeNames.Count];
             Quaternion headRotation = Quaternion.Identity;
             Quaternion leftEyeRotation = Quaternion.Identity;
             Quaternion rightEyeRotation = Quaternion.Identity;
             Vector2[]? landmarks2D = null;
+            float[]? landmarkSigmas = null;
+            float imageWidth = 0f;
+            float imageHeight = 0f;
 
             while (reader.Read())
             {
@@ -278,6 +282,8 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
                     {
                         return false;
                     }
+
+                    hasExplicitHead = true;
                 }
                 else if (reader.ValueTextEquals("eyeL"u8))
                 {
@@ -296,6 +302,20 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
                 else if (reader.ValueTextEquals("lm"u8))
                 {
                     if (!TryReadLandmarks2DArray(ref reader, out landmarks2D))
+                    {
+                        return false;
+                    }
+                }
+                else if (reader.ValueTextEquals("sig"u8))
+                {
+                    if (!TryReadLandmarkSigmasArray(ref reader, out landmarkSigmas))
+                    {
+                        return false;
+                    }
+                }
+                else if (reader.ValueTextEquals("img"u8))
+                {
+                    if (!TryReadImageSizeArray(ref reader, out imageWidth, out imageHeight))
                     {
                         return false;
                     }
@@ -323,7 +343,11 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
                 rightEyeRotation,
                 timestampUtcTicks,
                 TrackingSourceKind.BrowserWebcam,
-                landmarks2D is not null ? landmarks2D.AsMemory() : default);
+                landmarks2D is not null ? landmarks2D.AsMemory() : default,
+                landmarkSigmas is not null ? landmarkSigmas.AsMemory() : default,
+                imageWidth,
+                imageHeight,
+                hasExplicitHead);
             return true;
         }
         catch (JsonException)
@@ -424,8 +448,8 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
             return false;
         }
 
-        const int maxPoints = 478;
-        const int maxFloats = maxPoints * 2;
+        int maxPoints = XivFaceCap.Core.Processing.CanonicalFaceData.VertexCount;
+        int maxFloats = maxPoints * 2;
         var coords = new float[maxFloats];
         int floatCount = 0;
         bool valid = true;
@@ -435,7 +459,7 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
             if (reader.TokenType == JsonTokenType.EndArray)
             {
                 int pointCount = floatCount / 2;
-                if (valid && pointCount >= XivFaceCap.Core.Processing.CanonicalFaceData.VertexCount && (floatCount % 2) == 0)
+                if (valid && pointCount >= maxPoints && (floatCount % 2) == 0)
                 {
                     var result = new Vector2[pointCount];
                     for (int i = 0; i < pointCount; i++)
@@ -470,6 +494,110 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
         }
 
         return false;
+    }
+
+    private static bool TryReadLandmarkSigmasArray(ref Utf8JsonReader reader, out float[]? sigmas)
+    {
+        sigmas = null;
+        if (!reader.Read())
+        {
+            return false;
+        }
+
+        if (reader.TokenType == JsonTokenType.Null)
+        {
+            return true;
+        }
+
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            return false;
+        }
+
+        int expectedCount = XivFaceCap.Core.Processing.CanonicalFaceData.VertexCount;
+        var values = new float[expectedCount];
+        int count = 0;
+        bool valid = true;
+
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndArray)
+            {
+                if (valid && count == expectedCount)
+                {
+                    sigmas = values;
+                }
+
+                return true;
+            }
+
+            if (reader.TokenType != JsonTokenType.Number || !reader.TryGetDouble(out double rawDouble))
+            {
+                return false;
+            }
+
+            if (count >= expectedCount)
+            {
+                valid = false;
+                continue;
+            }
+
+            float sigma = (float)rawDouble;
+            if (!float.IsFinite(sigma) || sigma < 0f)
+            {
+                valid = false;
+            }
+
+            values[count++] = sigma;
+        }
+
+        return false;
+    }
+
+    private static bool TryReadImageSizeArray(ref Utf8JsonReader reader, out float width, out float height)
+    {
+        width = 0f;
+        height = 0f;
+        if (!reader.Read())
+        {
+            return false;
+        }
+
+        if (reader.TokenType == JsonTokenType.Null)
+        {
+            return true;
+        }
+
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            return false;
+        }
+
+        Span<float> dims = stackalloc float[2];
+        for (int i = 0; i < 2; i++)
+        {
+            if (!reader.Read() || reader.TokenType != JsonTokenType.Number || !reader.TryGetDouble(out double rawDouble))
+            {
+                return false;
+            }
+
+            float v = (float)rawDouble;
+            if (!float.IsFinite(v) || v <= 0f)
+            {
+                return false;
+            }
+
+            dims[i] = v;
+        }
+
+        if (!reader.Read() || reader.TokenType != JsonTokenType.EndArray)
+        {
+            return false;
+        }
+
+        width = dims[0];
+        height = dims[1];
+        return true;
     }
 
     private async Task StopInternalAsync()

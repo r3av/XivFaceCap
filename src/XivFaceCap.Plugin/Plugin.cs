@@ -149,6 +149,19 @@ public sealed class Plugin : IAsyncDalamudPlugin
             configDirty = true;
         }
 
+        if (Configuration.Version < 5)
+        {
+            Configuration.ActiveSource = TrackingSourceKind.BrowserWebcam;
+            if (Configuration.WebTrackerPort is < 1 or > 65535)
+            {
+                Configuration.WebTrackerPort = WebSocketTrackerServer.DefaultPort;
+            }
+
+            Configuration.Version = 5;
+            configDirty = true;
+        }
+
+        Configuration.ActiveSource = TrackingSourceKind.BrowserWebcam;
         Configuration.MacroSettings = BuildSyncedMacroSettings();
         if (configDirty)
         {
@@ -210,7 +223,6 @@ public sealed class Plugin : IAsyncDalamudPlugin
             IsPoseLocked: () => _poseHookService?.IsPoseLocked ?? false,
             IsGposeLookAtCameraActive: () => _poseHookService?.IsGposeLookAtCameraActive ?? false,
             IsActiveProfileLegacyDirty: () => Volatile.Read(ref _activeProfileNeedsRescan),
-            ClearVTubeStudioAuthToken: ClearVTubeStudioAuthToken,
             GetActiveHookStage: () => _poseHookService?.ActiveHookStage ?? "Unavailable",
             GetLastAppliedBoneCount: () => _poseHookService?.LastAppliedBoneCount ?? 0,
             GetBrioConflict: GetBrioConflict,
@@ -546,19 +558,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
             await StopAndDisposeSourceAsync().ConfigureAwait(false);
 
-            IFaceTrackingSource? newSource = CreateTrackingSource(Configuration, _webTrackerDirectory, OnVTubeStudioAuthTokenIssued);
+            IFaceTrackingSource newSource = CreateTrackingSource(Configuration, _webTrackerDirectory);
             Volatile.Write(ref _activeSource, newSource);
 
-            if (newSource is not null)
+            try
             {
-                try
-                {
-                    await newSource.StartAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    Log.Error(ex, "Failed to start tracking source {SourceKind}.", newSource.SourceKind);
-                }
+                await newSource.StartAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Log.Error(ex, "Failed to start tracking source {SourceKind}.", newSource.SourceKind);
             }
         }
         finally
@@ -739,32 +748,6 @@ public sealed class Plugin : IAsyncDalamudPlugin
         SaveConfiguration();
     }
 
-    private void ClearVTubeStudioAuthToken()
-    {
-        Configuration.VTubeStudioAuthToken = string.Empty;
-        SaveConfiguration();
-    }
-
-    private void OnVTubeStudioAuthTokenIssued(string token)
-    {
-        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(token))
-        {
-            return;
-        }
-
-        _ = Framework.RunOnFrameworkThread(() =>
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-            {
-                return;
-            }
-
-            Configuration.VTubeStudioAuthToken = token;
-            SaveConfiguration();
-            Log.Information("Saved VTube Studio Desktop API authentication token.");
-        });
-    }
-
     private void OpenProfilesFolder()
     {
         try
@@ -805,30 +788,11 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
     }
 
-    private static IFaceTrackingSource? CreateTrackingSource(
+    private static IFaceTrackingSource CreateTrackingSource(
         Configuration configuration,
-        string webTrackerDir,
-        Action<string> onVtsTokenIssued)
+        string webTrackerDir)
     {
-        return configuration.ActiveSource switch
-        {
-            TrackingSourceKind.VTubeStudioIos => new VTubeStudioIosProvider(
-                configuration.PhoneIpAddress,
-                configuration.VTubeStudioIosListenPort,
-                configuration.VTubeStudioIosPhonePort),
-            TrackingSourceKind.VTubeStudioDesktop => new VTubeStudioDesktopProvider(
-                configuration.VTubeStudioDesktopHost,
-                configuration.VTubeStudioDesktopPort,
-                configuration.VTubeStudioAuthToken,
-                onVtsTokenIssued),
-            TrackingSourceKind.BrowserWebcam => new WebSocketTrackerServer(configuration.WebTrackerPort, webTrackerDir),
-            TrackingSourceKind.IFacialMocap => new VTubeStudioIosProvider(
-                configuration.PhoneIpAddress,
-                configuration.VTubeStudioIosListenPort,
-                configuration.VTubeStudioIosPhonePort),
-            TrackingSourceKind.VmcOsc => new VmcOscProvider(configuration.VmcOscPort),
-            _ => null,
-        };
+        return new WebSocketTrackerServer(configuration.WebTrackerPort, webTrackerDir);
     }
 
     private void EnsureTemplateProfileCopied(string assemblyDir, string profilesDir)

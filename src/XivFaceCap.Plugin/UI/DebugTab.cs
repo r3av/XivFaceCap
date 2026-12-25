@@ -351,14 +351,51 @@ public sealed class DebugTab
             if (activeProfile.HasFaceRig && activeProfile.FaceRig is { } rig)
             {
                 FaceTrackingFrame latest = _getLatestFrame();
-                string solverMode = latest.HasLandmarks
-                    ? "Webcam Landmarks (468 pts)"
-                    : "ARKit-52 Rig Mode";
+                XivFaceCap.Core.Processing.TrackingPipelineResult? pipe = _getLatestPipelineResult?.Invoke();
+                string solverMode;
+                if (latest.HasLandmarks)
+                {
+                    if (latest.HasLandmarkSigmas)
+                    {
+                        float sum = 0f;
+                        ReadOnlySpan<float> sigs = latest.LandmarkSigmas;
+                        for (int i = 0; i < sigs.Length; i++)
+                        {
+                            sum += sigs[i];
+                        }
+
+                        float meanSigma = sigs.Length > 0 ? sum / sigs.Length : 0f;
+                        solverMode = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"GNM GLR-Small Landmarks ({latest.Landmarks2D.Length} pts, mean σ={meanSigma:0.0000})");
+                    }
+                    else
+                    {
+                        solverMode = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"GNM GLR-Small Landmarks ({latest.Landmarks2D.Length} pts)");
+                    }
+                }
+                else
+                {
+                    solverMode = "Waiting for GLR-Small Landmarks (ARKit fallback ready)";
+                }
+
                 ImGui.TextUnformatted(
                     string.Create(
                         CultureInfo.InvariantCulture,
                         $"Active Profile: {activeProfile.Id} [Posegraph Rig: {rig.Bones.Count} bones, {rig.Extremes.Count}/7 extremes, {rig.AnimationsSampled} anims, {rig.FramesSampled} frames]"));
                 UiHelpers.ColoredText(StatusColors.Connected, $"Solver Mode: {solverMode}");
+                if (pipe is not null)
+                {
+                    (float pitch, float yaw, float roll) = XivFaceCap.Core.Processing.TrackingPipeline.ExtractPitchYawRollDegrees(
+                        pipe.ConditionedFrame.HeadRotation);
+                    UiHelpers.ColoredText(
+                        StatusColors.Muted,
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"Head Pose (conditioned): P={pitch:+0.0;-0.0;0.0}° Y={yaw:+0.0;-0.0;0.0}° R={roll:+0.0;-0.0;0.0}°"));
+                }
             }
             else
             {

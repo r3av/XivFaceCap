@@ -296,7 +296,7 @@ public sealed class FaceSignalFilter
 
 /// <summary>
 /// Applies adaptive One Euro smoothing to Posegraph geometric measurements and only the
-/// subset of canonical 468 landmarks used by follow bones, measurement, and mirroring.
+/// subset of canonical 729 landmarks used by follow bones, measurement, iris gaze, and mirroring.
 /// </summary>
 public sealed class LandmarkDisplacementFilter
 {

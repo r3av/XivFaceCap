@@ -46,7 +46,6 @@ public sealed record MainWindowCallbacks(
     Func<bool> IsPoseLocked,
     Func<bool> IsGposeLookAtCameraActive,
     Func<bool> IsActiveProfileLegacyDirty,
-    Action ClearVTubeStudioAuthToken,
     Func<string> GetActiveHookStage,
     Func<int> GetLastAppliedBoneCount,
     Func<ResolvedGposeActor?, (bool HasConflict, string Message)> GetBrioConflict,
@@ -61,7 +60,6 @@ public sealed record MainWindowCallbacks(
 /// </summary>
 public sealed class MainWindow : Window
 {
-    private const int PhoneIpMaxLength = 64;
     private const int MinPort = 1;
     private const int MaxPort = 65535;
     private const float IndicatorRadius = 5.5f;
@@ -111,13 +109,6 @@ public sealed class MainWindow : Window
     private static readonly string HotkeyItemsString = BuildHotkeyItems();
 
     private static readonly ImGuiTableFlags MacroTableFlags =
-        ImGuiTableFlags.NoSavedSettings |
-        ImGuiTableFlags.SizingStretchProp;
-
-    private static readonly ImGuiTableFlags AddressTableFlags =
-        ImGuiTableFlags.RowBg |
-        ImGuiTableFlags.Borders |
-        ImGuiTableFlags.BordersInnerV |
         ImGuiTableFlags.NoSavedSettings |
         ImGuiTableFlags.SizingStretchProp;
 
@@ -197,9 +188,9 @@ public sealed class MainWindow : Window
                 ImGui.EndTabItem();
             }
 
-            if (ImGui.BeginTabItem("Connection", ImGuiTabItemFlags.None))
+            if (ImGui.BeginTabItem("Webcam", ImGuiTabItemFlags.None))
             {
-                DrawConnectionTab(status);
+                DrawWebcamTab(status);
                 ImGui.EndTabItem();
             }
 
@@ -228,141 +219,12 @@ public sealed class MainWindow : Window
 
     internal static int GetActivePort(Configuration configuration)
     {
-        return configuration.ActiveSource switch
-        {
-            TrackingSourceKind.VTubeStudioIos => configuration.VTubeStudioIosListenPort,
-            TrackingSourceKind.VTubeStudioDesktop => configuration.VTubeStudioDesktopPort,
-            TrackingSourceKind.IFacialMocap => configuration.IFacialMocapPort,
-            TrackingSourceKind.VmcOsc => configuration.VmcOscPort,
-            TrackingSourceKind.BrowserWebcam => configuration.WebTrackerPort,
-            _ => configuration.WebTrackerPort,
-        };
-    }
-
-    internal static void DrawLocalIpv4Table(
-        NetworkDiagnostics networkDiagnostics,
-        string tableId,
-        ref string copyNotice)
-    {
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted("Local PC IPv4 Addresses:");
-        ImGui.SameLine();
-        if (ImGui.SmallButton($"Refresh##{tableId}_refresh"))
-        {
-            networkDiagnostics.Refresh();
-            copyNotice = string.Empty;
-        }
-
-        if (!string.IsNullOrEmpty(copyNotice))
-        {
-            ImGui.SameLine();
-            UiHelpers.ColoredText(StatusColors.Connected, copyNotice);
-        }
-
-        IReadOnlyList<LocalNetworkAddress> addresses = networkDiagnostics.GetLocalIpv4Addresses();
-        if (addresses.Count == 0)
-        {
-            UiHelpers.ColoredText(StatusColors.Muted, "No active IPv4 network interfaces detected.");
-            return;
-        }
-
-        if (ImGui.BeginTable(tableId, 4, AddressTableFlags, Vector2.Zero, 0f))
-        {
-            ImGui.TableSetupColumn("Interface", ImGuiTableColumnFlags.WidthStretch, 1.4f, 0u);
-            ImGui.TableSetupColumn("IPv4 Address", ImGuiTableColumnFlags.WidthStretch, 1.1f, 0u);
-            ImGui.TableSetupColumn("Type", ImGuiTableColumnFlags.WidthFixed, 68f, 0u);
-            ImGui.TableSetupColumn("##CopyAction", ImGuiTableColumnFlags.WidthFixed, 56f, 0u);
-            ImGui.TableHeadersRow();
-
-            for (int i = 0; i < addresses.Count; i++)
-            {
-                LocalNetworkAddress entry = addresses[i];
-                ImGui.TableNextRow();
-
-                ImGui.TableNextColumn();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted(entry.InterfaceName);
-
-                ImGui.TableNextColumn();
-                ImGui.TextUnformatted(entry.IpAddress);
-
-                ImGui.TableNextColumn();
-                UiHelpers.ColoredText(
-                    entry.IsLoopback ? StatusColors.Muted : StatusColors.Info,
-                    entry.IsLoopback ? "Loopback" : "LAN");
-
-                ImGui.TableNextColumn();
-                ImGui.PushID($"{tableId}_row_{i}");
-                if (ImGui.SmallButton("Copy"))
-                {
-                    try
-                    {
-                        ImGui.SetClipboardText(entry.IpAddress);
-                        copyNotice = $"Copied {entry.IpAddress}";
-                    }
-                    catch (Exception ex)
-                    {
-                        copyNotice = $"Copy failed: {ex.Message}";
-                    }
-                }
-
-                ImGui.PopID();
-            }
-
-            ImGui.EndTable();
-        }
-    }
-
-    internal static void DrawSourceRadioSelector(Configuration configuration, Action onSourceChanged)
-    {
-        if (ImGui.BeginTable("##sourceSelectorGrid", 2, ImGuiTableFlags.NoSavedSettings | ImGuiTableFlags.SizingStretchSame, Vector2.Zero, 0f))
-        {
-            ImGui.TableNextRow();
-            ImGui.TableNextColumn();
-            if (ImGui.RadioButton("VTube Studio (iOS)", configuration.ActiveSource == TrackingSourceKind.VTubeStudioIos))
-            {
-                configuration.ActiveSource = TrackingSourceKind.VTubeStudioIos;
-                onSourceChanged();
-            }
-
-            ImGui.TableNextColumn();
-            if (ImGui.RadioButton("VTube Studio (Desktop)", configuration.ActiveSource == TrackingSourceKind.VTubeStudioDesktop))
-            {
-                configuration.ActiveSource = TrackingSourceKind.VTubeStudioDesktop;
-                onSourceChanged();
-            }
-
-            ImGui.TableNextRow();
-            ImGui.TableNextColumn();
-            if (ImGui.RadioButton("Browser Webcam", configuration.ActiveSource == TrackingSourceKind.BrowserWebcam))
-            {
-                configuration.ActiveSource = TrackingSourceKind.BrowserWebcam;
-                onSourceChanged();
-            }
-
-            ImGui.TableNextColumn();
-            if (ImGui.RadioButton("VMC OSC", configuration.ActiveSource == TrackingSourceKind.VmcOsc))
-            {
-                configuration.ActiveSource = TrackingSourceKind.VmcOsc;
-                onSourceChanged();
-            }
-
-            ImGui.EndTable();
-        }
+        return Math.Clamp(configuration.WebTrackerPort, MinPort, MaxPort);
     }
 
     internal static void ClampActiveSourceInputs(Configuration configuration)
     {
-        configuration.VTubeStudioIosPhonePort = Math.Clamp(configuration.VTubeStudioIosPhonePort, MinPort, MaxPort);
-        configuration.VTubeStudioIosListenPort = Math.Clamp(configuration.VTubeStudioIosListenPort, MinPort, MaxPort);
-        configuration.VTubeStudioDesktopPort = Math.Clamp(configuration.VTubeStudioDesktopPort, MinPort, MaxPort);
-        configuration.VTubeStudioDesktopHost = string.IsNullOrWhiteSpace(configuration.VTubeStudioDesktopHost)
-            ? VTubeStudioDesktopProvider.DefaultHost
-            : configuration.VTubeStudioDesktopHost.Trim();
-        configuration.IFacialMocapPort = Math.Clamp(configuration.IFacialMocapPort, MinPort, MaxPort);
-        configuration.VmcOscPort = Math.Clamp(configuration.VmcOscPort, MinPort, MaxPort);
         configuration.WebTrackerPort = Math.Clamp(configuration.WebTrackerPort, MinPort, MaxPort);
-        configuration.PhoneIpAddress = (configuration.PhoneIpAddress ?? string.Empty).Trim();
     }
 
     internal static string FormatHotkey(HotkeyBinding binding)
@@ -1213,113 +1075,47 @@ public sealed class MainWindow : Window
         }
     }
 
-    private void DrawConnectionTab(TrackingConnectionStatus status)
+    private void DrawWebcamTab(TrackingConnectionStatus status)
     {
         ImGui.Spacing();
-        ImGui.TextUnformatted("Tracking Source");
-        DrawSourceRadioSelector(_configuration, _callbacks.SaveConfiguration);
+        ImGui.TextUnformatted("Local Webcam Tracker");
+        ImGui.SameLine();
+        UiHelpers.StatusPill("Google GNM GLR-Small · 729 pts", StatusColors.Info);
 
         ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
+        ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
+        ImGui.TextWrapped(
+            "One strong input path: your browser runs Google GNM GLR-Small (WebGPU with WASM CPU fallback) " +
+            "and streams 729 facial landmarks + per-point confidence to XivFaceCap strictly over 127.0.0.1 loopback.");
+        ImGui.PopStyleColor();
 
-        switch (_configuration.ActiveSource)
+        ImGui.Spacing();
+        int activePort = GetActivePort(_configuration);
+        string trackerUrl = $"http://127.0.0.1:{activePort}/";
+
+        if (ImGui.Button("Open Webcam Tracker in Browser###webcamLaunchBtn", Vector2.Zero))
         {
-            case TrackingSourceKind.VTubeStudioIos:
-                {
-                    string phoneIp = _configuration.PhoneIpAddress;
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted("iPhone IP Address:");
-                    ImGui.SameLine(196f);
-                    ImGui.SetNextItemWidth(180f);
-                    if (ImGui.InputText("##connPhoneIp", ref phoneIp, PhoneIpMaxLength))
-                    {
-                        _configuration.PhoneIpAddress = phoneIp;
-                    }
-
-                    if (ImGui.IsItemDeactivatedAfterEdit())
-                    {
-                        _callbacks.SaveConfiguration();
-                    }
-
-                    DrawPortInput("iPhone VTS Port:", "##connVtsIosPhonePort", () => _configuration.VTubeStudioIosPhonePort, value => _configuration.VTubeStudioIosPhonePort = value);
-                    DrawPortInput("PC Listen UDP Port:", "##connVtsIosListenPort", () => _configuration.VTubeStudioIosListenPort, value => _configuration.VTubeStudioIosListenPort = value);
-                    break;
-                }
-            case TrackingSourceKind.VTubeStudioDesktop:
-                {
-                    string vtsHost = _configuration.VTubeStudioDesktopHost;
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted("VTS Desktop Host:");
-                    ImGui.SameLine(196f);
-                    ImGui.SetNextItemWidth(180f);
-                    if (ImGui.InputText("##connVtsHost", ref vtsHost, PhoneIpMaxLength))
-                    {
-                        _configuration.VTubeStudioDesktopHost = vtsHost;
-                    }
-
-                    if (ImGui.IsItemDeactivatedAfterEdit())
-                    {
-                        _callbacks.SaveConfiguration();
-                    }
-
-                    DrawPortInput("VTS API Port:", "##connVtsDesktopPort", () => _configuration.VTubeStudioDesktopPort, value => _configuration.VTubeStudioDesktopPort = value);
-
-                    bool hasToken = !string.IsNullOrWhiteSpace(_configuration.VTubeStudioAuthToken);
-                    ImGui.AlignTextToFramePadding();
-                    ImGui.TextUnformatted("Auth Token:");
-                    ImGui.SameLine(196f);
-                    UiHelpers.ColoredText(
-                        hasToken ? StatusColors.Connected : StatusColors.Muted,
-                        hasToken ? "Saved (auto-auth enabled)" : "None (click Allow in VTS)");
-                    if (hasToken)
-                    {
-                        ImGui.SameLine();
-                        if (ImGui.SmallButton("Clear Token"))
-                        {
-                            _callbacks.ClearVTubeStudioAuthToken();
-                        }
-                    }
-
-                    break;
-                }
-            case TrackingSourceKind.BrowserWebcam:
-                DrawPortInput("Web Tracker Port:", "##connWebPort", () => _configuration.WebTrackerPort, value => _configuration.WebTrackerPort = value);
-                break;
-            case TrackingSourceKind.VmcOsc:
-                DrawPortInput("VMC OSC UDP Port:", "##connVmcPort", () => _configuration.VmcOscPort, value => _configuration.VmcOscPort = value);
-                break;
+            _callbacks.OpenWebTrackerInBrowser();
         }
 
-        ImGui.Spacing();
-        bool isRestarting = Volatile.Read(ref _isRestarting);
-        ImGui.BeginDisabled(isRestarting);
-        if (ImGui.Button(isRestarting ? "Restarting…###applyRestartBtn" : "Apply & Restart Source###applyRestartBtn", Vector2.Zero))
+        ImGui.SameLine();
+        if (ImGui.Button("Copy URL###webcamCopyUrlBtn", Vector2.Zero))
         {
-            TriggerRestartSource();
-        }
-
-        ImGui.EndDisabled();
-
-        if (_configuration.ActiveSource == TrackingSourceKind.BrowserWebcam)
-        {
-            ImGui.SameLine();
-            if (ImGui.Button("Launch Webcam Tracker", Vector2.Zero))
+            try
             {
-                _callbacks.OpenWebTrackerInBrowser();
+                ImGui.SetClipboardText(trackerUrl);
+                _copyNotice = $"Copied {trackerUrl}";
+            }
+            catch (Exception ex)
+            {
+                _copyNotice = $"Copy failed: {ex.Message}";
             }
         }
 
-        string notice = Volatile.Read(ref _connectionNotice);
-        if (!string.IsNullOrEmpty(notice))
+        if (!string.IsNullOrEmpty(_copyNotice))
         {
-            UiHelpers.ColoredText(StatusColors.Connected, notice);
-        }
-
-        string error = Volatile.Read(ref _connectionError);
-        if (!string.IsNullOrEmpty(error))
-        {
-            UiHelpers.ColoredText(StatusColors.Error, error);
+            ImGui.SameLine();
+            UiHelpers.ColoredText(StatusColors.Connected, _copyNotice);
         }
 
         ImGui.Spacing();
@@ -1333,8 +1129,7 @@ public sealed class MainWindow : Window
             UiHelpers.ColoredText(StatusColors.Muted, $"- {status.Message}");
         }
 
-        int activePort = GetActivePort(_configuration);
-        string hint = _networkDiagnostics.GetConnectionHint(_configuration.ActiveSource, status, activePort);
+        string hint = _networkDiagnostics.GetConnectionHint(TrackingSourceKind.BrowserWebcam, status, activePort);
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
         ImGui.TextWrapped(hint);
@@ -1344,7 +1139,41 @@ public sealed class MainWindow : Window
         ImGui.Separator();
         ImGui.Spacing();
 
-        DrawLocalIpv4Table(_networkDiagnostics, "##connIpv4Table", ref _copyNotice);
+        ImGui.TextUnformatted("Tips");
+        ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
+        ImGui.BulletText("Camera preview defaults to OFF for privacy — tracking continues while hidden.");
+        ImGui.BulletText("Use \"Pop Out Window\" in the tracker tab to keep capture unthrottled while FFXIV is focused.");
+        ImGui.BulletText("The ~33 MB GLR-Small model downloads once from Hugging Face and caches inside your browser.");
+        ImGui.BulletText("Chromium-based browsers (Chrome, Edge, Brave) support WebGPU for best FPS.");
+        ImGui.PopStyleColor();
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        DrawPortInput("Local Tracker Port:", "##connWebPort", () => _configuration.WebTrackerPort, value => _configuration.WebTrackerPort = value);
+
+        ImGui.Spacing();
+        bool isRestarting = Volatile.Read(ref _isRestarting);
+        ImGui.BeginDisabled(isRestarting);
+        if (ImGui.Button(isRestarting ? "Restarting…###applyRestartBtn" : "Apply & Restart Server###applyRestartBtn", Vector2.Zero))
+        {
+            TriggerRestartSource();
+        }
+
+        ImGui.EndDisabled();
+
+        string notice = Volatile.Read(ref _connectionNotice);
+        if (!string.IsNullOrEmpty(notice))
+        {
+            UiHelpers.ColoredText(StatusColors.Connected, notice);
+        }
+
+        string error = Volatile.Read(ref _connectionError);
+        if (!string.IsNullOrEmpty(error))
+        {
+            UiHelpers.ColoredText(StatusColors.Error, error);
+        }
     }
 
     private void DrawPortInput(string label, string id, Func<int> getter, Action<int> setter)

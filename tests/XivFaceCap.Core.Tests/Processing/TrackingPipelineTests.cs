@@ -265,8 +265,8 @@ public sealed class TrackingPipelineTests
         float[] weights = new float[BlendShapeNames.Count];
         for (int i = 0; i < pairs.Length; i++)
         {
-            weights[(int)pairs[i].Left] = 0.2f + (i * 0.01f);
-            weights[(int)pairs[i].Right] = 0.7f - (i * 0.01f);
+            weights[(int)pairs[i].Left] = 0.1f + (i * 0.01f);
+            weights[(int)pairs[i].Right] = 0.5f - (i * 0.01f);
         }
 
         for (int i = 0; i < midline.Length; i++)
@@ -566,5 +566,75 @@ public sealed class TrackingPipelineTests
         Assert.Contains(result.BoneDeltas, static d => d.BoneName == "j_f_uslip_l" && d.TranslationDelta.Y > 0.001f);
         Assert.Contains(result.BoneDeltas, static d => d.BoneName == "j_f_mabup_01_r");
         Assert.DoesNotContain(result.BoneDeltas, static d => d.BoneName == "j_f_uslip_r");
+    }
+
+    [Fact]
+    public void Process_GlrPureLandmarkFrame_EstimatesHeadPoseAndIrisGazeWithoutBlendShapes()
+    {
+        RigPoseProfile profile = FaceRigSolverTests.BuildSyntheticProfile();
+        var pipeline = new TrackingPipeline(
+            profile,
+            MacroSettings.Default with
+            {
+                Smoothing = 0f,
+                NeutralDeadzone = 0f,
+                HeadBodyFollow = 1f,
+                BlinkLinkMode = BlinkLinkMode.Off,
+                SideFaceSymmetry = false,
+                MirrorMode = false,
+                EnableGaze = true,
+            });
+
+        const float degToRad = MathF.PI / 180f;
+        Quaternion headGt = Quaternion.Normalize(Quaternion.CreateFromYawPitchRoll(20f * degToRad, -10f * degToRad, 5f * degToRad));
+        var pts = CanonicalFaceData.NeutralVertices.ToArray();
+        // Open mouth (drop chin) and look left (+X iris shift).
+        pts[CanonicalFaceData.Chin] += new Vector3(0f, -1.8f, 0f);
+        foreach (int idx in CanonicalFaceData.LeftIrisIndices)
+        {
+            pts[idx] += new Vector3(0.32f, 0f, 0f);
+        }
+
+        foreach (int idx in CanonicalFaceData.RightIrisIndices)
+        {
+            pts[idx] += new Vector3(0.32f, 0f, 0f);
+        }
+
+        const float focal = 640f;
+        const float tz = 55f;
+        var lm = new Vector2[CanonicalFaceData.VertexCount];
+        var sigmas = new float[CanonicalFaceData.VertexCount];
+        Array.Fill(sigmas, 0.005f);
+        for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+        {
+            Vector3 r = Vector3.Transform(pts[i], headGt);
+            lm[i] = new Vector2(320f + (focal * r.X / (tz - r.Z)), 240f + (focal * -r.Y / (tz - r.Z)));
+        }
+
+        long now = TimeSpan.TicksPerSecond * 10;
+        FaceTrackingFrame glrFrame = FaceTrackingFrame.Create(
+            new float[BlendShapeNames.Count],
+            Quaternion.Identity,
+            Quaternion.Identity,
+            Quaternion.Identity,
+            now,
+            TrackingSourceKind.BrowserWebcam,
+            lm,
+            sigmas,
+            640f,
+            480f,
+            hasExplicitHeadRotation: false);
+
+        TrackingPipelineResult result = pipeline.Process(glrFrame, now, now, 1f / 60f, 1.0f);
+
+        (float pitchDeg, float yawDeg, float rollDeg) = TrackingPipeline.ExtractPitchYawRollDegrees(result.ConditionedFrame.HeadRotation);
+        Assert.InRange(yawDeg, 18f, 22f);
+        Assert.InRange(pitchDeg, -12f, -8f);
+        Assert.InRange(rollDeg, 3f, 7f);
+
+        (_, float gazeYawDeg, _) = TrackingPipeline.ExtractPitchYawRollDegrees(result.ConditionedFrame.LeftEyeRotation);
+        Assert.True(gazeYawDeg > 6f, $"Expected positive iris gaze yaw > 6°, got {gazeYawDeg}.");
+        Assert.Contains(result.BoneDeltas, static d => d.BoneName == "j_f_ago");
+        Assert.True(result.MouthOpenIn > 0.2f);
     }
 }

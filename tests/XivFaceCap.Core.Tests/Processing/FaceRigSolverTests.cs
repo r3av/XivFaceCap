@@ -346,4 +346,59 @@ public sealed class FaceRigSolverTests
         // Must never emit root/head/eye bones.
         Assert.All(deltas, static d => Assert.True(DawntrailFacialBones.IsGenuineExpressionBone(d.BoneName)));
     }
+
+    [Fact]
+    public void ArkitLandmarkSynthesizer_GnmOpenXrDisplacementsAreSymmetricAndAnatomical()
+    {
+        var smileL = new float[BlendShapeNames.Count];
+        smileL[(int)BlendShapeId.MouthSmileLeft] = 1f;
+        Vector3 uslipSmileL = ArkitLandmarkSynthesizer.ComputeBoneDisplacementCm("uslip", 1, smileL);
+        Assert.True(uslipSmileL.X > 0.5f && uslipSmileL.Y > 0.8f && uslipSmileL.Z < -1.0f);
+
+        var smileR = new float[BlendShapeNames.Count];
+        smileR[(int)BlendShapeId.MouthSmileRight] = 1f;
+        Vector3 uslipSmileR = ArkitLandmarkSynthesizer.ComputeBoneDisplacementCm("uslip", -1, smileR);
+        Assert.Equal(-uslipSmileL.X, uslipSmileR.X, 4);
+        Assert.Equal(uslipSmileL.Y, uslipSmileR.Y, 4);
+        Assert.Equal(uslipSmileL.Z, uslipSmileR.Z, 4);
+
+        var pucker = new float[BlendShapeNames.Count];
+        pucker[(int)BlendShapeId.MouthPucker] = 1f;
+        Vector3 umlipPucker = ArkitLandmarkSynthesizer.ComputeBoneDisplacementCm("umlip_01", 0, pucker);
+        Assert.True(umlipPucker.Z > 0.5f);
+
+        var browDown = new float[BlendShapeNames.Count];
+        browDown[(int)BlendShapeId.BrowDownLeft] = 1f;
+        Vector3 mayuDown = ArkitLandmarkSynthesizer.ComputeBoneDisplacementCm("mayu", 1, browDown);
+        Assert.True(mayuDown.X < -0.2f && mayuDown.Y < -0.2f);
+
+        var puff = new float[BlendShapeNames.Count];
+        puff[(int)BlendShapeId.CheekPuff] = 1f;
+        Vector3 dhohoPuff = ArkitLandmarkSynthesizer.ComputeBoneDisplacementCm("dhoho", 1, puff);
+        Assert.True(dhohoPuff.Z > 0.8f);
+
+        var sneer = new float[BlendShapeNames.Count];
+        sneer[(int)BlendShapeId.NoseSneerLeft] = 1f;
+        Vector3 hanaSneer = ArkitLandmarkSynthesizer.ComputeBoneDisplacementCm("hana", 1, sneer);
+        Assert.True(hanaSneer.Y > 0.5f);
+    }
+
+    [Fact]
+    public void SolveFromLandmarks_AppliesGnmEyeWinkSnapToClose()
+    {
+        var solver = new FaceRigSolver();
+        solver.SetProfile(BuildSyntheticProfile());
+
+        // eyeOpenLeft = 0.30 -> geomClose = 0.70 / 0.88 = 0.7955, plus squint 0.4 -> eyeWink = 0.9955 > 0.80 -> snaps to fully closed (1 - 0.2 = 0.80).
+        IReadOnlyList<BoneDelta> deltas = solver.SolveFromLandmarks(
+            FaceMeasurements.Neutral with { EyeOpenLeft = 0.30f, LowerLidLeft = 0.10f },
+            new Vector3[CanonicalFaceData.VertexCount],
+            new float[BlendShapeNames.Count],
+            MacroSettings.Default,
+            1.0f,
+            false);
+
+        float deg = GetAxisAngleDeg(deltas, "j_f_mabup_01_l", 2);
+        Assert.InRange(deg, -24.5f, -23.5f);
+    }
 }
