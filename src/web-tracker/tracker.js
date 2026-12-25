@@ -15,7 +15,11 @@ const MAX_SIGMA_ACQUIRE = 0.075;
 const MAX_SIGMA_LOST = 0.065;
 const LOST_FRAMES_BEFORE_REACQUIRE = 3;
 const FALLBACK_WS_URL = "ws://127.0.0.1:39540/ws";
-const MAX_BUFFERED_BYTES = 32768;
+const MAX_BUFFERED_BYTES = 16384;
+const BINARY_HEADER_BYTES = 24;
+const BINARY_LM_BYTES = LANDMARK_COUNT * 2 * 4;
+const BINARY_SIG_BYTES = LANDMARK_COUNT * 4;
+const BINARY_FRAME_BYTES = BINARY_HEADER_BYTES + BINARY_LM_BYTES + BINARY_SIG_BYTES;
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -36,7 +40,10 @@ const LM = Object.freeze({
 });
 
 // Tongue vertices excluded from ROI bounding-box computation so sticking out the tongue never shakes the crop.
-const TONGUE_INDICES = new Set([357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 701, 702, 703, 704, 705, 706, 707, 708, 709, 710, 711, 712, 713, 714, 715, 716, 717, 718, 719, 720, 721, 722, 723, 724, 725, 726, 727, 728]);
+const IS_TONGUE = new Uint8Array(LANDMARK_COUNT);
+for (const idx of [357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 701, 702, 703, 704, 705, 706, 707, 708, 709, 710, 711, 712, 713, 714, 715, 716, 717, 718, 719, 720, 721, 722, 723, 724, 725, 726, 727, 728]) {
+  IS_TONGUE[idx] = 1;
+}
 
 // Key anatomical contour edges (eyes, brows, lips, nose) for the optional mirrored preview overlay.
 const PREVIEW_EDGES = [[3, 0], [0, 1], [7, 4], [4, 3], [5, 7], [1, 8], [10, 9], [11, 10], [12, 11], [13, 12], [14, 13], [4, 19], [19, 20], [34, 35], [36, 34], [37, 36], [38, 37], [50, 39], [39, 40], [202, 38], [42, 41], [43, 42], [44, 43], [46, 45], [40, 46], [48, 49], [19, 49], [35, 50], [3, 51], [51, 52], [0, 68], [68, 69], [69, 70], [70, 71], [71, 72], [72, 117], [128, 129], [129, 130], [130, 131], [131, 132], [132, 133], [133, 134], [135, 136], [137, 138], [138, 139], [139, 140], [140, 141], [141, 142], [136, 142], [8, 146], [146, 147], [147, 148], [117, 148], [1, 149], [149, 150], [150, 151], [72, 151], [156, 157], [157, 158], [158, 159], [159, 160], [160, 161], [161, 162], [162, 163], [163, 164], [203, 165], [165, 166], [166, 167], [167, 168], [168, 169], [156, 169], [170, 171], [171, 172], [172, 173], [173, 174], [174, 175], [175, 176], [201, 177], [177, 178], [178, 179], [179, 180], [180, 181], [181, 182], [183, 170], [184, 183], [185, 184], [185, 186], [187, 188], [188, 189], [189, 190], [191, 192], [192, 193], [194, 195], [190, 191], [196, 197], [197, 198], [198, 199], [199, 200], [187, 200], [176, 201], [182, 186], [193, 194], [195, 196], [41, 202], [164, 203], [213, 214], [214, 215], [215, 216], [227, 226], [228, 227], [229, 228], [230, 229], [231, 230], [232, 231], [233, 234], [234, 235], [235, 236], [236, 237], [237, 238], [238, 239], [291, 292], [292, 293], [293, 294], [294, 295], [295, 296], [296, 297], [297, 298], [291, 298], [312, 311], [313, 312], [314, 313], [315, 314], [317, 316], [318, 317], [319, 318], [320, 319], [396, 395], [397, 396], [398, 397], [399, 398], [400, 399], [4, 405], [405, 406], [419, 420], [421, 419], [422, 421], [423, 422], [435, 424], [424, 425], [573, 423], [427, 426], [428, 427], [429, 428], [431, 430], [425, 431], [433, 434], [405, 434], [420, 435], [3, 436], [436, 437], [0, 452], [452, 453], [453, 454], [454, 455], [455, 456], [456, 495], [128, 504], [504, 505], [505, 506], [506, 507], [507, 508], [508, 509], [510, 511], [137, 512], [512, 513], [513, 514], [514, 515], [515, 516], [511, 516], [495, 148], [1, 520], [520, 521], [521, 522], [456, 522], [527, 528], [528, 529], [529, 530], [530, 531], [531, 532], [532, 533], [533, 534], [534, 535], [574, 536], [536, 537], [537, 538], [538, 539], [539, 540], [527, 540], [541, 542], [542, 543], [543, 544], [544, 545], [545, 546], [546, 547], [572, 548], [548, 549], [549, 550], [550, 551], [551, 552], [552, 553], [554, 541], [555, 554], [556, 555], [556, 557], [558, 559], [559, 560], [560, 561], [562, 563], [563, 564], [565, 566], [561, 562], [567, 568], [568, 569], [569, 570], [570, 571], [558, 571], [547, 572], [553, 557], [564, 565], [566, 567], [426, 573], [535, 574], [584, 585], [585, 586], [586, 587], [597, 226], [598, 597], [599, 598], [600, 599], [601, 600], [602, 601], [233, 603], [603, 604], [604, 605], [605, 606], [606, 607], [607, 608], [647, 648], [648, 649], [649, 650], [650, 651], [651, 652], [652, 653], [653, 654], [647, 654], [665, 311], [666, 665], [667, 666], [668, 667], [670, 669], [671, 670], [672, 671], [320, 672]];
@@ -60,6 +67,7 @@ const ui = {
   progressFill: document.getElementById("modelProgressFill"),
   cameraSelect: document.getElementById("cameraSelect"),
   refreshCamerasBtn: document.getElementById("refreshCamerasBtn"),
+  precisionSelect: document.getElementById("precisionSelect"),
   previewToggle: document.getElementById("previewToggle"),
   overlayToggleRow: document.getElementById("overlayToggleRow"),
   overlayToggle: document.getElementById("overlayToggle"),
@@ -94,6 +102,13 @@ roiCanvas.width = ROI_SIZE;
 roiCanvas.height = ROI_SIZE;
 const roiCtx = roiCanvas.getContext("2d", { willReadFrequently: true });
 const rgbBuffer = new Uint8Array(ROI_SIZE * ROI_SIZE * 3);
+const workCoords = new Float32Array(LANDMARK_COUNT * 2);
+const workSigmas = new Float32Array(LANDMARK_COUNT);
+const medianScratch = new Float32Array(LANDMARK_COUNT);
+const binaryPacketBuf = new ArrayBuffer(BINARY_FRAME_BYTES);
+const binaryPacketView = new DataView(binaryPacketBuf);
+const binaryLmView = new Float32Array(binaryPacketBuf, BINARY_HEADER_BYTES, LANDMARK_COUNT * 2);
+const binarySigView = new Float32Array(binaryPacketBuf, BINARY_HEADER_BYTES + BINARY_LM_BYTES, LANDMARK_COUNT);
 const overlayCtx = ui.overlayCanvas ? ui.overlayCanvas.getContext("2d") : null;
 
 const state = {
@@ -103,6 +118,9 @@ const state = {
   litert: null,
   model: null,
   accelerator: "wasm",
+  precision: "fp16",
+  gpuZeroCopy: false,
+  gpu: null,
   isFullyAccelerated: false,
   webGpuFallbackReason: "",
   patchedForWebGpu: false,
@@ -113,6 +131,7 @@ const state = {
   reconnectAttempt: 0,
   reconnectTimerId: null,
   rafId: null,
+  vfcId: null,
   bgWorker: null,
   bgWorkerUrl: null,
   lastVideoCurrentTime: -1,
@@ -124,6 +143,7 @@ const state = {
   neutralCornerYRatio: 0,
   fpsFrameCount: 0,
   fpsWindowStartMs: 0,
+  avgInferMs: 0,
   framesSent: 0,
   framesSkipped: 0,
   lastPayloadBytes: 0,
@@ -605,9 +625,247 @@ function patchGlrSmallForWebGpu(rawBytes) {
   }
 }
 
+const GPU_ROI_WGSL_COMMON = `
+struct Params {
+  roiX: f32,
+  roiY: f32,
+  roiSize: f32,
+  srcW: f32,
+  srcH: f32,
+  _p0: f32,
+  _p1: f32,
+  _p2: f32,
+};
+@group(0) @binding(0) var samp: sampler;
+@group(0) @binding(2) var<storage, read_write> outBuf: array<u32>;
+@group(0) @binding(3) var<uniform> params: Params;
+`;
+
+const GPU_ROI_WGSL_PACK = `
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let g = gid.x;
+  if (g >= 50176u) { return; }
+  let p = g * 4u;
+  let c0 = samplePx(p);
+  let c1 = samplePx(p + 1u);
+  let c2 = samplePx(p + 2u);
+  let c3 = samplePx(p + 3u);
+  let w = g * 3u;
+  outBuf[w] = c0.x | (c0.y << 8u) | (c0.z << 16u) | (c1.x << 24u);
+  outBuf[w + 1u] = c1.y | (c1.z << 8u) | (c2.x << 16u) | (c2.y << 24u);
+  outBuf[w + 2u] = c2.z | (c3.x << 8u) | (c3.y << 16u) | (c3.z << 24u);
+}
+`;
+
+const GPU_ROI_EXTERNAL_WGSL = `${GPU_ROI_WGSL_COMMON}
+@group(0) @binding(1) var srcTex: texture_external;
+fn samplePx(pxIdx: u32) -> vec3<u32> {
+  let x = f32(pxIdx % 448u) + 0.5;
+  let y = f32(pxIdx / 448u) + 0.5;
+  let u = (params.roiX + (x / 448.0) * params.roiSize) / params.srcW;
+  let v = (params.roiY + (y / 448.0) * params.roiSize) / params.srcH;
+  let inBounds = u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0;
+  let uv = clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0));
+  let c = textureSampleBaseClampToEdge(srcTex, samp, uv);
+  let rgb = select(vec3<f32>(0.0), c.rgb, inBounds);
+  return vec3<u32>(clamp(round(rgb * 255.0), vec3<f32>(0.0), vec3<f32>(255.0)));
+}
+${GPU_ROI_WGSL_PACK}`;
+
+const GPU_ROI_TEXTURE2D_WGSL = `${GPU_ROI_WGSL_COMMON}
+@group(0) @binding(1) var srcTex: texture_2d<f32>;
+fn samplePx(pxIdx: u32) -> vec3<u32> {
+  let x = f32(pxIdx % 448u) + 0.5;
+  let y = f32(pxIdx / 448u) + 0.5;
+  let u = (params.roiX + (x / 448.0) * params.roiSize) / params.srcW;
+  let v = (params.roiY + (y / 448.0) * params.roiSize) / params.srcH;
+  let inBounds = u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0;
+  let uv = clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0));
+  let c = textureSampleLevel(srcTex, samp, uv, 0.0);
+  let rgb = select(vec3<f32>(0.0), c.rgb, inBounds);
+  return vec3<u32>(clamp(round(rgb * 255.0), vec3<f32>(0.0), vec3<f32>(255.0)));
+}
+${GPU_ROI_WGSL_PACK}`;
+
+function teardownGpuPreprocess() {
+  const gpu = state.gpu;
+  state.gpu = null;
+  state.gpuZeroCopy = false;
+  if (!gpu) {
+    return;
+  }
+  try {
+    if (gpu.inputTensor && !gpu.inputTensor.deleted) gpu.inputTensor.delete();
+  } catch { /* ignore */ }
+  try { gpu.inputBuffer?.destroy(); } catch { /* ignore */ }
+  try { gpu.paramBuffer?.destroy(); } catch { /* ignore */ }
+  try { gpu.readbackBuffer?.destroy(); } catch { /* ignore */ }
+  try { gpu.srcTex2d?.destroy(); } catch { /* ignore */ }
+}
+
+function initGpuPreprocess(gpuDevice, Tensor, model) {
+  teardownGpuPreprocess();
+  try {
+    const inputDetails = model.getInputDetails?.();
+    const inputBuf = gpuDevice.createBuffer({
+      size: ROI_SIZE * ROI_SIZE * 3,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    const inputTensor = new Tensor(inputBuf, [1, ROI_SIZE, ROI_SIZE, 3], "uint8");
+    const supported = inputDetails?.[0]?.supportedBufferTypes;
+    if (supported && typeof supported.has === "function" && !supported.has(inputTensor.getBufferType())) {
+      inputTensor.delete();
+      inputBuf.destroy();
+      return false;
+    }
+
+    const paramBuffer = gpuDevice.createBuffer({
+      size: 32,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    const readbackBuffer = gpuDevice.createBuffer({
+      size: BINARY_LM_BYTES + BINARY_SIG_BYTES,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const sampler = gpuDevice.createSampler({ magFilter: "linear", minFilter: "linear" });
+    const extMod = gpuDevice.createShaderModule({ code: GPU_ROI_EXTERNAL_WGSL });
+    const texMod = gpuDevice.createShaderModule({ code: GPU_ROI_TEXTURE2D_WGSL });
+    const externalPipeline = gpuDevice.createComputePipeline({
+      layout: "auto",
+      compute: { module: extMod, entryPoint: "main" },
+    });
+    const texture2dPipeline = gpuDevice.createComputePipeline({
+      layout: "auto",
+      compute: { module: texMod, entryPoint: "main" },
+    });
+
+    state.gpu = {
+      device: gpuDevice,
+      inputBuffer: inputBuf,
+      inputTensor,
+      paramBuffer,
+      paramF32: new Float32Array(8),
+      readbackBuffer,
+      sampler,
+      externalPipeline,
+      texture2dPipeline,
+      srcTex2d: null,
+      srcTex2dW: 0,
+      srcTex2dH: 0,
+      srcTex2dBindGroup: null,
+      externalVideoSupported: typeof gpuDevice.importExternalTexture === "function",
+    };
+    state.gpuZeroCopy = true;
+    return true;
+  } catch (err) {
+    console.warn("WebGPU zero-copy ROI preprocessing unavailable; falling back to CPU canvas:", err);
+    teardownGpuPreprocess();
+    return false;
+  }
+}
+
+function getSourceDimensions(source) {
+  if (typeof HTMLVideoElement !== "undefined" && source instanceof HTMLVideoElement) {
+    return [source.videoWidth, source.videoHeight];
+  }
+  if (typeof HTMLImageElement !== "undefined" && source instanceof HTMLImageElement) {
+    return [source.naturalWidth || source.width, source.naturalHeight || source.height];
+  }
+  return [source.width || 0, source.height || 0];
+}
+
+function preprocessRoiOnGpu(source, roi) {
+  const gpu = state.gpu;
+  if (!gpu) {
+    return false;
+  }
+  const [srcW, srcH] = getSourceDimensions(source);
+  if (srcW <= 0 || srcH <= 0) {
+    return false;
+  }
+
+  const dev = gpu.device;
+  const p = gpu.paramF32;
+  p[0] = roi.x;
+  p[1] = roi.y;
+  p[2] = roi.size;
+  p[3] = srcW;
+  p[4] = srcH;
+  p[5] = 0;
+  p[6] = 0;
+  p[7] = 0;
+  dev.queue.writeBuffer(gpu.paramBuffer, 0, p);
+
+  const isVideo = typeof HTMLVideoElement !== "undefined" && source instanceof HTMLVideoElement;
+  let pipeline = null;
+  let bindGroup = null;
+
+  if (isVideo && gpu.externalVideoSupported) {
+    try {
+      const extTex = dev.importExternalTexture({ source });
+      pipeline = gpu.externalPipeline;
+      bindGroup = dev.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: gpu.sampler },
+          { binding: 1, resource: extTex },
+          { binding: 2, resource: { buffer: gpu.inputBuffer } },
+          { binding: 3, resource: { buffer: gpu.paramBuffer } },
+        ],
+      });
+    } catch (err) {
+      console.warn("importExternalTexture unavailable; switching to copyExternalImageToTexture:", err);
+      gpu.externalVideoSupported = false;
+    }
+  }
+
+  if (!bindGroup) {
+    if (!gpu.srcTex2d || gpu.srcTex2dW !== srcW || gpu.srcTex2dH !== srcH) {
+      try { gpu.srcTex2d?.destroy(); } catch { /* ignore */ }
+      gpu.srcTex2d = dev.createTexture({
+        size: [srcW, srcH],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      gpu.srcTex2dW = srcW;
+      gpu.srcTex2dH = srcH;
+      gpu.srcTex2dBindGroup = dev.createBindGroup({
+        layout: gpu.texture2dPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: gpu.sampler },
+          { binding: 1, resource: gpu.srcTex2d.createView() },
+          { binding: 2, resource: { buffer: gpu.inputBuffer } },
+          { binding: 3, resource: { buffer: gpu.paramBuffer } },
+        ],
+      });
+    }
+    dev.queue.copyExternalImageToTexture({ source }, { texture: gpu.srcTex2d }, [srcW, srcH]);
+    pipeline = gpu.texture2dPipeline;
+    bindGroup = gpu.srcTex2dBindGroup;
+  }
+
+  const enc = dev.createCommandEncoder();
+  const pass = enc.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bindGroup);
+  pass.dispatchWorkgroups(196);
+  pass.end();
+  dev.queue.submit([enc.finish()]);
+  return true;
+}
+
 async function initGlrModel() {
-  if (state.model) {
+  const requestedPrecision = ui.precisionSelect?.value === "fp32" ? "fp32" : "fp16";
+  if (state.model && state.precision === requestedPrecision) {
     return state.model;
+  }
+  if (state.model) {
+    teardownGpuPreprocess();
+    if (!state.model.deleted) {
+      state.model.delete();
+    }
+    state.model = null;
   }
 
   setPill(ui.enginePill, ui.engineStatus, "Loading…", "info");
@@ -630,22 +888,36 @@ async function initGlrModel() {
   const webGpuSupported = Boolean(litert.isWebGPUSupported());
   let compiled = null;
   let accel = "wasm";
+  let activePrecision = requestedPrecision;
   let webGpuFallbackReason = "";
+  let gpuDevice = null;
 
   if (!webGpuSupported) {
     webGpuFallbackReason = "navigator.gpu is unavailable in this browser";
   } else {
     try {
       // getWebGpuDevice() in @litertjs/core@2.6.0 is synchronous (returns GPUDevice | null).
-      const gpuDevice = litert.getWebGpuDevice();
+      gpuDevice = litert.getWebGpuDevice();
       if (!gpuDevice) {
         webGpuFallbackReason = "no WebGPU adapter was granted (check Hardware Acceleration in browser settings)";
       } else {
-        // Match Google GNM's enforce_f32=True default for exact landmark/variance accuracy vs WASM CPU.
-        compiled = await litert.loadAndCompile(compiledBytes, {
-          accelerator: "webgpu",
-          gpuOptions: { precision: "fp32" },
-        });
+        try {
+          compiled = await litert.loadAndCompile(compiledBytes, {
+            accelerator: "webgpu",
+            gpuOptions: { precision: requestedPrecision },
+          });
+        } catch (fpErr) {
+          if (requestedPrecision === "fp16") {
+            console.warn("WebGPU FP16 compilation failed; retrying with FP32:", fpErr);
+            activePrecision = "fp32";
+            compiled = await litert.loadAndCompile(compiledBytes, {
+              accelerator: "webgpu",
+              gpuOptions: { precision: "fp32" },
+            });
+          } else {
+            throw fpErr;
+          }
+        }
         accel = compiled.options?.accelerator === "webgpu" ? "webgpu" : "wasm";
         if (accel !== "webgpu") {
           webGpuFallbackReason = "browser lacks WebAssembly JSPI for partial WebGPU delegation";
@@ -663,16 +935,26 @@ async function initGlrModel() {
   }
 
   const isFullyAccelerated = accel === "webgpu" && Boolean(compiled.isFullyAccelerated);
+  if (accel === "webgpu" && gpuDevice) {
+    initGpuPreprocess(gpuDevice, litert.Tensor, compiled);
+  } else {
+    teardownGpuPreprocess();
+  }
+
   state.model = compiled;
   state.accelerator = accel;
+  state.precision = activePrecision;
   state.isFullyAccelerated = isFullyAccelerated;
   state.webGpuFallbackReason = webGpuFallbackReason;
   state.patchedForWebGpu = patched;
   setProgress(false, "", 0, 0);
+  const precisionTag = activePrecision === "fp16" ? "FP16" : "FP32";
   setPill(
     ui.enginePill,
     ui.engineStatus,
-    accel === "webgpu" ? (isFullyAccelerated ? "WebGPU" : "WebGPU (Hybrid)") : "WASM CPU",
+    accel === "webgpu"
+      ? (isFullyAccelerated ? `WebGPU ${precisionTag}` : `WebGPU ${precisionTag} (Hybrid)`)
+      : "WASM CPU",
     accel === "webgpu" ? "ok" : "warn"
   );
   return compiled;
@@ -691,7 +973,7 @@ function computeBoundingBox(coords) {
   let maxX = -Infinity;
   let maxY = -Infinity;
   for (let i = 0; i < LANDMARK_COUNT; i++) {
-    if (TONGUE_INDICES.has(i)) {
+    if (IS_TONGUE[i]) {
       continue;
     }
     const x = coords[i * 2];
@@ -734,12 +1016,21 @@ function boxIou(a, b) {
 }
 
 function medianOf(arr) {
-  const copy = Array.from(arr).filter(Number.isFinite);
-  if (copy.length === 0) {
+  let validCount = 0;
+  for (let i = 0; i < LANDMARK_COUNT; i++) {
+    const v = arr[i];
+    if (Number.isFinite(v)) {
+      medianScratch[i] = v;
+      validCount += 1;
+    } else {
+      medianScratch[i] = Infinity;
+    }
+  }
+  if (validCount === 0) {
     return Infinity;
   }
-  copy.sort((a, b) => a - b);
-  return copy[copy.length >> 1];
+  medianScratch.sort();
+  return medianScratch[validCount >> 1];
 }
 
 function extractRoiRgb(source, roi) {
@@ -755,49 +1046,78 @@ function extractRoiRgb(source, roi) {
   return rgbBuffer;
 }
 
-async function runGlrOnRoi(source, roi) {
-  const rgb = extractRoiRgb(source, roi);
-  const { Tensor } = state.litert;
-  const inputTensor = new Tensor(rgb, [1, ROI_SIZE, ROI_SIZE, 3]);
-  let outputs = null;
+function unpackOutputs(lmRaw, varRaw, roi) {
+  const scale = roi.size / ROI_SIZE;
+  for (let i = 0; i < LANDMARK_COUNT; i++) {
+    workCoords[i * 2] = roi.x + lmRaw[i * 2] * scale;
+    workCoords[i * 2 + 1] = roi.y + lmRaw[i * 2 + 1] * scale;
+    const variance = varRaw[i];
+    workSigmas[i] = Number.isFinite(variance) && variance > 0 ? Math.sqrt(variance) / ROI_SIZE : 0.25;
+  }
+  return {
+    coords: workCoords,
+    sigmas: workSigmas,
+    medianSigma: medianOf(workSigmas),
+    box: computeBoundingBox(workCoords),
+  };
+}
 
+async function runGlrOnRoi(source, roi) {
+  const { Tensor } = state.litert;
+  let usedGpuInput = false;
+  let inputTensor = null;
+
+  if (state.accelerator === "webgpu" && state.gpu) {
+    usedGpuInput = preprocessRoiOnGpu(source, roi);
+    if (usedGpuInput) {
+      inputTensor = state.gpu.inputTensor;
+    }
+  }
+  if (!inputTensor) {
+    const rgb = extractRoiRgb(source, roi);
+    inputTensor = new Tensor(rgb, [1, ROI_SIZE, ROI_SIZE, 3]);
+  }
+
+  let outputs = null;
   try {
     outputs = await state.model.run({ image: inputTensor });
-
     const lmTensor = outputs.landmarks_pixel;
     const varTensor = outputs.landmarks_variances;
     if (!lmTensor || !varTensor) {
       throw new Error("GLR-Small output missing landmarks_pixel or landmarks_variances.");
     }
 
-    const lmCpu = lmTensor.accelerator === "wasm" ? lmTensor : await lmTensor.moveTo("wasm");
-    const varCpu = varTensor.accelerator === "wasm" ? varTensor : await varTensor.moveTo("wasm");
-    try {
-      const lmRaw = lmCpu.toTypedArray();
-      const varRaw = varCpu.toTypedArray();
-
-      const coords = new Float32Array(LANDMARK_COUNT * 2);
-      const sigmas = new Float32Array(LANDMARK_COUNT);
-      const scale = roi.size / ROI_SIZE;
-
-      for (let i = 0; i < LANDMARK_COUNT; i++) {
-        coords[i * 2] = roi.x + lmRaw[i * 2] * scale;
-        coords[i * 2 + 1] = roi.y + lmRaw[i * 2 + 1] * scale;
-        const variance = varRaw[i];
-        const sigmaRoi = Number.isFinite(variance) && variance > 0 ? Math.sqrt(variance) / ROI_SIZE : 0.25;
-        sigmas[i] = sigmaRoi;
+    if (
+      state.accelerator === "webgpu" &&
+      state.gpu?.readbackBuffer &&
+      lmTensor.accelerator === "webgpu" &&
+      varTensor.accelerator === "webgpu"
+    ) {
+      const rb = state.gpu.readbackBuffer;
+      try {
+        const lmGpuBuf = lmTensor.toGpuBuffer();
+        const varGpuBuf = varTensor.toGpuBuffer();
+        const dev = state.gpu.device;
+        const enc = dev.createCommandEncoder();
+        enc.copyBufferToBuffer(lmGpuBuf, 0, rb, 0, BINARY_LM_BYTES);
+        enc.copyBufferToBuffer(varGpuBuf, 0, rb, BINARY_LM_BYTES, BINARY_SIG_BYTES);
+        dev.queue.submit([enc.finish()]);
+        await rb.mapAsync(GPUMapMode.READ);
+        try {
+          const mapped = rb.getMappedRange();
+          const lmRaw = new Float32Array(mapped, 0, LANDMARK_COUNT * 2);
+          const varRaw = new Float32Array(mapped, BINARY_LM_BYTES, LANDMARK_COUNT);
+          return unpackOutputs(lmRaw, varRaw, roi);
+        } finally {
+          rb.unmap();
+        }
+      } catch (rbErr) {
+        console.warn("Single-fence GPU readback skipped; falling back to tensor.data():", rbErr);
       }
-
-      return {
-        coords,
-        sigmas,
-        medianSigma: medianOf(sigmas),
-        box: computeBoundingBox(coords),
-      };
-    } finally {
-      if (lmCpu !== lmTensor) lmCpu.delete();
-      if (varCpu !== varTensor) varCpu.delete();
     }
+
+    const [lmRaw, varRaw] = await Promise.all([lmTensor.data(), varTensor.data()]);
+    return unpackOutputs(lmRaw, varRaw, roi);
   } finally {
     if (outputs) {
       for (const tensor of Object.values(outputs)) {
@@ -806,7 +1126,7 @@ async function runGlrOnRoi(source, roi) {
         }
       }
     }
-    if (!inputTensor.deleted) {
+    if (!usedGpuInput && inputTensor && !inputTensor.deleted) {
       inputTensor.delete();
     }
   }
@@ -842,6 +1162,21 @@ async function acquireFaceOnSource(source, width, height) {
     result: lastResult,
     roi: roiFromBox(lastResult.box, ROI_EXPANSION),
   };
+}
+
+function buildBinaryPacket(coords, sigmas, imgW, imgH, nowEpochMs) {
+  binaryPacketView.setUint8(0, 0x58); // 'X'
+  binaryPacketView.setUint8(1, 0x46); // 'F'
+  binaryPacketView.setUint8(2, 0x43); // 'C'
+  binaryPacketView.setUint8(3, 0x31); // '1'
+  binaryPacketView.setUint16(4, 1, true);
+  binaryPacketView.setUint16(6, LANDMARK_COUNT, true);
+  binaryPacketView.setBigInt64(8, BigInt(Math.trunc(nowEpochMs)), true);
+  binaryPacketView.setFloat32(16, Number.isFinite(imgW) && imgW >= 0 ? imgW : 0, true);
+  binaryPacketView.setFloat32(20, Number.isFinite(imgH) && imgH >= 0 ? imgH : 0, true);
+  binaryLmView.set(coords);
+  binarySigView.set(sigmas);
+  return binaryPacketBuf;
 }
 
 function buildProtocolPacket(coords, sigmas, imgW, imgH, nowEpochMs) {
@@ -962,7 +1297,7 @@ function updateReadout(locked, result, nowMs) {
     }
   }
 
-  ui.packetStats.textContent = `sent: ${state.framesSent} · skipped: ${state.framesSkipped} · payload: ${state.lastPayloadBytes} B`;
+  ui.packetStats.textContent = `sent: ${state.framesSent} · skipped: ${state.framesSkipped} · payload: ${state.lastPayloadBytes} B · infer: ${state.avgInferMs.toFixed(1)} ms`;
 }
 
 function updateFps(nowMs) {
@@ -992,7 +1327,7 @@ function resetReadout() {
   ui.vals.blinkR.textContent = "0.00";
   ui.vals.smile.textContent = "0.00";
   ui.roiReadout.textContent = "roi: searching…";
-  ui.packetStats.textContent = `sent: ${state.framesSent} · skipped: ${state.framesSkipped} · payload: ${state.lastPayloadBytes} B`;
+  ui.packetStats.textContent = `sent: ${state.framesSent} · skipped: ${state.framesSkipped} · payload: ${state.lastPayloadBytes} B · infer: 0.0 ms`;
   if (overlayCtx) {
     overlayCtx.clearRect(0, 0, ui.overlayCanvas.width, ui.overlayCanvas.height);
   }
@@ -1076,7 +1411,7 @@ function connectWebSocket(runToken) {
   };
 }
 
-function sendPacket(jsonPayload) {
+function sendPacket(payload) {
   const ws = state.ws;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     return;
@@ -1086,15 +1421,15 @@ function sendPacket(jsonPayload) {
     return;
   }
   try {
-    ws.send(jsonPayload);
+    ws.send(payload);
     state.framesSent += 1;
-    state.lastPayloadBytes = jsonPayload.length;
+    state.lastPayloadBytes = payload instanceof ArrayBuffer ? payload.byteLength : payload.length;
   } catch {
     state.framesSkipped += 1;
   }
 }
 
-async function processFrame(runToken) {
+async function processFrame(runToken, mediaTime) {
   if (!state.isTracking || runToken !== state.activeRunToken || state.inferenceInFlight) {
     return;
   }
@@ -1102,10 +1437,11 @@ async function processFrame(runToken) {
   if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
     return;
   }
-  if (video.currentTime === state.lastVideoCurrentTime) {
+  const frameKey = Number.isFinite(mediaTime) ? mediaTime : video.currentTime;
+  if (frameKey === state.lastVideoCurrentTime) {
     return;
   }
-  state.lastVideoCurrentTime = video.currentTime;
+  state.lastVideoCurrentTime = frameKey;
   state.inferenceInFlight = true;
 
   const w = video.videoWidth;
@@ -1125,15 +1461,19 @@ async function processFrame(runToken) {
       }
       state.currentRoi = acquired.roi;
       state.consecutiveLostFrames = 0;
-      const json = buildProtocolPacket(acquired.result.coords, acquired.result.sigmas, w, h, Date.now());
-      sendPacket(json);
+      const packet = buildBinaryPacket(acquired.result.coords, acquired.result.sigmas, w, h, Date.now());
+      sendPacket(packet);
       drawOverlay(acquired.result.coords, acquired.result.box, w, h);
       updateFps(nowPerf);
       updateReadout(true, acquired.result, nowPerf);
       return;
     }
 
+    const inferStart = performance.now();
     const res = await runGlrOnRoi(video, state.currentRoi);
+    const inferMs = performance.now() - inferStart;
+    state.avgInferMs = state.avgInferMs <= 0 ? inferMs : state.avgInferMs * 0.8 + inferMs * 0.2;
+
     if (!state.isTracking || runToken !== state.activeRunToken) {
       return;
     }
@@ -1158,8 +1498,8 @@ async function processFrame(runToken) {
       size: state.currentRoi.size * (1 - alpha) + nextRoi.size * alpha,
     };
 
-    const json = buildProtocolPacket(res.coords, res.sigmas, w, h, Date.now());
-    sendPacket(json);
+    const packet = buildBinaryPacket(res.coords, res.sigmas, w, h, Date.now());
+    sendPacket(packet);
     drawOverlay(res.coords, res.box, w, h);
     updateFps(nowPerf);
     updateReadout(true, res, nowPerf);
@@ -1177,7 +1517,7 @@ async function processFrame(runToken) {
 function startBackgroundTicker(runToken) {
   stopBackgroundTicker();
   try {
-    const workerCode = "let t=setInterval(()=>postMessage(0),33);onmessage=()=>clearInterval(t);";
+    const workerCode = "let t=setInterval(()=>postMessage(0),16);onmessage=()=>clearInterval(t);";
     const blob = new Blob([workerCode], { type: "application/javascript" });
     const url = URL.createObjectURL(blob);
     const worker = new Worker(url);
@@ -1189,7 +1529,7 @@ function startBackgroundTicker(runToken) {
     state.bgWorker = worker;
     state.bgWorkerUrl = url;
   } catch {
-    // Optional fallback; foreground rAF loop continues normally.
+    // Optional fallback; foreground loop continues normally.
   }
 }
 
@@ -1209,15 +1549,27 @@ function stopBackgroundTicker() {
   }
 }
 
-function scheduleRaf(runToken) {
-  const tick = () => {
+function scheduleNextFrame(runToken) {
+  const video = ui.video;
+  if (typeof video.requestVideoFrameCallback === "function") {
+    state.vfcId = video.requestVideoFrameCallback((_now, metadata) => {
+      state.vfcId = null;
+      if (!state.isTracking || runToken !== state.activeRunToken) {
+        return;
+      }
+      void processFrame(runToken, metadata?.mediaTime);
+      scheduleNextFrame(runToken);
+    });
+    return;
+  }
+  state.rafId = window.requestAnimationFrame(() => {
+    state.rafId = null;
     if (!state.isTracking || runToken !== state.activeRunToken) {
       return;
     }
     void processFrame(runToken);
-    state.rafId = window.requestAnimationFrame(tick);
-  };
-  state.rafId = window.requestAnimationFrame(tick);
+    scheduleNextFrame(runToken);
+  });
 }
 
 async function startCamera(deviceId) {
@@ -1227,7 +1579,7 @@ async function startCamera(deviceId) {
     video: {
       width: { ideal: 640 },
       height: { ideal: 480 },
-      frameRate: { ideal: 30, max: 60 },
+      frameRate: { ideal: 60 },
     },
   };
   if (deviceId) {
@@ -1237,8 +1589,14 @@ async function startCamera(deviceId) {
   ui.video.srcObject = stream;
   await ui.video.play();
   state.mediaStream = stream;
-  await enumerateCameras(deviceId || stream.getVideoTracks()[0]?.getSettings?.().deviceId);
-  setPill(ui.camPill, ui.camStatus, "Active", "ok");
+  const trackSettings = stream.getVideoTracks()[0]?.getSettings?.() || {};
+  await enumerateCameras(deviceId || trackSettings.deviceId);
+  const w = trackSettings.width || ui.video.videoWidth || 0;
+  const h = trackSettings.height || ui.video.videoHeight || 0;
+  const hz = Number.isFinite(trackSettings.frameRate) && trackSettings.frameRate > 0
+    ? `${Math.round(trackSettings.frameRate)}Hz`
+    : "active";
+  setPill(ui.camPill, ui.camStatus, w > 0 && h > 0 ? `${w}×${h} · ${hz}` : "Active", "ok");
 }
 
 function stopCamera() {
@@ -1272,6 +1630,7 @@ async function startTracking() {
   state.lastVideoCurrentTime = -1;
   state.fpsFrameCount = 0;
   state.fpsWindowStartMs = 0;
+  state.avgInferMs = 0;
   state.framesSent = 0;
   state.framesSkipped = 0;
   state.lastPayloadBytes = 0;
@@ -1283,6 +1642,7 @@ async function startTracking() {
   ui.startBtn.disabled = true;
   ui.stopBtn.disabled = false;
   ui.cameraSelect.disabled = true;
+  if (ui.precisionSelect) ui.precisionSelect.disabled = true;
 
   try {
     connectWebSocket(runToken);
@@ -1293,15 +1653,17 @@ async function startTracking() {
     if (!state.isTracking || runToken !== state.activeRunToken) {
       return;
     }
+    const pTag = state.precision === "fp16" ? "FP16" : "FP32";
+    const zeroCopyTag = state.gpuZeroCopy ? " · zero-copy GPU crop" : "";
     showBanner(
       state.accelerator === "webgpu"
         ? state.isFullyAccelerated
-          ? "Tracking live with Google GNM GLR-Small on WebGPU."
-          : "Tracking live with Google GNM GLR-Small on WebGPU (hybrid GPU + WASM)."
+          ? `Tracking live with Google GNM GLR-Small on WebGPU ${pTag}${zeroCopyTag}.`
+          : `Tracking live with Google GNM GLR-Small on WebGPU ${pTag} (hybrid GPU + WASM)${zeroCopyTag}.`
         : `Tracking live with Google GNM GLR-Small on WASM CPU (${state.webGpuFallbackReason || "WebGPU unavailable"}).`,
       state.accelerator === "webgpu" ? "ok" : "warn"
     );
-    scheduleRaf(runToken);
+    scheduleNextFrame(runToken);
     startBackgroundTicker(runToken);
   } catch (err) {
     console.error("Failed to start GLR-Small tracker:", err);
@@ -1314,6 +1676,10 @@ async function startTracking() {
 function stopTracking() {
   state.isTracking = false;
   state.activeRunToken += 1;
+  if (state.vfcId !== null && typeof ui.video.cancelVideoFrameCallback === "function") {
+    ui.video.cancelVideoFrameCallback(state.vfcId);
+    state.vfcId = null;
+  }
   if (state.rafId !== null) {
     window.cancelAnimationFrame(state.rafId);
     state.rafId = null;
@@ -1325,6 +1691,7 @@ function stopTracking() {
   ui.startBtn.disabled = false;
   ui.stopBtn.disabled = true;
   ui.cameraSelect.disabled = false;
+  if (ui.precisionSelect) ui.precisionSelect.disabled = false;
   resetReadout();
 }
 
@@ -1333,6 +1700,7 @@ async function clearCachedModel() {
     if (typeof caches !== "undefined") {
       await caches.delete(MODEL_CACHE_NAME);
     }
+    teardownGpuPreprocess();
     if (state.model && !state.model.deleted) {
       state.model.delete();
     }
@@ -1359,6 +1727,19 @@ function initUi() {
       overlayCtx.clearRect(0, 0, ui.overlayCanvas.width, ui.overlayCanvas.height);
     }
   });
+  if (ui.precisionSelect) {
+    ui.precisionSelect.addEventListener("change", () => {
+      if (!state.isTracking && state.model) {
+        teardownGpuPreprocess();
+        if (!state.model.deleted) {
+          state.model.delete();
+        }
+        state.model = null;
+        state.isFullyAccelerated = false;
+        setPill(ui.enginePill, ui.engineStatus, "Not loaded", "idle");
+      }
+    });
+  }
   ui.refreshCamerasBtn.addEventListener("click", () => void enumerateCameras());
   ui.startBtn.addEventListener("click", () => void startTracking());
   ui.stopBtn.addEventListener("click", () => stopTracking());
@@ -1375,8 +1756,13 @@ function initUi() {
     initModel: initGlrModel,
     acquireOnImage: (img) => acquireFaceOnSource(img, img.naturalWidth, img.naturalHeight),
     buildPacket: buildProtocolPacket,
+    buildBinaryPacket: (coords, sigmas, imgW, imgH, ts) => buildBinaryPacket(coords, sigmas, imgW, imgH, ts).slice(0),
     getState: () => ({
       accelerator: state.accelerator,
+      precision: state.precision,
+      gpuZeroCopy: state.gpuZeroCopy,
+      binaryProtocol: true,
+      avgInferMs: state.avgInferMs,
       isFullyAccelerated: state.isFullyAccelerated,
       webGpuFallbackReason: state.webGpuFallbackReason,
       patchedForWebGpu: state.patchedForWebGpu,

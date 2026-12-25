@@ -690,8 +690,16 @@
         </div>
 
         <details>
-          <summary>Advanced (Loopback URL &amp; Model Cache)</summary>
+          <summary>Advanced (Precision, Loopback URL &amp; Cache)</summary>
           <div class="advanced-body">
+            <div class="field">
+              <label for="precisionSelect">WebGPU Precision</label>
+              <select id="precisionSelect">
+                <option value="fp16" selected>Fast · WebGPU FP16 (Recommended)</option>
+                <option value="fp32">High · WebGPU FP32</option>
+              </select>
+              <span class="hint">FP16 speeds up inference (~0.1 px avg delta vs FP32). Recompiles on next Start.</span>
+            </div>
             <div class="field">
               <label for="wsUrlInput">Loopback WebSocket URL</label>
               <input type="url" id="wsUrlInput" spellcheck="false" autocomplete="off">

@@ -366,6 +366,115 @@ public sealed class WebSocketTrackerServerTests
         Assert.Equal(0.7f, frame[BlendShapeId.EyeBlinkLeft], 4);
     }
 
+    [Fact]
+    public void TryParseBinaryFrame_ParsesValidFrameAndRejectsInvalidPayloads()
+    {
+        byte[] valid = BuildBinaryFrame(1700000000123L, 640f, 480f);
+        Assert.Equal(WebSocketTrackerServer.BinaryFrameBytes, valid.Length);
+
+        Assert.True(WebSocketTrackerServer.TryParseBinaryFrame(valid, 99L, out FaceTrackingFrame? frame));
+        Assert.NotNull(frame);
+        Assert.Equal(TrackingSourceKind.BrowserWebcam, frame!.Source);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000000123L).UtcTicks, frame.TimestampUtcTicks);
+        Assert.True(frame.HasLandmarks);
+        Assert.True(frame.HasLandmarkSigmas);
+        Assert.False(frame.HasExplicitHeadRotation);
+        Assert.Equal(640f, frame.ImageWidth, 3);
+        Assert.Equal(480f, frame.ImageHeight, 3);
+        Assert.Equal(0.5f, frame.Landmarks2D[0].X, 4);
+        Assert.Equal(200.0f, frame.Landmarks2D[0].Y, 4);
+        Assert.Equal(728.5f, frame.Landmarks2D[728].X, 4);
+        Assert.Equal(0.005f, frame.LandmarkSigmas[0], 5);
+
+        // Wrong length
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(valid.AsSpan(0, valid.Length - 1), 99L, out _));
+
+        // Bad magic
+        byte[] badMagic = (byte[])valid.Clone();
+        badMagic[0] = (byte)'Z';
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(badMagic, 99L, out _));
+
+        // Bad version
+        byte[] badVersion = (byte[])valid.Clone();
+        badVersion[4] = 2;
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(badVersion, 99L, out _));
+
+        // Bad landmark count
+        byte[] badCount = (byte[])valid.Clone();
+        badCount[6] = 0;
+        badCount[7] = 0;
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(badCount, 99L, out _));
+
+        // NaN landmark
+        byte[] nanLandmark = (byte[])valid.Clone();
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(nanLandmark.AsSpan(WebSocketTrackerServer.BinaryHeaderBytes, 4), float.NaN);
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(nanLandmark, 99L, out _));
+
+        // Negative sigma
+        byte[] negSigma = (byte[])valid.Clone();
+        int sigOff = WebSocketTrackerServer.BinaryHeaderBytes + (729 * 2 * sizeof(float));
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(negSigma.AsSpan(sigOff, 4), -0.01f);
+        Assert.False(WebSocketTrackerServer.TryParseBinaryFrame(negSigma, 99L, out _));
+    }
+
+    [Fact]
+    public async Task WebSocketClient_BinaryLandmarkFramesPublishAndOversizedBinaryCloses()
+    {
+        await using var server = new WebSocketTrackerServer(port: 0, assetResolver: ResolveTestAsset);
+        await server.StartAsync();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        using var client = new ClientWebSocket();
+        client.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{server.BoundPort}");
+        await client.ConnectAsync(new Uri($"ws://127.0.0.1:{server.BoundPort}/ws"), cts.Token);
+        _ = await ReceiveTextMessageAsync(client, cts.Token);
+
+        byte[] binaryFrame = BuildBinaryFrame(1700000000456L, 1280f, 720f);
+        await client.SendAsync(binaryFrame.AsMemory(), WebSocketMessageType.Binary, endOfMessage: true, cts.Token);
+
+        FaceTrackingFrame? received = await WaitForFrameAsync(server.Mailbox, TimeSpan.FromSeconds(3));
+        Assert.NotNull(received);
+        Assert.True(received!.HasLandmarks);
+        Assert.True(received.HasLandmarkSigmas);
+        Assert.False(received.HasExplicitHeadRotation);
+        Assert.Equal(1280f, received.ImageWidth, 3);
+        Assert.Equal(720f, received.ImageHeight, 3);
+        Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(1700000000456L).UtcTicks, received.TimestampUtcTicks);
+
+        byte[] oversized = new byte[WebSocketTrackerServer.MaxWebSocketFrameBytes + 1];
+        await client.SendAsync(oversized.AsMemory(), WebSocketMessageType.Binary, endOfMessage: true, cts.Token);
+
+        byte[] receiveBuffer = new byte[1024];
+        WebSocketReceiveResult closeResult = await client.ReceiveAsync(new ArraySegment<byte>(receiveBuffer), cts.Token);
+        Assert.Equal(WebSocketMessageType.Close, closeResult.MessageType);
+        Assert.Equal(WebSocketCloseStatus.MessageTooBig, closeResult.CloseStatus);
+    }
+
+    private static byte[] BuildBinaryFrame(long unixMs, float imgW, float imgH)
+    {
+        byte[] buf = new byte[WebSocketTrackerServer.BinaryFrameBytes];
+        buf[0] = (byte)'X';
+        buf[1] = (byte)'F';
+        buf[2] = (byte)'C';
+        buf[3] = (byte)'1';
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(4, 2), WebSocketTrackerServer.ProtocolVersion);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(6, 2), 729);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(8, 8), unixMs);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(16, 4), imgW);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(20, 4), imgH);
+
+        int sigOff = WebSocketTrackerServer.BinaryHeaderBytes + (729 * 2 * sizeof(float));
+        for (int i = 0; i < 729; i++)
+        {
+            int coordOff = WebSocketTrackerServer.BinaryHeaderBytes + (i * 8);
+            System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(coordOff, 4), i + 0.5f);
+            System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(coordOff + 4, 4), 200.0f - (i * 0.1f));
+            System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(sigOff + (i * 4), 4), 0.005f + (i * 0.00001f));
+        }
+
+        return buf;
+    }
+
     private static async Task<FaceTrackingFrame?> WaitForFrameAsync(FrameMailbox mailbox, TimeSpan timeout)
     {
         using var cts = new CancellationTokenSource(timeout);

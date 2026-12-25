@@ -736,4 +736,132 @@ public sealed class TrackingPipelineTests
         Assert.Contains(unmirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_l" && d.TranslationDelta.Y > 0.001f);
         Assert.DoesNotContain(unmirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_r" && d.TranslationDelta.Y > 0.001f);
     }
+
+    [Fact]
+    public void Process_DuplicateFramesAt120Fps_InterpolatesSmoothlyWithoutStairSteppingAndMatches30FpsTarget()
+    {
+        const float degToRad = MathF.PI / 180f;
+        RigPoseProfile profile = FaceRigSolverTests.BuildSyntheticProfile();
+        MacroSettings settings = MacroSettings.Default with
+        {
+            Smoothing = 0.5f,
+            NeutralDeadzone = 0f,
+            MouthOpenThreshold = 0f,
+            HeadBodyFollow = 1f,
+            SideFaceSymmetry = false,
+            MirrorMode = false,
+            BlinkLinkMode = BlinkLinkMode.Off,
+            EnableGaze = true,
+        };
+
+        static FaceTrackingFrame MakeFrame(Vector3[] pts, float headYawDeg, long ticks)
+        {
+            Quaternion rot = Quaternion.Normalize(Quaternion.CreateFromAxisAngle(Vector3.UnitY, headYawDeg * degToRad));
+            var lm = new Vector2[CanonicalFaceData.VertexCount];
+            for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+            {
+                Vector3 r = Vector3.Transform(pts[i], rot);
+                lm[i] = new Vector2((r.X * 24f) + 320f, (-r.Y * 24f) + 240f);
+            }
+
+            return FaceTrackingFrame.Create(
+                new float[BlendShapeNames.Count],
+                rot,
+                Quaternion.Identity,
+                Quaternion.Identity,
+                ticks,
+                TrackingSourceKind.BrowserWebcam,
+                lm,
+                hasExplicitHeadRotation: true);
+        }
+
+        static Vector3[] BuildPose(float jawDropCm, float irisShiftCm)
+        {
+            var pts = CanonicalFaceData.NeutralVertices.ToArray();
+            if (jawDropCm != 0f)
+            {
+                pts[CanonicalFaceData.FrontChin] += new Vector3(0f, -jawDropCm, 0f);
+                pts[CanonicalFaceData.Chin] += new Vector3(0f, -jawDropCm, 0f);
+                pts[CanonicalFaceData.LowerLipIn] += new Vector3(0f, -jawDropCm, 0f);
+                pts[CanonicalFaceData.LowerLipInLeft] += new Vector3(0f, -jawDropCm, 0f);
+                pts[CanonicalFaceData.LowerLipInRight] += new Vector3(0f, -jawDropCm, 0f);
+            }
+
+            if (irisShiftCm != 0f)
+            {
+                foreach (int idx in CanonicalFaceData.LeftIrisIndices)
+                {
+                    pts[idx] += new Vector3(irisShiftCm, 0f, 0f);
+                }
+
+                foreach (int idx in CanonicalFaceData.RightIrisIndices)
+                {
+                    pts[idx] += new Vector3(irisShiftCm, 0f, 0f);
+                }
+            }
+
+            return pts;
+        }
+
+        static float JawDeg(TrackingPipelineResult r)
+        {
+            BoneDelta? jaw = r.BoneDeltas.FirstOrDefault(static d => d.BoneName == "j_f_ago");
+            return jaw is null ? 0f : PoseDeltaSolver.QuaternionToRotationVector(jaw.Value.RotationDelta).Length() * (180f / MathF.PI);
+        }
+
+        static float GazeYawDeg(TrackingPipelineResult r) =>
+            TrackingPipeline.ExtractPitchYawRollDegrees(r.ConditionedFrame.LeftEyeRotation).YawDegrees;
+
+        long t0 = TimeSpan.TicksPerSecond * 10;
+        FaceTrackingFrame pkt0 = MakeFrame(BuildPose(0f, 0f), 0f, t0);
+        FaceTrackingFrame pkt1 = MakeFrame(BuildPose(1.6f, 0.30f), 20f, t0 + TimeSpan.FromMilliseconds(33).Ticks);
+        FaceTrackingFrame pkt2 = MakeFrame(BuildPose(2.4f, 0.40f), 35f, t0 + TimeSpan.FromMilliseconds(50).Ticks);
+
+        var pipe30 = new TrackingPipeline(profile, settings);
+        var pipe120 = new TrackingPipeline(profile, settings);
+
+        // Seed packet 0 (snaps cleanly to neutral on both pipelines).
+        pipe30.Process(pkt0, pkt0.TimestampUtcTicks, pkt0.TimestampUtcTicks, 1f / 30f, 1.0f);
+        for (int sub = 0; sub < 4; sub++)
+        {
+            pipe120.Process(pkt0, pkt0.TimestampUtcTicks, pkt0.TimestampUtcTicks, 1f / 120f, 1.0f);
+        }
+
+        // Packet 1 across 4x 120 FPS sub-ticks must interpolate strictly monotonically without stair-stepping.
+        TrackingPipelineResult r30 = pipe30.Process(pkt1, pkt1.TimestampUtcTicks, pkt1.TimestampUtcTicks, 1f / 30f, 1.0f);
+        var subs = new TrackingPipelineResult[4];
+        for (int sub = 0; sub < 4; sub++)
+        {
+            subs[sub] = pipe120.Process(pkt1, pkt1.TimestampUtcTicks, pkt1.TimestampUtcTicks, 1f / 120f, 1.0f);
+        }
+
+        for (int sub = 1; sub < 4; sub++)
+        {
+            Assert.True(JawDeg(subs[sub]) > JawDeg(subs[sub - 1]), $"Expected jaw angle monotonic at sub {sub}: {JawDeg(subs[sub - 1])} -> {JawDeg(subs[sub])}");
+            Assert.True(subs[sub].HeadYawDegrees > subs[sub - 1].HeadYawDegrees, $"Expected head yaw monotonic at sub {sub}: {subs[sub - 1].HeadYawDegrees} -> {subs[sub].HeadYawDegrees}");
+            Assert.True(GazeYawDeg(subs[sub]) > GazeYawDeg(subs[sub - 1]), $"Expected iris gaze yaw monotonic at sub {sub}: {GazeYawDeg(subs[sub - 1])} -> {GazeYawDeg(subs[sub])}");
+        }
+
+        Assert.InRange(JawDeg(subs[3]), JawDeg(r30) - 0.5f, JawDeg(r30) + 0.5f);
+        Assert.InRange(subs[3].HeadYawDegrees, r30.HeadYawDegrees - 0.5f, r30.HeadYawDegrees + 0.5f);
+        Assert.InRange(GazeYawDeg(subs[3]), GazeYawDeg(r30) - 0.5f, GazeYawDeg(r30) + 0.5f);
+
+        // Early packet arrival after 2 sub-ticks must continue smoothly with zero backward jump.
+        var pipeEarly = new TrackingPipeline(profile, settings);
+        pipeEarly.Process(pkt0, pkt0.TimestampUtcTicks, pkt0.TimestampUtcTicks, 1f / 120f, 1.0f);
+        pipeEarly.Process(pkt0, pkt0.TimestampUtcTicks, pkt0.TimestampUtcTicks, 1f / 120f, 1.0f);
+        pipeEarly.Process(pkt1, pkt1.TimestampUtcTicks, pkt1.TimestampUtcTicks, 1f / 120f, 1.0f);
+        TrackingPipelineResult beforeEarly = pipeEarly.Process(pkt1, pkt1.TimestampUtcTicks, pkt1.TimestampUtcTicks, 1f / 120f, 1.0f);
+        TrackingPipelineResult onEarly = pipeEarly.Process(pkt2, pkt2.TimestampUtcTicks, pkt2.TimestampUtcTicks, 1f / 120f, 1.0f);
+        Assert.True(JawDeg(onEarly) >= JawDeg(beforeEarly) - 0.05f, $"Expected no backward jaw jump on early packet: {JawDeg(beforeEarly)} -> {JawDeg(onEarly)}");
+        Assert.True(onEarly.HeadYawDegrees >= beforeEarly.HeadYawDegrees - 0.05f, $"Expected no backward head jump on early packet: {beforeEarly.HeadYawDegrees} -> {onEarly.HeadYawDegrees}");
+
+        // Smoothing = 0 bypasses inter-packet interpolation (immediate full step on sub0).
+        var pipeZero = new TrackingPipeline(profile, settings with { Smoothing = 0f });
+        pipeZero.Process(pkt0, pkt0.TimestampUtcTicks, pkt0.TimestampUtcTicks, 1f / 120f, 1.0f);
+        TrackingPipelineResult z0 = pipeZero.Process(pkt1, pkt1.TimestampUtcTicks, pkt1.TimestampUtcTicks, 1f / 120f, 1.0f);
+        TrackingPipelineResult z3 = pipeZero.Process(pkt1, pkt1.TimestampUtcTicks, pkt1.TimestampUtcTicks, 1f / 120f, 1.0f);
+        Assert.Equal(JawDeg(z3), JawDeg(z0), 3);
+        Assert.Equal(z3.HeadYawDegrees, z0.HeadYawDegrees, 3);
+    }
 }

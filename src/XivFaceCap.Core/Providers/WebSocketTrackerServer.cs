@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -19,9 +20,13 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
     public const int MaxWebSocketFrameBytes = 65536;
     public const int MaxHttpHeaderBytes = 16384;
     public const int ProtocolVersion = 1;
+    public const int BinaryHeaderBytes = 24;
+    public const int BinaryFrameBytes = BinaryHeaderBytes + (XivFaceCap.Core.Processing.CanonicalFaceData.VertexCount * 3 * sizeof(float));
 
     private const string WebSocketMagicGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private const string HealthJson = "{\"status\":\"ok\",\"protocolVersion\":1,\"wsPath\":\"/ws\"}";
+    private static readonly byte[] BinaryMagic = "XFC1"u8.ToArray();
+    private static readonly float[] ZeroWeights = new float[BlendShapeNames.Count];
     private static readonly byte[] StatusConnectedBytes = "{\"v\":1,\"type\":\"status\",\"connected\":true}"u8.ToArray();
     private static readonly ReadOnlyMemory<byte> HeaderTerminator = "\r\n\r\n"u8.ToArray();
     private static readonly TimeSpan HeaderReadTimeout = TimeSpan.FromSeconds(5);
@@ -355,6 +360,83 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
             frame = null;
             return false;
         }
+    }
+
+    public static bool TryParseBinaryFrame(ReadOnlySpan<byte> payload, long fallbackTimestampUtcTicks, out FaceTrackingFrame? frame)
+    {
+        frame = null;
+        if (payload.Length != BinaryFrameBytes || payload.Length > MaxWebSocketFrameBytes)
+        {
+            return false;
+        }
+
+        if (!payload[..4].SequenceEqual(BinaryMagic))
+        {
+            return false;
+        }
+
+        ushort version = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(4, 2));
+        ushort landmarkCount = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(6, 2));
+        int expectedCount = XivFaceCap.Core.Processing.CanonicalFaceData.VertexCount;
+        if (version != ProtocolVersion || landmarkCount != expectedCount)
+        {
+            return false;
+        }
+
+        long unixMs = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(8, 8));
+        long timestampUtcTicks = unixMs > 0 && unixMs <= MaxUnixMilliseconds
+            ? DateTimeOffset.FromUnixTimeMilliseconds(unixMs).UtcTicks
+            : fallbackTimestampUtcTicks;
+
+        float imageWidth = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(16, 4));
+        float imageHeight = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(20, 4));
+        if (!float.IsFinite(imageWidth) || imageWidth < 0f || !float.IsFinite(imageHeight) || imageHeight < 0f)
+        {
+            return false;
+        }
+
+        int coordsOffset = BinaryHeaderBytes;
+        int sigmasOffset = coordsOffset + (expectedCount * 2 * sizeof(float));
+
+        var landmarks2D = new Vector2[expectedCount];
+        for (int i = 0; i < expectedCount; i++)
+        {
+            int off = coordsOffset + (i * 8);
+            float x = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(off, 4));
+            float y = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(off + 4, 4));
+            if (!float.IsFinite(x) || !float.IsFinite(y))
+            {
+                return false;
+            }
+
+            landmarks2D[i] = new Vector2(x, y);
+        }
+
+        var sigmas = new float[expectedCount];
+        for (int i = 0; i < expectedCount; i++)
+        {
+            float s = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(sigmasOffset + (i * 4), 4));
+            if (!float.IsFinite(s) || s < 0f)
+            {
+                return false;
+            }
+
+            sigmas[i] = s;
+        }
+
+        frame = FaceTrackingFrame.Create(
+            ZeroWeights,
+            Quaternion.Identity,
+            Quaternion.Identity,
+            Quaternion.Identity,
+            timestampUtcTicks,
+            TrackingSourceKind.BrowserWebcam,
+            landmarks2D.AsMemory(),
+            sigmas.AsMemory(),
+            imageWidth,
+            imageHeight,
+            hasExplicitHeadRotation: false);
+        return true;
     }
 
     private static bool TryReadBlendShapes(ref Utf8JsonReader reader, float[] weights)
@@ -974,9 +1056,10 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
 
     private async Task ReceiveWebSocketMessagesAsync(ActiveClient client)
     {
-        byte[] receiveChunk = new byte[4096];
+        byte[] receiveChunk = new byte[16384];
         byte[] messageBuffer = new byte[MaxWebSocketFrameBytes];
         int messageLength = 0;
+        WebSocketMessageType? activeMessageType = null;
 
         while (!client.Token.IsCancellationRequested && client.Socket.State == WebSocketState.Open)
         {
@@ -996,9 +1079,21 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
                 break;
             }
 
-            if (result.MessageType != WebSocketMessageType.Text)
+            if (result.MessageType is not (WebSocketMessageType.Text or WebSocketMessageType.Binary))
             {
                 messageLength = 0;
+                activeMessageType = null;
+                continue;
+            }
+
+            if (activeMessageType is null)
+            {
+                activeMessageType = result.MessageType;
+            }
+            else if (activeMessageType != result.MessageType)
+            {
+                messageLength = 0;
+                activeMessageType = null;
                 continue;
             }
 
@@ -1016,13 +1111,19 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
                 continue;
             }
 
-            if (TryParseJsonFrame(messageBuffer.AsSpan(0, messageLength), DateTime.UtcNow.Ticks, out FaceTrackingFrame? frame) &&
-                frame is not null)
+            ReadOnlySpan<byte> payload = messageBuffer.AsSpan(0, messageLength);
+            long fallbackTicks = DateTime.UtcNow.Ticks;
+            bool parsed = activeMessageType == WebSocketMessageType.Binary
+                ? TryParseBinaryFrame(payload, fallbackTicks, out FaceTrackingFrame? frame)
+                : TryParseJsonFrame(payload, fallbackTicks, out frame);
+
+            if (parsed && frame is not null)
             {
                 Mailbox.Publish(frame);
             }
 
             messageLength = 0;
+            activeMessageType = null;
         }
     }
 
