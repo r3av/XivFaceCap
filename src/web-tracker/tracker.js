@@ -103,6 +103,8 @@ const state = {
   litert: null,
   model: null,
   accelerator: "wasm",
+  isFullyAccelerated: false,
+  webGpuFallbackReason: "",
   mediaStream: null,
   ws: null,
   wsUrl: "",
@@ -349,8 +351,12 @@ async function initGlrModel() {
   const litert = state.litert || (await import(LITERT_ESM_URL));
   state.litert = litert;
 
-  const hasJspi = await litert.supportsFeature("jspi").catch(() => false);
-  await litert.loadLiteRt(LITERT_WASM_DIR, { jspi: hasJspi });
+  if (!litert.getGlobalLiteRtPromise()) {
+    const hasJspi = await litert.supportsFeature("jspi").catch(() => false);
+    await litert.loadLiteRt(LITERT_WASM_DIR, { jspi: hasJspi });
+  } else {
+    await litert.getGlobalLiteRtPromise();
+  }
 
   const modelUrl = resolveModelUrl();
   const modelBytes = await loadModelBytesWithCache(modelUrl);
@@ -360,15 +366,25 @@ async function initGlrModel() {
   const webGpuSupported = Boolean(litert.isWebGPUSupported());
   let compiled = null;
   let accel = "wasm";
+  let webGpuFallbackReason = "";
 
-  if (webGpuSupported) {
+  if (!webGpuSupported) {
+    webGpuFallbackReason = "navigator.gpu is unavailable in this browser";
+  } else {
     try {
-      const gpuDevice = await litert.getWebGpuDevice().catch(() => null);
-      if (gpuDevice) {
+      // getWebGpuDevice() in @litertjs/core@2.6.0 is synchronous (returns GPUDevice | null).
+      const gpuDevice = litert.getWebGpuDevice();
+      if (!gpuDevice) {
+        webGpuFallbackReason = "no WebGPU adapter was granted (check Hardware Acceleration in browser settings)";
+      } else {
         compiled = await litert.loadAndCompile(modelBytes, { accelerator: "webgpu" });
-        accel = "webgpu";
+        accel = compiled.options?.accelerator === "webgpu" ? "webgpu" : "wasm";
+        if (accel !== "webgpu") {
+          webGpuFallbackReason = "browser lacks WebAssembly JSPI for partial WebGPU delegation";
+        }
       }
     } catch (err) {
+      webGpuFallbackReason = err?.message || String(err);
       console.warn("WebGPU compilation failed; falling back to WASM XNNPACK CPU:", err);
     }
   }
@@ -378,13 +394,16 @@ async function initGlrModel() {
     accel = "wasm";
   }
 
+  const isFullyAccelerated = accel === "webgpu" && Boolean(compiled.isFullyAccelerated);
   state.model = compiled;
   state.accelerator = accel;
+  state.isFullyAccelerated = isFullyAccelerated;
+  state.webGpuFallbackReason = webGpuFallbackReason;
   setProgress(false, "", 0, 0);
   setPill(
     ui.enginePill,
     ui.engineStatus,
-    accel === "webgpu" ? "WebGPU" : "WASM CPU",
+    accel === "webgpu" ? (isFullyAccelerated ? "WebGPU" : "WebGPU (Hybrid)") : "WASM CPU",
     accel === "webgpu" ? "ok" : "warn"
   );
   return compiled;
@@ -471,14 +490,10 @@ async function runGlrOnRoi(source, roi) {
   const rgb = extractRoiRgb(source, roi);
   const { Tensor } = state.litert;
   const inputTensor = new Tensor(rgb, [1, ROI_SIZE, ROI_SIZE, 3]);
-  let runInput = inputTensor;
   let outputs = null;
 
   try {
-    if (state.accelerator === "webgpu") {
-      runInput = await inputTensor.moveTo("webgpu");
-    }
-    outputs = await state.model.run({ image: runInput });
+    outputs = await state.model.run({ image: inputTensor });
 
     const lmTensor = outputs.landmarks_pixel;
     const varTensor = outputs.landmarks_variances;
@@ -521,9 +536,6 @@ async function runGlrOnRoi(source, roi) {
           tensor.delete();
         }
       }
-    }
-    if (runInput !== inputTensor && !runInput.deleted) {
-      runInput.delete();
     }
     if (!inputTensor.deleted) {
       inputTensor.delete();
@@ -1004,8 +1016,10 @@ async function startTracking() {
     }
     showBanner(
       state.accelerator === "webgpu"
-        ? "Tracking live with Google GNM GLR-Small on WebGPU."
-        : "Tracking live with Google GNM GLR-Small on WASM CPU (enable WebGPU for higher FPS).",
+        ? state.isFullyAccelerated
+          ? "Tracking live with Google GNM GLR-Small on WebGPU."
+          : "Tracking live with Google GNM GLR-Small on WebGPU (hybrid GPU + WASM)."
+        : `Tracking live with Google GNM GLR-Small on WASM CPU (${state.webGpuFallbackReason || "WebGPU unavailable"}).`,
       state.accelerator === "webgpu" ? "ok" : "warn"
     );
     scheduleRaf(runToken);
@@ -1044,6 +1058,8 @@ async function clearCachedModel() {
       state.model.delete();
     }
     state.model = null;
+    state.isFullyAccelerated = false;
+    state.webGpuFallbackReason = "";
     setPill(ui.enginePill, ui.engineStatus, "Not loaded", "idle");
     showBanner("Cleared cached GLR-Small model. It will re-download next time you click Start Tracking.", "info");
   } catch (err) {
@@ -1082,6 +1098,8 @@ function initUi() {
     buildPacket: buildProtocolPacket,
     getState: () => ({
       accelerator: state.accelerator,
+      isFullyAccelerated: state.isFullyAccelerated,
+      webGpuFallbackReason: state.webGpuFallbackReason,
       previewDefaultOn: ui.previewToggle.checked,
       landmarkCount: LANDMARK_COUNT,
     }),
