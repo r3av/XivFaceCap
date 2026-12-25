@@ -7,7 +7,7 @@ const FACE_LANDMARKER_MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 
 const FALLBACK_WS_URL = "ws://127.0.0.1:39540/ws";
-const MAX_BUFFERED_BYTES = 16384;
+const MAX_BUFFERED_BYTES = 32768;
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
 const IDENTITY_QUAT = Object.freeze([0, 0, 0, 1]);
 const PREVIEW_SHAPES = Object.freeze([
@@ -747,7 +747,24 @@ function connectWebSocket() {
   };
 }
 
-function sendTrackingFrame(blendShapes, headQuat) {
+function extractLandmarks2D(landmarks, width, height) {
+  if (!Array.isArray(landmarks) || landmarks.length < 468 || width <= 0 || height <= 0) {
+    return null;
+  }
+
+  const coords = new Array(468 * 2);
+  for (let i = 0; i < 468; i++) {
+    const pt = landmarks[i];
+    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
+      return null;
+    }
+    coords[i * 2] = roundTo(pt.x * width, 1);
+    coords[i * 2 + 1] = roundTo(pt.y * height, 1);
+  }
+  return coords;
+}
+
+function sendTrackingFrame(blendShapes, headQuat, landmarks2D, imageSize) {
   const socket = state.ws;
   if (!socket || socket.readyState !== WebSocket.OPEN) {
     return;
@@ -766,6 +783,10 @@ function sendTrackingFrame(blendShapes, headQuat) {
     eyeL: [0, 0, 0, 1],
     eyeR: [0, 0, 0, 1],
   };
+  if (landmarks2D && imageSize) {
+    payload.lm = landmarks2D;
+    payload.img = imageSize;
+  }
 
   try {
     socket.send(JSON.stringify(payload));
@@ -877,14 +898,17 @@ function processVideoFrame(allowDuplicateVideoTime) {
     const faceBlendShapes = result && result.faceBlendshapes && result.faceBlendshapes[0];
     const faceMatrix =
       result && result.facialTransformationMatrixes && result.facialTransformationMatrixes[0];
+    const rawLandmarks = result && result.faceLandmarks && result.faceLandmarks[0];
 
     if (faceBlendShapes && Array.isArray(faceBlendShapes.categories) && faceBlendShapes.categories.length > 0) {
       const bs = extractBlendShapes(faceBlendShapes.categories);
       const headQuat = faceMatrix && faceMatrix.data
         ? matrix4x4ColumnMajorToQuaternion(faceMatrix.data)
         : [0, 0, 0, 1];
+      const landmarks2D = extractLandmarks2D(rawLandmarks, video.videoWidth, video.videoHeight);
+      const imageSize = landmarks2D ? [video.videoWidth, video.videoHeight] : null;
 
-      sendTrackingFrame(bs, headQuat);
+      sendTrackingFrame(bs, headQuat, landmarks2D, imageSize);
       updateLiveReadout(true, bs, headQuat, timestampMs);
     } else {
       updateLiveReadout(false, null, IDENTITY_QUAT, timestampMs);

@@ -220,6 +220,7 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
             Quaternion headRotation = Quaternion.Identity;
             Quaternion leftEyeRotation = Quaternion.Identity;
             Quaternion rightEyeRotation = Quaternion.Identity;
+            Vector2[]? landmarks2D = null;
 
             while (reader.Read())
             {
@@ -292,6 +293,13 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
                         return false;
                     }
                 }
+                else if (reader.ValueTextEquals("lm"u8))
+                {
+                    if (!TryReadLandmarks2DArray(ref reader, out landmarks2D))
+                    {
+                        return false;
+                    }
+                }
                 else
                 {
                     if (!reader.Read())
@@ -314,7 +322,8 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
                 leftEyeRotation,
                 rightEyeRotation,
                 timestampUtcTicks,
-                TrackingSourceKind.BrowserWebcam);
+                TrackingSourceKind.BrowserWebcam,
+                landmarks2D is not null ? landmarks2D.AsMemory() : default);
             return true;
         }
         catch (JsonException)
@@ -395,6 +404,72 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
             ? Quaternion.Normalize(candidate)
             : Quaternion.Identity;
         return true;
+    }
+
+    private static bool TryReadLandmarks2DArray(ref Utf8JsonReader reader, out Vector2[]? landmarks)
+    {
+        landmarks = null;
+        if (!reader.Read())
+        {
+            return false;
+        }
+
+        if (reader.TokenType == JsonTokenType.Null)
+        {
+            return true;
+        }
+
+        if (reader.TokenType != JsonTokenType.StartArray)
+        {
+            return false;
+        }
+
+        const int maxPoints = 478;
+        const int maxFloats = maxPoints * 2;
+        var coords = new float[maxFloats];
+        int floatCount = 0;
+        bool valid = true;
+
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndArray)
+            {
+                int pointCount = floatCount / 2;
+                if (valid && pointCount >= XivFaceCap.Core.Processing.CanonicalFaceData.VertexCount && (floatCount % 2) == 0)
+                {
+                    var result = new Vector2[pointCount];
+                    for (int i = 0; i < pointCount; i++)
+                    {
+                        result[i] = new Vector2(coords[i * 2], coords[(i * 2) + 1]);
+                    }
+
+                    landmarks = result;
+                }
+
+                return true;
+            }
+
+            if (reader.TokenType != JsonTokenType.Number || !reader.TryGetDouble(out double rawDouble))
+            {
+                return false;
+            }
+
+            if (floatCount >= maxFloats)
+            {
+                valid = false;
+                continue;
+            }
+
+            float v = (float)rawDouble;
+            if (!float.IsFinite(v))
+            {
+                valid = false;
+            }
+
+            coords[floatCount++] = v;
+        }
+
+        return false;
     }
 
     private async Task StopInternalAsync()

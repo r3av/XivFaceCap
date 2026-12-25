@@ -18,7 +18,65 @@ public sealed record BoneDeltaEntry
 }
 
 /// <summary>
-/// JSON-serializable pose-delta profile keyed by canonical ARKit blendshape name.
+/// Per-bone rest transform, game-legal local rotation/translation bounds, and learned
+/// translation-to-rotation coupling matrix captured from a character's facial <c>.pap</c> corpus.
+/// </summary>
+public sealed record FaceRigBone
+{
+    [JsonPropertyName("name")]
+    public string Name { get; init; } = string.Empty;
+
+    [JsonPropertyName("parentIndex")]
+    public int ParentIndex { get; init; } = -1;
+
+    [JsonPropertyName("refTranslation")]
+    public float[] RefTranslation { get; init; } = [0f, 0f, 0f];
+
+    [JsonPropertyName("refRotation")]
+    public float[] RefRotation { get; init; } = [0f, 0f, 0f, 1f];
+
+    [JsonPropertyName("rotMin")]
+    public float[] RotMin { get; init; } = [0f, 0f, 0f];
+
+    [JsonPropertyName("rotMax")]
+    public float[] RotMax { get; init; } = [0f, 0f, 0f];
+
+    [JsonPropertyName("transMin")]
+    public float[] TransMin { get; init; } = [0f, 0f, 0f];
+
+    [JsonPropertyName("transMax")]
+    public float[] TransMax { get; init; } = [0f, 0f, 0f];
+
+    [JsonPropertyName("transToRot")]
+    public float[] TransToRot { get; init; } = [0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f];
+}
+
+/// <summary>
+/// Posegraph-style geometric face rig payload containing skeleton hierarchy, per-bone limits,
+/// <c>tr_to_rot</c> linear coupling matrices, and extreme rotation frames (<c>close_l/r</c>,
+/// <c>wide_l/r</c>, <c>squint_l/r</c>, <c>jaw</c>).
+/// </summary>
+public sealed record FaceRigData
+{
+    [JsonPropertyName("bones")]
+    public List<FaceRigBone> Bones { get; init; } = [];
+
+    [JsonPropertyName("extremes")]
+    public Dictionary<string, List<BoneDeltaEntry>> Extremes { get; init; } = new(StringComparer.Ordinal);
+
+    [JsonPropertyName("animationsSampled")]
+    public int AnimationsSampled { get; init; }
+
+    [JsonPropertyName("framesSampled")]
+    public int FramesSampled { get; init; }
+
+    [JsonPropertyName("skeletonPath")]
+    public string SkeletonPath { get; init; } = string.Empty;
+}
+
+/// <summary>
+/// JSON-serializable pose-delta profile keyed by canonical ARKit blendshape name,
+/// optionally carrying a Posegraph-style geometric <see cref="FaceRigData"/> rig.
 /// </summary>
 public sealed record RigPoseProfile
 {
@@ -56,4 +114,11 @@ public sealed record RigPoseProfile
 
     [JsonPropertyName("entries")]
     public Dictionary<string, List<BoneDeltaEntry>> Entries { get; init; } = new(StringComparer.Ordinal);
+
+    [JsonPropertyName("faceRig")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public FaceRigData? FaceRig { get; init; }
+
+    [JsonIgnore]
+    public bool HasFaceRig => FaceRig is { Bones.Count: > 0 };
 }

@@ -321,6 +321,41 @@ public sealed class WebSocketTrackerServerTests
         }
     }
 
+    [Fact]
+    public void TryParseJsonFrame_WithLandmarks_PopulatesLandmarks2D()
+    {
+        var coords = new List<string>(468 * 2);
+        for (int i = 0; i < 468; i++)
+        {
+            coords.Add((i + 0.5).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
+            coords.Add((200.0 - (i * 0.1)).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        string json = "{\"v\":1,\"ts\":1700000000000,\"bs\":{\"jawOpen\":0.4},\"head\":[0,0,0,1],\"eyeL\":[0,0,0,1],\"eyeR\":[0,0,0,1],\"img\":[640,480],\"lm\":[" + string.Join(",", coords) + "]}";
+        byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(json);
+
+        Assert.True(WebSocketTrackerServer.TryParseJsonFrame(utf8, 0L, out FaceTrackingFrame? frame));
+        Assert.NotNull(frame);
+        Assert.True(frame!.HasLandmarks);
+        Assert.Equal(468, frame.Landmarks2D.Length);
+        Assert.Equal(0.5f, frame.Landmarks2D[0].X, 3);
+        Assert.Equal(200.0f, frame.Landmarks2D[0].Y, 3);
+        Assert.Equal(467.5f, frame.Landmarks2D[467].X, 3);
+        Assert.Equal(0.4f, frame[BlendShapeId.JawOpen], 4);
+    }
+
+    [Fact]
+    public void TryParseJsonFrame_WithoutLandmarks_LeavesHasLandmarksFalse()
+    {
+        byte[] utf8 = "{\"v\":1,\"bs\":{\"eyeBlinkLeft\":0.7},\"head\":[0,0,0,1]}"u8.ToArray();
+
+        Assert.True(WebSocketTrackerServer.TryParseJsonFrame(utf8, 0L, out FaceTrackingFrame? frame));
+        Assert.NotNull(frame);
+        Assert.False(frame!.HasLandmarks);
+        Assert.Equal(0, frame.Landmarks2D.Length);
+        Assert.Equal(0.7f, frame[BlendShapeId.EyeBlinkLeft], 4);
+    }
+
     private static async Task<FaceTrackingFrame?> WaitForFrameAsync(FrameMailbox mailbox, TimeSpan timeout)
     {
         using var cts = new CancellationTokenSource(timeout);

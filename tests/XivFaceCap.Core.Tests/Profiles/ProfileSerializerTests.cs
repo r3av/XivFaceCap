@@ -186,6 +186,96 @@ public sealed class ProfileSerializerTests
         Assert.NotNull(template.Entries);
     }
 
+    [Fact]
+    public void RoundTrip_FaceRigProfile_PreservesAndNormalizesRigData()
+    {
+        var profile = new RigPoseProfile
+        {
+            SchemaVersion = RigPoseProfile.CurrentSchemaVersion,
+            Id = "face_rig_roundtrip",
+            Name = "FaceRig Roundtrip",
+            ReferenceHeadScale = 1.0f,
+            Source = "posegraph-rig",
+            FaceRig = new FaceRigData
+            {
+                AnimationsSampled = 12,
+                FramesSampled = 340,
+                SkeletonPath = "chara/human/c0101/skeleton/face/f0001/skl_c0101f0001.sklb",
+                Bones =
+                [
+                    new FaceRigBone
+                    {
+                        Name = "j_kao",
+                        ParentIndex = -1,
+                        RefTranslation = [0f, 1.6f, 0f],
+                        RefRotation = [0f, 0f, 0f, -2f], // unnormalized & negative W
+                    },
+                    new FaceRigBone
+                    {
+                        Name = "j_f_uslip_l",
+                        ParentIndex = 0,
+                        RefTranslation = [0.025f, -0.05f, 0.08f],
+                        RefRotation = [0f, 0f, 0f, 1f],
+                        RotMin = [-0.1f, -0.1f, -0.1f],
+                        RotMax = [0.1f, 0.1f, 0.1f],
+                        TransMin = [-0.005f, -0.006f, -0.004f],
+                        TransMax = [0.005f, 0.006f, 0.004f],
+                        TransToRot = [0f, 0f, 0f, 10f, 0f, 0f, 0f, 0f, 0f],
+                    },
+                ],
+                Extremes = new Dictionary<string, List<BoneDeltaEntry>>(StringComparer.Ordinal)
+                {
+                    ["jaw"] =
+                    [
+                        new BoneDeltaEntry
+                        {
+                            BoneName = "j_f_ago",
+                            Translation = [0f, 0f, 0f],
+                            Rotation = [0f, 0f, -0.2f, -0.9797959f],
+                        },
+                    ],
+                },
+            },
+        };
+
+        string json = ProfileSerializer.Serialize(profile);
+        Assert.Contains("\"faceRig\"", json, StringComparison.Ordinal);
+
+        RigPoseProfile parsed = ProfileSerializer.Deserialize(json);
+        Assert.True(parsed.HasFaceRig);
+        Assert.Equal(12, parsed.FaceRig!.AnimationsSampled);
+        Assert.Equal(340, parsed.FaceRig.FramesSampled);
+        Assert.Equal(2, parsed.FaceRig.Bones.Count);
+        Assert.Equal(1f, parsed.FaceRig.Bones[0].RefRotation[3], 5);
+        Assert.Equal(10f, parsed.FaceRig.Bones[1].TransToRot[3], 5);
+        Assert.True(parsed.FaceRig.Extremes["jaw"][0].Rotation[3] >= 0f);
+    }
+
+    [Fact]
+    public void Validate_RejectsInvalidFaceRigParentAndArrayLengths()
+    {
+        var invalid = CreateValidProfile() with
+        {
+            FaceRig = new FaceRigData
+            {
+                Bones =
+                [
+                    new FaceRigBone
+                    {
+                        Name = "j_f_ago",
+                        ParentIndex = 5,
+                        TransToRot = [1f, 2f],
+                    },
+                ],
+            },
+        };
+
+        ProfileValidationResult validation = ProfileSerializer.Validate(invalid);
+        Assert.False(validation.IsValid);
+        Assert.Contains(validation.Errors, static e => e.Contains("parentIndex", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(validation.Errors, static e => e.Contains("transToRot", StringComparison.OrdinalIgnoreCase));
+    }
+
     private static RigPoseProfile CreateValidProfile()
     {
         return new RigPoseProfile

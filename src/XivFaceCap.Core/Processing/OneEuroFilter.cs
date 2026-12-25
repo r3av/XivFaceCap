@@ -293,3 +293,127 @@ public sealed class FaceSignalFilter
         }
     }
 }
+
+/// <summary>
+/// Applies adaptive One Euro smoothing to Posegraph geometric measurements and only the
+/// subset of canonical 468 landmarks used by follow bones, measurement, and mirroring.
+/// </summary>
+public sealed class LandmarkDisplacementFilter
+{
+    private const float MaxMinCutoff = 6.0f;
+    private const float MinMinCutoff = 0.5f;
+    private const float MaxBeta = 1.5f;
+    private const float MinBeta = 0.05f;
+    private const float DefaultDCutoff = 1.0f;
+
+    private readonly OneEuroFilter _eyeOpenLeft = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+    private readonly OneEuroFilter _eyeOpenRight = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+    private readonly OneEuroFilter _lowerLidLeft = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+    private readonly OneEuroFilter _lowerLidRight = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+    private readonly OneEuroFilter _jawOpen = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+    private readonly OneEuroFilter _lipsApart = new(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+
+    private readonly OneEuroFilter[] _trackedX;
+    private readonly OneEuroFilter[] _trackedY;
+
+    public LandmarkDisplacementFilter()
+    {
+        int count = CanonicalFaceData.TrackedLandmarkIndices.Length;
+        _trackedX = new OneEuroFilter[count];
+        _trackedY = new OneEuroFilter[count];
+        for (int i = 0; i < count; i++)
+        {
+            _trackedX[i] = new OneEuroFilter(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+            _trackedY[i] = new OneEuroFilter(MaxMinCutoff, MaxBeta, DefaultDCutoff);
+        }
+    }
+
+    public void Filter(
+        in FaceMeasurements inputMeasures,
+        ReadOnlySpan<Vector3> inputDisplacements,
+        float smoothing,
+        float deltaSeconds,
+        out FaceMeasurements outputMeasures,
+        Span<Vector3> outputDisplacements)
+    {
+        ReadOnlySpan<int> tracked = CanonicalFaceData.TrackedLandmarkIndices;
+        float safeSmoothing = float.IsFinite(smoothing) ? Math.Clamp(smoothing, 0f, 1f) : 0f;
+
+        if (safeSmoothing <= 0f)
+        {
+            _eyeOpenLeft.Seed(inputMeasures.EyeOpenLeft);
+            _eyeOpenRight.Seed(inputMeasures.EyeOpenRight);
+            _lowerLidLeft.Seed(inputMeasures.LowerLidLeft);
+            _lowerLidRight.Seed(inputMeasures.LowerLidRight);
+            _jawOpen.Seed(inputMeasures.JawOpen);
+            _lipsApart.Seed(inputMeasures.LipsApart);
+            outputMeasures = inputMeasures;
+
+            inputDisplacements[..CanonicalFaceData.VertexCount].CopyTo(outputDisplacements);
+            for (int i = 0; i < tracked.Length; i++)
+            {
+                Vector3 d = inputDisplacements[tracked[i]];
+                _trackedX[i].Seed(d.X);
+                _trackedY[i].Seed(d.Y);
+            }
+
+            return;
+        }
+
+        float minCutoff = MaxMinCutoff * MathF.Pow(MinMinCutoff / MaxMinCutoff, safeSmoothing);
+        float beta = MaxBeta * MathF.Pow(MinBeta / MaxBeta, safeSmoothing);
+
+        Configure(_eyeOpenLeft, minCutoff, beta);
+        Configure(_eyeOpenRight, minCutoff, beta);
+        Configure(_lowerLidLeft, minCutoff, beta);
+        Configure(_lowerLidRight, minCutoff, beta);
+        Configure(_jawOpen, minCutoff, beta);
+        Configure(_lipsApart, minCutoff, beta);
+
+        outputMeasures = inputMeasures with
+        {
+            EyeOpenLeft = _eyeOpenLeft.Filter(inputMeasures.EyeOpenLeft, deltaSeconds),
+            EyeOpenRight = _eyeOpenRight.Filter(inputMeasures.EyeOpenRight, deltaSeconds),
+            LowerLidLeft = _lowerLidLeft.Filter(inputMeasures.LowerLidLeft, deltaSeconds),
+            LowerLidRight = _lowerLidRight.Filter(inputMeasures.LowerLidRight, deltaSeconds),
+            JawOpen = _jawOpen.Filter(inputMeasures.JawOpen, deltaSeconds),
+            LipsApart = _lipsApart.Filter(inputMeasures.LipsApart, deltaSeconds),
+        };
+
+        inputDisplacements[..CanonicalFaceData.VertexCount].CopyTo(outputDisplacements);
+        for (int i = 0; i < tracked.Length; i++)
+        {
+            int vid = tracked[i];
+            Vector3 d = inputDisplacements[vid];
+            Configure(_trackedX[i], minCutoff, beta);
+            Configure(_trackedY[i], minCutoff, beta);
+            outputDisplacements[vid] = new Vector3(
+                _trackedX[i].Filter(d.X, deltaSeconds),
+                _trackedY[i].Filter(d.Y, deltaSeconds),
+                d.Z);
+        }
+    }
+
+    public void Reset()
+    {
+        _eyeOpenLeft.Reset();
+        _eyeOpenRight.Reset();
+        _lowerLidLeft.Reset();
+        _lowerLidRight.Reset();
+        _jawOpen.Reset();
+        _lipsApart.Reset();
+
+        for (int i = 0; i < _trackedX.Length; i++)
+        {
+            _trackedX[i].Reset();
+            _trackedY[i].Reset();
+        }
+    }
+
+    private static void Configure(OneEuroFilter filter, float minCutoff, float beta)
+    {
+        filter.MinCutoff = minCutoff;
+        filter.Beta = beta;
+        filter.DCutoff = DefaultDCutoff;
+    }
+}

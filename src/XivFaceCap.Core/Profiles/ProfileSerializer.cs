@@ -111,6 +111,11 @@ public static class ProfileSerializer
             }
         }
 
+        if (profile.FaceRig is not null)
+        {
+            ValidateFaceRig(profile.FaceRig, errors);
+        }
+
         return new ProfileValidationResult(errors.Count == 0, errors);
     }
 
@@ -178,42 +183,207 @@ public static class ProfileSerializer
         File.WriteAllText(path, json, Utf8NoBom);
     }
 
+    private static void ValidateFaceRig(FaceRigData faceRig, List<string> errors)
+    {
+        if (faceRig.Bones is null)
+        {
+            errors.Add("faceRig.bones cannot be null.");
+            return;
+        }
+
+        int boneCount = faceRig.Bones.Count;
+        for (int i = 0; i < boneCount; i++)
+        {
+            FaceRigBone? bone = faceRig.Bones[i];
+            if (bone is null)
+            {
+                errors.Add($"faceRig.bones[{i}] cannot be null.");
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(bone.Name))
+            {
+                errors.Add($"faceRig.bones[{i}] has an empty name.");
+            }
+
+            if (bone.ParentIndex < -1 || bone.ParentIndex >= boneCount)
+            {
+                errors.Add($"faceRig.bones[{i}] has invalid parentIndex '{bone.ParentIndex}' for {boneCount} bones.");
+            }
+
+            ValidateFloatArray(bone.RefTranslation, 3, $"faceRig.bones[{i}].refTranslation", errors);
+            ValidateQuaternionArray(bone.RefRotation, $"faceRig.bones[{i}].refRotation", errors);
+            ValidateFloatArray(bone.RotMin, 3, $"faceRig.bones[{i}].rotMin", errors);
+            ValidateFloatArray(bone.RotMax, 3, $"faceRig.bones[{i}].rotMax", errors);
+            ValidateFloatArray(bone.TransMin, 3, $"faceRig.bones[{i}].transMin", errors);
+            ValidateFloatArray(bone.TransMax, 3, $"faceRig.bones[{i}].transMax", errors);
+            ValidateFloatArray(bone.TransToRot, 9, $"faceRig.bones[{i}].transToRot", errors);
+        }
+
+        if (faceRig.Extremes is null)
+        {
+            errors.Add("faceRig.extremes cannot be null.");
+            return;
+        }
+
+        foreach (KeyValuePair<string, List<BoneDeltaEntry>> pair in faceRig.Extremes)
+        {
+            if (string.IsNullOrWhiteSpace(pair.Key))
+            {
+                errors.Add("faceRig.extremes contains an empty key.");
+                continue;
+            }
+
+            List<BoneDeltaEntry>? entryList = pair.Value;
+            if (entryList is null)
+            {
+                errors.Add($"faceRig.extremes['{pair.Key}'] cannot be null.");
+                continue;
+            }
+
+            for (int i = 0; i < entryList.Count; i++)
+            {
+                BoneDeltaEntry? entry = entryList[i];
+                if (entry is null)
+                {
+                    errors.Add($"faceRig.extremes['{pair.Key}'][{i}] cannot be null.");
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(entry.BoneName))
+                {
+                    errors.Add($"faceRig.extremes['{pair.Key}'][{i}] has an empty boneName.");
+                }
+
+                ValidateFloatArray(entry.Translation, 3, $"faceRig.extremes['{pair.Key}'][{i}].translation", errors);
+                ValidateQuaternionArray(entry.Rotation, $"faceRig.extremes['{pair.Key}'][{i}].rotation", errors);
+            }
+        }
+    }
+
+    private static void ValidateFloatArray(float[]? values, int expectedLength, string label, List<string> errors)
+    {
+        if (values is null || values.Length != expectedLength)
+        {
+            errors.Add($"{label} must have length {expectedLength}.");
+        }
+        else if (!AreAllFinite(values))
+        {
+            errors.Add($"{label} has non-finite values.");
+        }
+    }
+
+    private static void ValidateQuaternionArray(float[]? values, string label, List<string> errors)
+    {
+        if (values is null || values.Length != 4)
+        {
+            errors.Add($"{label} must have length 4.");
+        }
+        else if (!AreAllFinite(values))
+        {
+            errors.Add($"{label} has non-finite values.");
+        }
+        else
+        {
+            float lengthSquared = ComputeLengthSquared(values);
+            if (!float.IsFinite(lengthSquared) || lengthSquared < MinQuaternionLengthSquared)
+            {
+                errors.Add($"{label} has a zero-length quaternion.");
+            }
+        }
+    }
+
     private static RigPoseProfile NormalizeCopy(RigPoseProfile profile)
     {
         Dictionary<string, List<BoneDeltaEntry>> entries = new(profile.Entries.Count, StringComparer.Ordinal);
 
         foreach (KeyValuePair<string, List<BoneDeltaEntry>> pair in profile.Entries.OrderBy(static kv => kv.Key, StringComparer.Ordinal))
         {
-            List<BoneDeltaEntry> normalizedList = new(pair.Value.Count);
-            foreach (BoneDeltaEntry entry in pair.Value)
-            {
-                float length = MathF.Sqrt(ComputeLengthSquared(entry.Rotation));
-                float invLength = 1f / length;
-                float x = entry.Rotation[0] * invLength;
-                float y = entry.Rotation[1] * invLength;
-                float z = entry.Rotation[2] * invLength;
-                float w = entry.Rotation[3] * invLength;
-
-                if (w < 0f)
-                {
-                    x = -x;
-                    y = -y;
-                    z = -z;
-                    w = -w;
-                }
-
-                normalizedList.Add(new BoneDeltaEntry
-                {
-                    BoneName = entry.BoneName,
-                    Translation = [entry.Translation[0], entry.Translation[1], entry.Translation[2]],
-                    Rotation = [NormalizeZero(x), NormalizeZero(y), NormalizeZero(z), NormalizeZero(w)],
-                });
-            }
-
-            entries[pair.Key] = normalizedList;
+            entries[pair.Key] = NormalizeDeltaList(pair.Value);
         }
 
-        return profile with { Entries = entries };
+        FaceRigData? normalizedRig = profile.FaceRig is null ? null : NormalizeFaceRig(profile.FaceRig);
+        return profile with { Entries = entries, FaceRig = normalizedRig };
+    }
+
+    private static FaceRigData NormalizeFaceRig(FaceRigData rig)
+    {
+        var bones = new List<FaceRigBone>(rig.Bones.Count);
+        for (int i = 0; i < rig.Bones.Count; i++)
+        {
+            FaceRigBone bone = rig.Bones[i];
+            bones.Add(new FaceRigBone
+            {
+                Name = bone.Name,
+                ParentIndex = bone.ParentIndex,
+                RefTranslation = CopyFloatArray(bone.RefTranslation),
+                RefRotation = NormalizeQuaternionArray(bone.RefRotation),
+                RotMin = CopyFloatArray(bone.RotMin),
+                RotMax = CopyFloatArray(bone.RotMax),
+                TransMin = CopyFloatArray(bone.TransMin),
+                TransMax = CopyFloatArray(bone.TransMax),
+                TransToRot = CopyFloatArray(bone.TransToRot),
+            });
+        }
+
+        var extremes = new Dictionary<string, List<BoneDeltaEntry>>(rig.Extremes.Count, StringComparer.Ordinal);
+        foreach (KeyValuePair<string, List<BoneDeltaEntry>> pair in rig.Extremes.OrderBy(static kv => kv.Key, StringComparer.Ordinal))
+        {
+            extremes[pair.Key] = NormalizeDeltaList(pair.Value);
+        }
+
+        return rig with
+        {
+            Bones = bones,
+            Extremes = extremes,
+        };
+    }
+
+    private static List<BoneDeltaEntry> NormalizeDeltaList(List<BoneDeltaEntry> source)
+    {
+        var normalizedList = new List<BoneDeltaEntry>(source.Count);
+        foreach (BoneDeltaEntry entry in source)
+        {
+            normalizedList.Add(new BoneDeltaEntry
+            {
+                BoneName = entry.BoneName,
+                Translation = CopyFloatArray(entry.Translation),
+                Rotation = NormalizeQuaternionArray(entry.Rotation),
+            });
+        }
+
+        return normalizedList;
+    }
+
+    private static float[] CopyFloatArray(float[] source)
+    {
+        var copy = new float[source.Length];
+        for (int i = 0; i < source.Length; i++)
+        {
+            copy[i] = NormalizeZero(source[i]);
+        }
+
+        return copy;
+    }
+
+    private static float[] NormalizeQuaternionArray(float[] source)
+    {
+        float length = MathF.Sqrt(ComputeLengthSquared(source));
+        float invLength = 1f / length;
+        float x = source[0] * invLength;
+        float y = source[1] * invLength;
+        float z = source[2] * invLength;
+        float w = source[3] * invLength;
+
+        if (w < 0f)
+        {
+            x = -x;
+            y = -y;
+            z = -z;
+            w = -w;
+        }
+
+        return [NormalizeZero(x), NormalizeZero(y), NormalizeZero(z), NormalizeZero(w)];
     }
 
     private static bool AreAllFinite(float[] values)

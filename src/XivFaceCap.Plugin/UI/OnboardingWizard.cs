@@ -537,7 +537,8 @@ public sealed class OnboardingWizard
     {
         AutoBootstrapStatus status = _skeletonScanner.BootstrapStatus;
         if (status.State != AutoBootstrapState.Completed
-            || status.GeneratedProfile is not { Entries.Count: > 0 } profile
+            || status.GeneratedProfile is not { } profile
+            || (!profile.HasFaceRig && profile.Entries.Count == 0)
             || ReferenceEquals(profile, _lastAutoExportedProfile))
         {
             return;
@@ -545,9 +546,13 @@ public sealed class OnboardingWizard
 
         _lastAutoExportedProfile = profile;
         _profileError = string.Empty;
-        _profileNotice = string.Create(
-            CultureInfo.InvariantCulture,
-            $"Saved and activated your face scan '{profile.Id}' ({profile.Entries.Count} expressions).");
+        _profileNotice = profile.HasFaceRig
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"Saved and activated Posegraph face rig '{profile.Id}' ({profile.FaceRig!.Bones.Count} bones, {profile.FaceRig.AnimationsSampled} anims).")
+            : string.Create(
+                CultureInfo.InvariantCulture,
+                $"Saved and activated your face scan '{profile.Id}' ({profile.Entries.Count} expressions).");
     }
 
     private void CompleteWizard(Action onCompleted)

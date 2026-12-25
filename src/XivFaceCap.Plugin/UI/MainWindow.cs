@@ -20,7 +20,8 @@ public sealed record ProfileListEntry(
     byte TribeId,
     byte Gender,
     byte HeadId,
-    int EntryCount);
+    int EntryCount,
+    bool HasFaceRig = false);
 
 /// <summary>
 /// Callback bundle supplied by the plugin host to decouple UI views from service lifecycle ownership.
@@ -810,6 +811,11 @@ public sealed class MainWindow : Window
         AutoBootstrapStatus status = _skeletonScanner.BootstrapStatus;
         bool isRunning = status.State == AutoBootstrapState.Running;
 
+        if (activeEntry is { HasFaceRig: true })
+        {
+            UiHelpers.StatusPill("Posegraph Geometric Rig", StatusColors.Connected);
+        }
+
         if (legacyDirty)
         {
             ImGui.Spacing();
@@ -822,11 +828,11 @@ public sealed class MainWindow : Window
             ImGui.Spacing();
             DrawWarningBanner(
                 "emptyProfileWarn",
-                "Active profile has 0 facial expression mappings. Head tracking still works, but mouth, jaw, blinking, and smiles require running \"Scan Face (Instant)\" in GPose.");
+                "Active profile has 0 facial expression mappings. Head tracking still works, but mouth, jaw, blinking, and smiles require running \"Scan Face (Posegraph)\" in GPose.");
         }
 
         ImGui.Spacing();
-        string scanButtonLabel = hasLoadedExpressions ? "Re-scan Face" : "Scan Face (Instant)";
+        string scanButtonLabel = hasLoadedExpressions ? "Re-scan Face" : "Scan Face (Posegraph)";
         ImGui.BeginDisabled(actor is null || isRunning);
         if (ImGui.Button($"{scanButtonLabel}###liveScanFaceBtn", Vector2.Zero) && actor is not null)
         {

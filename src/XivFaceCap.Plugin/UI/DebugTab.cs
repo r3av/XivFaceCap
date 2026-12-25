@@ -212,7 +212,7 @@ public sealed class DebugTab
         }
 
         ImGui.SameLine();
-        if (ImGui.Button("Run Instant Face Scan (PAP)", Vector2.Zero) && actor is not null)
+        if (ImGui.Button("Run Posegraph Face Scan (All PAPs)", Vector2.Zero) && actor is not null)
         {
             ExecuteAutoBootstrap(actor);
         }
@@ -348,10 +348,26 @@ public sealed class DebugTab
         {
             int mappedShapes = activeProfile.Entries.Count;
             int genuineCount = DawntrailFacialBones.CountGenuineExpressionEntries(activeProfile);
-            ImGui.TextUnformatted(
-                string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Active Profile: {activeProfile.Id} ({mappedShapes} shapes, {genuineCount} genuine j_f_* deltas)"));
+            if (activeProfile.HasFaceRig && activeProfile.FaceRig is { } rig)
+            {
+                FaceTrackingFrame latest = _getLatestFrame();
+                string solverMode = latest.HasLandmarks
+                    ? "Webcam Landmarks (468 pts)"
+                    : "ARKit-52 Rig Mode";
+                ImGui.TextUnformatted(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Active Profile: {activeProfile.Id} [Posegraph Rig: {rig.Bones.Count} bones, {rig.Extremes.Count}/7 extremes, {rig.AnimationsSampled} anims, {rig.FramesSampled} frames]"));
+                UiHelpers.ColoredText(StatusColors.Connected, $"Solver Mode: {solverMode}");
+            }
+            else
+            {
+                ImGui.TextUnformatted(
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Active Profile: {activeProfile.Id} ({mappedShapes} shapes, {genuineCount} genuine j_f_* deltas)"));
+                UiHelpers.ColoredText(StatusColors.Muted, "Solver Mode: Legacy Pose Deltas (re-scan for Posegraph Rig)");
+            }
 
             if (ImGui.Button("Copy Active Profile JSON", Vector2.Zero))
             {

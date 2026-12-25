@@ -1,4 +1,5 @@
 using System.Numerics;
+using XivFaceCap.Core.Processing;
 
 namespace XivFaceCap.Core.Model;
 
@@ -8,6 +9,7 @@ namespace XivFaceCap.Core.Model;
 public sealed class FaceTrackingFrame
 {
     private readonly float[] _weights;
+    private readonly Vector2[] _landmarks2D;
 
     private FaceTrackingFrame(
         float[] weights,
@@ -15,7 +17,8 @@ public sealed class FaceTrackingFrame
         Quaternion leftEyeRotation,
         Quaternion rightEyeRotation,
         long timestampUtcTicks,
-        TrackingSourceKind source)
+        TrackingSourceKind source,
+        Vector2[] landmarks2D)
     {
         _weights = weights;
         HeadRotation = headRotation;
@@ -23,6 +26,7 @@ public sealed class FaceTrackingFrame
         RightEyeRotation = rightEyeRotation;
         TimestampUtcTicks = timestampUtcTicks;
         Source = source;
+        _landmarks2D = landmarks2D;
     }
 
     public static FaceTrackingFrame Neutral { get; } = new(
@@ -31,9 +35,14 @@ public sealed class FaceTrackingFrame
         Quaternion.Identity,
         Quaternion.Identity,
         0L,
-        TrackingSourceKind.None);
+        TrackingSourceKind.None,
+        []);
 
     public ReadOnlySpan<float> Weights => _weights;
+
+    public ReadOnlySpan<Vector2> Landmarks2D => _landmarks2D;
+
+    public bool HasLandmarks => _landmarks2D.Length >= CanonicalFaceData.VertexCount;
 
     public float this[BlendShapeId id]
     {
@@ -60,7 +69,8 @@ public sealed class FaceTrackingFrame
     public TrackingSourceKind Source { get; }
 
     /// <summary>
-    /// Creates an immutable frame by copying and sanitizing weights into [0, 1] and normalizing rotations.
+    /// Creates an immutable frame by copying and sanitizing weights into [0, 1], normalizing rotations,
+    /// and optionally copying isotropic 2D image landmarks (at least 468 points).
     /// </summary>
     public static FaceTrackingFrame Create(
         ReadOnlySpan<float> weights,
@@ -68,7 +78,8 @@ public sealed class FaceTrackingFrame
         Quaternion leftEyeRotation,
         Quaternion rightEyeRotation,
         long timestampUtcTicks,
-        TrackingSourceKind source)
+        TrackingSourceKind source,
+        ReadOnlyMemory<Vector2> landmarks2D = default)
     {
         if (weights.Length != BlendShapeNames.Count)
         {
@@ -82,13 +93,38 @@ public sealed class FaceTrackingFrame
             copy[i] = float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
         }
 
+        Vector2[] landmarkCopy = SanitizeLandmarks(landmarks2D.Span);
+
         return new FaceTrackingFrame(
             copy,
             SanitizeQuaternion(headRotation),
             SanitizeQuaternion(leftEyeRotation),
             SanitizeQuaternion(rightEyeRotation),
             timestampUtcTicks,
-            source);
+            source,
+            landmarkCopy);
+    }
+
+    private static Vector2[] SanitizeLandmarks(ReadOnlySpan<Vector2> input)
+    {
+        if (input.Length < CanonicalFaceData.VertexCount)
+        {
+            return [];
+        }
+
+        var copy = new Vector2[input.Length];
+        for (int i = 0; i < input.Length; i++)
+        {
+            Vector2 pt = input[i];
+            if (!float.IsFinite(pt.X) || !float.IsFinite(pt.Y))
+            {
+                return [];
+            }
+
+            copy[i] = pt;
+        }
+
+        return copy;
     }
 
     private static Quaternion SanitizeQuaternion(Quaternion q)

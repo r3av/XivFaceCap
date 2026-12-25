@@ -16,6 +16,8 @@ public sealed class NeutralCalibrator
 
     private readonly float[] _baselineWeights = new float[BlendShapeNames.Count];
     private readonly double[] _weightSums = new double[BlendShapeNames.Count];
+    private readonly Vector3[] _baselineAligned = new Vector3[CanonicalFaceData.VertexCount];
+    private readonly double[] _alignedSums = new double[CanonicalFaceData.VertexCount * 3];
 
     private double _headSumX;
     private double _headSumY;
@@ -24,6 +26,7 @@ public sealed class NeutralCalibrator
     private Quaternion _referenceHead = Quaternion.Identity;
     private bool _hasReferenceHead;
     private int _sampleCount;
+    private int _landmarkSampleCount;
     private double _durationSeconds = DefaultDurationSeconds;
     private double _elapsedSeconds;
 
@@ -31,9 +34,13 @@ public sealed class NeutralCalibrator
 
     public bool IsCalibrated { get; private set; }
 
+    public bool HasBaselineLandmarks { get; private set; }
+
     public float Progress { get; private set; }
 
     public ReadOnlySpan<float> BaselineWeights => _baselineWeights;
+
+    public ReadOnlySpan<Vector3> BaselineAlignedLandmarks => _baselineAligned;
 
     public Quaternion BaselineHeadRotation { get; private set; } = Quaternion.Identity;
 
@@ -48,7 +55,7 @@ public sealed class NeutralCalibrator
         Progress = 0f;
     }
 
-    public void Sample(FaceTrackingFrame raw, float deltaSeconds)
+    public void Sample(FaceTrackingFrame raw, float deltaSeconds, ReadOnlySpan<Vector3> alignedLandmarks = default)
     {
         ArgumentNullException.ThrowIfNull(raw);
 
@@ -62,6 +69,34 @@ public sealed class NeutralCalibrator
         {
             float value = weights[i];
             _weightSums[i] += float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
+        }
+
+        if (alignedLandmarks.Length >= CanonicalFaceData.VertexCount)
+        {
+            bool allFinite = true;
+            for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+            {
+                Vector3 pt = alignedLandmarks[i];
+                if (!float.IsFinite(pt.X) || !float.IsFinite(pt.Y) || !float.IsFinite(pt.Z))
+                {
+                    allFinite = false;
+                    break;
+                }
+            }
+
+            if (allFinite)
+            {
+                for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+                {
+                    Vector3 pt = alignedLandmarks[i];
+                    int offset = i * 3;
+                    _alignedSums[offset] += pt.X;
+                    _alignedSums[offset + 1] += pt.Y;
+                    _alignedSums[offset + 2] += pt.Z;
+                }
+
+                _landmarkSampleCount++;
+            }
         }
 
         Quaternion head = SanitizeQuaternion(raw.HeadRotation);
@@ -141,16 +176,19 @@ public sealed class NeutralCalibrator
     public void Reset()
     {
         Array.Clear(_baselineWeights);
+        Array.Clear(_baselineAligned);
         ClearAccumulators();
         BaselineHeadRotation = Quaternion.Identity;
         IsCalibrating = false;
         IsCalibrated = false;
+        HasBaselineLandmarks = false;
         Progress = 0f;
     }
 
     private void ClearAccumulators()
     {
         Array.Clear(_weightSums);
+        Array.Clear(_alignedSums);
         _headSumX = 0.0;
         _headSumY = 0.0;
         _headSumZ = 0.0;
@@ -158,6 +196,7 @@ public sealed class NeutralCalibrator
         _referenceHead = Quaternion.Identity;
         _hasReferenceHead = false;
         _sampleCount = 0;
+        _landmarkSampleCount = 0;
         _elapsedSeconds = 0.0;
     }
 
@@ -180,6 +219,21 @@ public sealed class NeutralCalibrator
 
             BaselineHeadRotation = EnsurePositiveW(SanitizeQuaternion(meanHead));
             IsCalibrated = true;
+        }
+
+        if (_landmarkSampleCount > 0)
+        {
+            double invLandmarkCount = 1.0 / _landmarkSampleCount;
+            for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+            {
+                int offset = i * 3;
+                _baselineAligned[i] = new Vector3(
+                    (float)(_alignedSums[offset] * invLandmarkCount),
+                    (float)(_alignedSums[offset + 1] * invLandmarkCount),
+                    (float)(_alignedSums[offset + 2] * invLandmarkCount));
+            }
+
+            HasBaselineLandmarks = true;
         }
 
         IsCalibrating = false;

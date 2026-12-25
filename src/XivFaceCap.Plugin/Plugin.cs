@@ -344,7 +344,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
         _skeletonScanner.TickAutoBootstrap(actor, deltaSeconds);
 
         AutoBootstrapStatus bootstrapStatus = _skeletonScanner.BootstrapStatus;
-        if (bootstrapStatus is { State: AutoBootstrapState.Completed, GeneratedProfile: { Entries.Count: > 0 } generated }
+        if (bootstrapStatus is { State: AutoBootstrapState.Completed, GeneratedProfile: { } generated }
+            && (generated.HasFaceRig || generated.Entries.Count > 0)
             && !ReferenceEquals(generated, _lastAutoActivatedProfile))
         {
             _lastAutoActivatedProfile = generated;
@@ -683,7 +684,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
                 try
                 {
                     RigPoseProfile profile = ProfileSerializer.LoadFromFile(filePath);
-                    int entryCount = DawntrailFacialBones.CountGenuineExpressionEntries(profile);
+                    int entryCount = profile.HasFaceRig
+                        ? profile.FaceRig!.Bones.Count
+                        : DawntrailFacialBones.CountGenuineExpressionEntries(profile);
 
                     entries.Add(new ProfileListEntry(
                         profile.Id,
@@ -692,7 +695,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
                         profile.TribeId,
                         profile.Gender,
                         profile.HeadId,
-                        entryCount));
+                        entryCount,
+                        profile.HasFaceRig));
                 }
                 catch (Exception ex)
                 {

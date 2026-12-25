@@ -463,4 +463,108 @@ public sealed class TrackingPipelineTests
         Assert.Equal(0.0075f, leftLip.TranslationDelta.Y, 4);
         Assert.Equal(0.0075f, rightLip.TranslationDelta.Y, 4);
     }
+
+    [Fact]
+    public void Process_FaceRigWithWebcamLandmarks_SupportsCalibrationSymmetryMirrorAndConjugateGaze()
+    {
+        RigPoseProfile profile = FaceRigSolverTests.BuildSyntheticProfile();
+        MacroSettings settings = MacroSettings.Default with
+        {
+            Smoothing = 0f,
+            NeutralDeadzone = 0f,
+            HeadBodyFollow = 1f,
+            BlinkLinkMode = BlinkLinkMode.Off,
+            SideFaceSymmetry = true,
+            SideFaceSymmetryYawDegrees = 25f,
+            MirrorMode = false,
+            EnableGaze = true,
+        };
+
+        var rigProbe = new FaceRigSolver();
+        rigProbe.SetProfile(profile);
+        Assert.True(rigProbe.TryGetMappedLandmark("j_f_uslip_l", out int vl));
+        Assert.True(rigProbe.TryGetMappedLandmark("j_f_uslip_r", out int vr));
+
+        var pipeline = new TrackingPipeline(profile, settings);
+        Assert.True(pipeline.IsUsingFaceRig);
+
+        static Vector2[] Project(ReadOnlySpan<Vector3> pts, Quaternion rot, float scale = 24f)
+        {
+            var lm = new Vector2[CanonicalFaceData.VertexCount];
+            for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
+            {
+                Vector3 r = Vector3.Transform(pts[i], rot);
+                lm[i] = new Vector2((r.X * scale) + 320f, (-r.Y * scale) + 240f);
+            }
+
+            return lm;
+        }
+
+        // Personal resting baseline has a slight resting smile offset of +0.25 cm on left corner.
+        var restingPts = CanonicalFaceData.NeutralVertices.ToArray();
+        restingPts[vl] += new Vector3(0f, 0.25f, 0f);
+        Vector2[] restingLm = Project(restingPts, Quaternion.Identity);
+
+        var weights = new float[BlendShapeNames.Count];
+        long t0 = TimeSpan.TicksPerSecond * 10;
+        FaceTrackingFrame restFrame = FaceTrackingFrame.Create(
+            weights, Quaternion.Identity, Quaternion.Identity, Quaternion.Identity, t0, TrackingSourceKind.BrowserWebcam, restingLm);
+
+        pipeline.BeginCalibration(0.2);
+        pipeline.Process(restFrame, t0, t0, 0.25f, 1.0f);
+
+        // Resting frame after personal calibration should emit zero corner delta.
+        TrackingPipelineResult afterCal = pipeline.Process(restFrame, t0, t0, 1f / 60f, 1.0f);
+        Assert.DoesNotContain(afterCal.BoneDeltas, static d => d.BoneName == "j_f_uslip_l");
+
+        // Now turn head +45° left (right eye faces camera, left occluded) with right corner raised and looking left.
+        Quaternion yaw45 = Quaternion.Normalize(Quaternion.CreateFromAxisAngle(Vector3.UnitY, 45f * (MathF.PI / 180f)));
+        var smilePts = (Vector3[])restingPts.Clone();
+        smilePts[vr] += new Vector3(0f, 0.45f, 0f);
+        Vector2[] smileLm = Project(smilePts, yaw45);
+        weights[(int)BlendShapeId.EyeLookInRight] = 0.7f;
+        FaceTrackingFrame smileFrame = FaceTrackingFrame.Create(
+            weights, yaw45, Quaternion.Identity, Quaternion.Identity, t0, TrackingSourceKind.BrowserWebcam, smileLm);
+
+        TrackingPipelineResult symResult = pipeline.Process(smileFrame, t0, t0, 1f / 60f, 1.0f);
+        Assert.Contains(symResult.BoneDeltas, static d => d.BoneName == "j_f_uslip_r" && d.TranslationDelta.Y > 0.001f);
+        Assert.Contains(symResult.BoneDeltas, static d => d.BoneName == "j_f_uslip_l" && d.TranslationDelta.Y > 0.001f);
+        (_, float gazeYawDeg, _) = TrackingPipeline.ExtractPitchYawRollDegrees(symResult.ConditionedFrame.LeftEyeRotation);
+        Assert.True(gazeYawDeg > 5f, $"Expected synthesized conjugate gaze yaw > 5°, got {gazeYawDeg}.");
+
+        // MirrorMode swaps asymmetric displacements cleanly when SideFaceSymmetry is off.
+        pipeline.UpdateSettings(settings with { SideFaceSymmetry = false, MirrorMode = true });
+        var asymPts = (Vector3[])restingPts.Clone();
+        asymPts[vl] += new Vector3(0f, 0.5f, 0f);
+        Vector2[] asymLm = Project(asymPts, Quaternion.Identity);
+        FaceTrackingFrame asymFrame = FaceTrackingFrame.Create(
+            new float[BlendShapeNames.Count], Quaternion.Identity, Quaternion.Identity, Quaternion.Identity, t0, TrackingSourceKind.BrowserWebcam, asymLm);
+
+        TrackingPipelineResult mirrored = pipeline.Process(asymFrame, t0, t0, 1f / 60f, 1.0f);
+        Assert.Contains(mirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_r" && d.TranslationDelta.Y > 0.001f);
+        Assert.DoesNotContain(mirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_l");
+    }
+
+    [Fact]
+    public void Process_FaceRigWithBlendShapeOnlyProvider_DrivesSynthesizedRig()
+    {
+        var pipeline = new TrackingPipeline(
+            FaceRigSolverTests.BuildSyntheticProfile(),
+            MacroSettings.Default with { Smoothing = 0f, NeutralDeadzone = 0f, SideFaceSymmetry = false, MirrorMode = false });
+
+        var weights = new float[BlendShapeNames.Count];
+        weights[(int)BlendShapeId.JawOpen] = 0.5f;
+        weights[(int)BlendShapeId.MouthSmileLeft] = 0.7f;
+        weights[(int)BlendShapeId.EyeBlinkRight] = 1.0f;
+
+        long now = TimeSpan.TicksPerSecond * 10;
+        FaceTrackingFrame frame = FaceTrackingFrame.Create(
+            weights, Quaternion.Identity, Quaternion.Identity, Quaternion.Identity, now, TrackingSourceKind.VTubeStudioIos);
+
+        TrackingPipelineResult result = pipeline.Process(frame, now, now, 1f / 60f, 1.0f);
+        Assert.Contains(result.BoneDeltas, static d => d.BoneName == "j_f_ago");
+        Assert.Contains(result.BoneDeltas, static d => d.BoneName == "j_f_uslip_l" && d.TranslationDelta.Y > 0.001f);
+        Assert.Contains(result.BoneDeltas, static d => d.BoneName == "j_f_mabup_01_r");
+        Assert.DoesNotContain(result.BoneDeltas, static d => d.BoneName == "j_f_uslip_r");
+    }
 }
