@@ -105,6 +105,8 @@ const state = {
   accelerator: "wasm",
   isFullyAccelerated: false,
   webGpuFallbackReason: "",
+  patchedForWebGpu: false,
+  lastAcquireSigma: null,
   mediaStream: null,
   ws: null,
   wsUrl: "",
@@ -342,6 +344,267 @@ async function loadModelBytesWithCache(modelUrl) {
   return combined;
 }
 
+// Rewrites GLR-Small ops 65-71 (28x28 -> 10x10 separable downsample) in-memory so both BATCH_MATMUL ops
+// are rank-3 with matching batch=1. Works around LiteRT.js 2.6.0 WebGPU bugs (LiteRT#12978: 2-D constant
+// RHS ignores adj_x, and batch=1 RHS is not broadcast against batch=10 LHS at op 69) with zero weight copy.
+function patchGlrSmallForWebGpu(rawBytes) {
+  try {
+    if (
+      !(rawBytes instanceof Uint8Array) ||
+      rawBytes.byteLength < 64 ||
+      rawBytes[4] !== 0x54 || // 'T'
+      rawBytes[5] !== 0x46 || // 'F'
+      rawBytes[6] !== 0x4c || // 'L'
+      rawBytes[7] !== 0x33    // '3'
+    ) {
+      return { bytes: rawBytes, patched: false };
+    }
+
+    const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+    const u32 = (v, o) => v.getUint32(o, true);
+    const i32 = (v, o) => v.getInt32(o, true);
+    const u16 = (v, o) => v.getUint16(o, true);
+    const u8 = (v, o) => v.getUint8(o);
+    const field = (v, tbl, idx) => {
+      const vtable = tbl - i32(v, tbl);
+      if (vtable < 0 || vtable + 2 > v.byteLength) return 0;
+      const vlen = u16(v, vtable);
+      const offPos = 4 + idx * 2;
+      if (offPos + 2 > vlen) return 0;
+      const fo = u16(v, vtable + offPos);
+      return fo ? tbl + fo : 0;
+    };
+    const vec = (v, tbl, idx) => {
+      const f = field(v, tbl, idx);
+      if (!f) return [0, 0];
+      const base = f + u32(v, f);
+      return [base + 4, u32(v, base)];
+    };
+    const eqArr = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+    const root = u32(view, 0);
+    const [ocBase, ocCount] = vec(view, root, 1);
+    const opcodes = new Array(ocCount);
+    for (let i = 0; i < ocCount; i++) {
+      const oc = ocBase + i * 4;
+      const ocTbl = oc + u32(view, oc);
+      const f3 = field(view, ocTbl, 3);
+      const f0 = field(view, ocTbl, 0);
+      opcodes[i] = f3 ? i32(view, f3) : f0 ? u8(view, f0) : 0;
+    }
+
+    const [sgBase, sgCount] = vec(view, root, 2);
+    if (sgCount < 1) return { bytes: rawBytes, patched: false };
+    const sg = sgBase + u32(view, sgBase);
+    const [tBase] = vec(view, sg, 0);
+    const [opBase, opCount] = vec(view, sg, 3);
+    const [bufBase] = vec(view, root, 4);
+    if (opCount <= 71) return { bytes: rawBytes, patched: false };
+
+    const getOp = (oi) => {
+      const o = opBase + oi * 4;
+      const ot = o + u32(view, o);
+      const f0 = field(view, ot, 0);
+      const code = opcodes[f0 ? u32(view, f0) : 0];
+      const [inB, inN] = vec(view, ot, 1);
+      const [outB, outN] = vec(view, ot, 2);
+      const ins = new Array(inN);
+      const outs = new Array(outN);
+      for (let j = 0; j < inN; j++) ins[j] = i32(view, inB + j * 4);
+      for (let j = 0; j < outN; j++) outs[j] = i32(view, outB + j * 4);
+      let adjX = false;
+      let adjY = false;
+      if (code === 126) {
+        const f4 = field(view, ot, 4);
+        if (f4) {
+          const bo = f4 + u32(view, f4);
+          const fx = field(view, bo, 0);
+          const fy = field(view, bo, 1);
+          adjX = fx ? Boolean(u8(view, fx)) : false;
+          adjY = fy ? Boolean(u8(view, fy)) : false;
+        }
+      }
+      return { code, ins, outs, adjX, adjY };
+    };
+    const getTensorInfo = (tid) => {
+      const t = tBase + tid * 4;
+      const tt = t + u32(view, t);
+      const [sB, sN] = vec(view, tt, 0);
+      const shape = new Array(sN);
+      for (let j = 0; j < sN; j++) shape[j] = i32(view, sB + j * 4);
+      const fb = field(view, tt, 2);
+      const bid = fb ? u32(view, fb) : 0;
+      return { shape, bid };
+    };
+    const getBufI32 = (bid) => {
+      const b = bufBase + bid * 4;
+      const bt = b + u32(view, b);
+      const [dB, dN] = vec(view, bt, 0);
+      if (dN === 0 || (dN & 3) !== 0) return [];
+      const out = new Array(dN >> 2);
+      for (let j = 0; j < out.length; j++) out[j] = i32(view, dB + j * 4);
+      return out;
+    };
+
+    const expectedCodes = [22, 126, 39, 22, 126, 22, 39];
+    const ops = expectedCodes.map((_, i) => getOp(65 + i));
+    if (!ops.every((op, i) => op.code === expectedCodes[i] && op.ins.length >= 2 && op.outs.length >= 1)) {
+      return { bytes: rawBytes, patched: false };
+    }
+    if (!ops[1].adjX || ops[1].adjY || !ops[4].adjX || ops[4].adjY) {
+      return { bytes: rawBytes, patched: false };
+    }
+
+    const [x0, shape65] = ops[0].ins;
+    const t384 = ops[0].outs[0];
+    const rhs = ops[1].ins[1];
+    const t893 = ops[1].outs[0];
+    const perm67 = ops[2].ins[1];
+    const t385 = ops[2].outs[0];
+    const shape68 = ops[3].ins[1];
+    const t386 = ops[3].outs[0];
+    const t387 = ops[4].outs[0];
+    const shape70 = ops[5].ins[1];
+    const t388 = ops[5].outs[0];
+    const perm71 = ops[6].ins[1];
+    const t389 = ops[6].outs[0];
+
+    if (
+      ops[1].ins[0] !== t384 ||
+      ops[2].ins[0] !== t893 ||
+      ops[3].ins[0] !== t385 ||
+      ops[4].ins[0] !== t386 ||
+      ops[4].ins[1] !== rhs ||
+      ops[5].ins[0] !== t387 ||
+      ops[6].ins[0] !== t388
+    ) {
+      return { bytes: rawBytes, patched: false };
+    }
+
+    const tiShape65 = getTensorInfo(shape65);
+    const tiPerm67 = getTensorInfo(perm67);
+    const tiShape68 = getTensorInfo(shape68);
+    const tiShape70 = getTensorInfo(shape70);
+    const tiPerm71 = getTensorInfo(perm71);
+
+    if (
+      !eqArr(getTensorInfo(x0).shape, [1, 28, 28, 256]) ||
+      !eqArr(getTensorInfo(t384).shape, [28, 7168]) ||
+      !eqArr(getTensorInfo(rhs).shape, [28, 10]) ||
+      !eqArr(getTensorInfo(t893).shape, [7168, 10]) ||
+      !eqArr(getTensorInfo(t385).shape, [10, 7168]) ||
+      !eqArr(getTensorInfo(t386).shape, [10, 28, 256]) ||
+      !eqArr(getTensorInfo(t387).shape, [10, 256, 10]) ||
+      !eqArr(getTensorInfo(t388).shape, [10, 1, 256, 10]) ||
+      !eqArr(getTensorInfo(t389).shape, [1, 10, 10, 256]) ||
+      !eqArr(getBufI32(tiShape65.bid), [28, 7168]) ||
+      !eqArr(getBufI32(tiPerm67.bid), [1, 0]) ||
+      !eqArr(getBufI32(tiShape68.bid), [10, 28, 256]) ||
+      !eqArr(getBufI32(tiShape70.bid), [10, 1, 256, 10]) ||
+      !eqArr(getBufI32(tiPerm71.bid), [1, 0, 3, 2])
+    ) {
+      return { bytes: rawBytes, patched: false };
+    }
+
+    const mutatedTensors = new Set([
+      shape65, t384, rhs, t893, perm67, t385,
+      shape68, t386, t387, shape70, t388, perm71,
+    ]);
+    for (let oi = 0; oi < opCount; oi++) {
+      if (oi >= 65 && oi <= 71) continue;
+      const o = opBase + oi * 4;
+      const ot = o + u32(view, o);
+      for (const fIdx of [1, 2]) {
+        const [vB, vN] = vec(view, ot, fIdx);
+        for (let j = 0; j < vN; j++) {
+          if (mutatedTensors.has(i32(view, vB + j * 4))) {
+            return { bytes: rawBytes, patched: false };
+          }
+        }
+      }
+    }
+
+    const outBuf = new Uint8Array(rawBytes.byteLength + 384);
+    outBuf.set(rawBytes, 0);
+    const outView = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
+    let writePos = rawBytes.byteLength;
+    const align4 = () => {
+      while ((writePos & 3) !== 0) outBuf[writePos++] = 0;
+    };
+    const appendI32Vec = (vals) => {
+      align4();
+      const pos = writePos;
+      outView.setUint32(writePos, vals.length, true);
+      writePos += 4;
+      for (let i = 0; i < vals.length; i++) {
+        outView.setInt32(writePos, vals[i], true);
+        writePos += 4;
+      }
+      return pos;
+    };
+    const appendU8I32Vec = (vals) => {
+      align4();
+      const pos = writePos;
+      outView.setUint32(writePos, vals.length * 4, true);
+      writePos += 4;
+      for (let i = 0; i < vals.length; i++) {
+        outView.setInt32(writePos, vals[i], true);
+        writePos += 4;
+      }
+      return pos;
+    };
+
+    const patchTensorShape = (tid, newShape) => {
+      const t = tBase + tid * 4;
+      const tt = t + u32(outView, t);
+      const f0 = field(outView, tt, 0);
+      if (!f0) throw new Error(`Tensor ${tid} missing shape field.`);
+      const p = appendI32Vec(newShape);
+      outView.setUint32(f0, p - f0, true);
+      const f7 = field(outView, tt, 7);
+      if (f7) {
+        const p7 = appendI32Vec(newShape);
+        outView.setUint32(f7, p7 - f7, true);
+      }
+    };
+    const patchBufferI32 = (bid, vals) => {
+      const b = bufBase + bid * 4;
+      const bt = b + u32(outView, b);
+      const f0 = field(outView, bt, 0);
+      if (!f0) throw new Error(`Buffer ${bid} missing data field.`);
+      const p = appendU8I32Vec(vals);
+      outView.setUint32(f0, p - f0, true);
+    };
+
+    // Op 65: RESHAPE [1,28,28,256] -> [1,28,7168]
+    patchTensorShape(shape65, [3]);
+    patchBufferI32(tiShape65.bid, [1, 28, 7168]);
+    patchTensorShape(t384, [1, 28, 7168]);
+    // Op 66: BATCH_MATMUL([1,28,7168], [1,28,10], adj_x=true) -> [1,7168,10]
+    patchTensorShape(rhs, [1, 28, 10]);
+    patchTensorShape(t893, [1, 7168, 10]);
+    // Op 67: TRANSPOSE([1,7168,10], [0,1,2]) -> [1,7168,10]
+    patchTensorShape(perm67, [3]);
+    patchBufferI32(tiPerm67.bid, [0, 1, 2]);
+    patchTensorShape(t385, [1, 7168, 10]);
+    // Op 68: RESHAPE([1,7168,10], [1,28,2560]) -> [1,28,2560]
+    patchBufferI32(tiShape68.bid, [1, 28, 2560]);
+    patchTensorShape(t386, [1, 28, 2560]);
+    // Op 69: BATCH_MATMUL([1,28,2560], [1,28,10], adj_x=true) -> [1,2560,10]
+    patchTensorShape(t387, [1, 2560, 10]);
+    // Op 70: RESHAPE([1,2560,10], [1,256,10,10]) -> [1,256,10,10]
+    patchBufferI32(tiShape70.bid, [1, 256, 10, 10]);
+    patchTensorShape(t388, [1, 256, 10, 10]);
+    // Op 71: TRANSPOSE([1,256,10,10], [0,2,3,1]) -> [1,10,10,256]
+    patchBufferI32(tiPerm71.bid, [0, 2, 3, 1]);
+
+    return { bytes: outBuf.subarray(0, writePos), patched: true };
+  } catch (err) {
+    console.warn("GLR-Small WebGPU FlatBuffer patch skipped:", err);
+    return { bytes: rawBytes, patched: false };
+  }
+}
+
 async function initGlrModel() {
   if (state.model) {
     return state.model;
@@ -360,6 +623,7 @@ async function initGlrModel() {
 
   const modelUrl = resolveModelUrl();
   const modelBytes = await loadModelBytesWithCache(modelUrl);
+  const { bytes: compiledBytes, patched } = patchGlrSmallForWebGpu(modelBytes);
   setProgress(true, "Compiling GLR-Small runtime…", modelBytes.byteLength, modelBytes.byteLength);
 
   // Note: isWebGPUSupported() in @litertjs/core@2.6.0 is synchronous (returns boolean).
@@ -377,7 +641,11 @@ async function initGlrModel() {
       if (!gpuDevice) {
         webGpuFallbackReason = "no WebGPU adapter was granted (check Hardware Acceleration in browser settings)";
       } else {
-        compiled = await litert.loadAndCompile(modelBytes, { accelerator: "webgpu" });
+        // Match Google GNM's enforce_f32=True default for exact landmark/variance accuracy vs WASM CPU.
+        compiled = await litert.loadAndCompile(compiledBytes, {
+          accelerator: "webgpu",
+          gpuOptions: { precision: "fp32" },
+        });
         accel = compiled.options?.accelerator === "webgpu" ? "webgpu" : "wasm";
         if (accel !== "webgpu") {
           webGpuFallbackReason = "browser lacks WebAssembly JSPI for partial WebGPU delegation";
@@ -390,7 +658,7 @@ async function initGlrModel() {
   }
 
   if (!compiled) {
-    compiled = await litert.loadAndCompile(modelBytes, { accelerator: "wasm" });
+    compiled = await litert.loadAndCompile(compiledBytes, { accelerator: "wasm" });
     accel = "wasm";
   }
 
@@ -399,6 +667,7 @@ async function initGlrModel() {
   state.accelerator = accel;
   state.isFullyAccelerated = isFullyAccelerated;
   state.webGpuFallbackReason = webGpuFallbackReason;
+  state.patchedForWebGpu = patched;
   setProgress(false, "", 0, 0);
   setPill(
     ui.enginePill,
@@ -551,6 +820,7 @@ async function acquireFaceOnSource(source, width, height) {
   for (let step = 0; step < 3; step++) {
     const res = await runGlrOnRoi(source, roi);
     if (!res.box || res.box.w < 24 || res.box.h < 24 || !Number.isFinite(res.medianSigma)) {
+      state.lastAcquireSigma = res && Number.isFinite(res.medianSigma) ? res.medianSigma : null;
       return null;
     }
     lastResult = res;
@@ -563,9 +833,11 @@ async function acquireFaceOnSource(source, width, height) {
   }
 
   if (!lastResult || lastResult.medianSigma > MAX_SIGMA_ACQUIRE) {
+    state.lastAcquireSigma = lastResult ? lastResult.medianSigma : null;
     return null;
   }
 
+  state.lastAcquireSigma = null;
   return {
     result: lastResult,
     roi: roiFromBox(lastResult.box, ROI_EXPANSION),
@@ -665,7 +937,9 @@ function updateReadout(locked, result, nowMs) {
     setPill(ui.facePill, ui.faceStatus, "Searching", "warn");
     ui.bars.confidence.style.width = "0%";
     ui.vals.confidence.textContent = "0%";
-    ui.roiReadout.textContent = "roi: searching for face…";
+    ui.roiReadout.textContent = Number.isFinite(state.lastAcquireSigma)
+      ? `roi: searching for face… (σ=${state.lastAcquireSigma.toFixed(3)})`
+      : "roi: searching for face…";
   } else {
     const sig = computePreviewSignals(result.coords, result.medianSigma);
     const confPct = Math.round(sig.confidence * 100);
@@ -845,6 +1119,7 @@ async function processFrame(runToken) {
         return;
       }
       if (!acquired) {
+        updateFps(nowPerf);
         updateReadout(false, null, nowPerf);
         return;
       }
@@ -890,6 +1165,10 @@ async function processFrame(runToken) {
     updateReadout(true, res, nowPerf);
   } catch (err) {
     console.error("GLR-Small frame error:", err);
+    if (nowPerf - (state.lastErrorBannerMs ?? -Infinity) >= 2000) {
+      state.lastErrorBannerMs = nowPerf;
+      showBanner(`GLR-Small frame error: ${err?.message || err}`, "error");
+    }
   } finally {
     state.inferenceInFlight = false;
   }
@@ -1100,6 +1379,7 @@ function initUi() {
       accelerator: state.accelerator,
       isFullyAccelerated: state.isFullyAccelerated,
       webGpuFallbackReason: state.webGpuFallbackReason,
+      patchedForWebGpu: state.patchedForWebGpu,
       previewDefaultOn: ui.previewToggle.checked,
       landmarkCount: LANDMARK_COUNT,
     }),
