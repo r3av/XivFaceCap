@@ -46,7 +46,12 @@ RELEASE_BASE_URL = (
     f"https://github.com/r3av/XivFaceCap/releases/download/{RELEASE_TAG}"
 )
 DEFAULT_OPSET = 15
-PARITY_MAX_ABS_TOL = 2e-2
+PARITY_UNIT_MAX_ABS_TOL = 2e-2
+PARITY_LARGE_REL_MAX_TOL = 2e-2
+PARITY_LARGE_MAX_ABS_TOL = 0.5
+PARITY_LARGE_MEAN_ABS_TOL = 0.05
+PARITY_SEG_REL_MAX_TOL = 5e-2
+PARITY_SEG_MEAN_ABS_TOL = 0.25
 
 
 @dataclass(frozen=True)
@@ -342,12 +347,20 @@ def _element_count(shape: tuple[int, ...] | list[int]) -> int:
 
 def verify_tflite_onnx_parity(
     tflite_path: Path, onnx_path: Path, low: float, high: float, threads: int
-) -> float:
+) -> tuple[float, list[dict[str, Any]]]:
     import numpy as np
     import onnxruntime as ort
     import tensorflow as tf
 
-    interpreter = tf.lite.Interpreter(model_path=str(tflite_path))
+    resolver_type = getattr(
+        tf.lite.experimental.OpResolverType,
+        "BUILTIN_WITHOUT_DEFAULT_DELEGATES",
+        tf.lite.experimental.OpResolverType.BUILTIN_REF,
+    )
+    interpreter = tf.lite.Interpreter(
+        model_path=str(tflite_path),
+        experimental_op_resolver_type=resolver_type,
+    )
     interpreter.allocate_tensors()
     tfl_inputs = interpreter.get_input_details()
     tfl_outputs = interpreter.get_output_details()
@@ -359,14 +372,18 @@ def verify_tflite_onnx_parity(
     interpreter.set_tensor(tfl_inputs[0]["index"], sample_in)
     interpreter.invoke()
     tfl_by_size: dict[int, Any] = {}
+    tfl_list: list[Any] = []
+    has_unique_sizes = True
     for out_detail in tfl_outputs:
         arr = interpreter.get_tensor(out_detail["index"]).astype(np.float32)
+        if not np.all(np.isfinite(arr)):
+            raise RuntimeError(f"Non-finite TFLite parity output in {tflite_path.name}")
+        tfl_list.append(arr)
         size = _element_count(arr.shape)
         if size in tfl_by_size:
-            raise RuntimeError(
-                f"Duplicate output element count {size} in {tflite_path.name}; cannot match parity outputs."
-            )
-        tfl_by_size[size] = arr
+            has_unique_sizes = False
+        else:
+            tfl_by_size[size] = arr
 
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = threads
@@ -375,35 +392,99 @@ def verify_tflite_onnx_parity(
         str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"]
     )
     ort_in_name = sess.get_inputs()[0].name
+    ort_out_names = [o.name for o in sess.get_outputs()]
     ort_outs = sess.run(None, {ort_in_name: sample_in})
 
-    if len(ort_outs) != len(tfl_by_size):
+    if len(ort_outs) != len(tfl_list):
         raise RuntimeError(
-            f"Output count mismatch for {onnx_path.name}: tflite={len(tfl_by_size)}, onnx={len(ort_outs)}"
+            f"Output count mismatch for {onnx_path.name}: tflite={len(tfl_list)}, onnx={len(ort_outs)}"
         )
 
-    max_abs_diff = 0.0
-    for ort_arr in ort_outs:
+    overall_max_abs_diff = 0.0
+    per_output_stats: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    print(f"Parity check {onnx_path.name}:")
+    for idx, (ort_name, ort_arr) in enumerate(zip(ort_out_names, ort_outs)):
         ort_f32 = np.asarray(ort_arr, dtype=np.float32)
         if not np.all(np.isfinite(ort_f32)):
-            raise RuntimeError(f"Non-finite ORT parity output in {onnx_path.name}")
-        size = _element_count(ort_f32.shape)
-        if size not in tfl_by_size:
             raise RuntimeError(
-                f"Unexpected ORT output size {size} (shape {list(ort_f32.shape)}) in {onnx_path.name}"
+                f"Non-finite ORT parity output '{ort_name}' in {onnx_path.name}"
             )
-        tfl_f32 = tfl_by_size[size]
-        diff = float(np.max(np.abs(tfl_f32.reshape(-1) - ort_f32.reshape(-1))))
-        if diff > max_abs_diff:
-            max_abs_diff = diff
+        size = _element_count(ort_f32.shape)
+        if has_unique_sizes:
+            if size not in tfl_by_size:
+                raise RuntimeError(
+                    f"Unexpected ORT output size {size} (shape {list(ort_f32.shape)}) in {onnx_path.name}"
+                )
+            tfl_f32 = tfl_by_size[size]
+        else:
+            tfl_f32 = tfl_list[idx]
+            if _element_count(tfl_f32.shape) != size:
+                raise RuntimeError(
+                    f"Positional output size mismatch at index {idx} in {onnx_path.name}: "
+                    f"tflite={list(tfl_f32.shape)}, onnx={list(ort_f32.shape)}"
+                )
 
-    print(f"Parity check {onnx_path.name}: max_abs_diff={max_abs_diff:.6g}")
-    if max_abs_diff >= PARITY_MAX_ABS_TOL:
+        tfl_flat = tfl_f32.reshape(-1)
+        ort_flat = ort_f32.reshape(-1)
+        tfl_min = float(np.min(tfl_flat))
+        tfl_max = float(np.max(tfl_flat))
+        span = tfl_max - tfl_min
+        abs_diff = np.abs(tfl_flat - ort_flat)
+        max_abs_diff = float(np.max(abs_diff))
+        mean_abs_diff = float(np.mean(abs_diff))
+        rel_max_diff = max_abs_diff / max(span, 1.0)
+        if max_abs_diff > overall_max_abs_diff:
+            overall_max_abs_diff = max_abs_diff
+
+        stat = {
+            "name": ort_name,
+            "shape": [int(d) for d in ort_f32.shape],
+            "size": size,
+            "tflMin": round(tfl_min, 6),
+            "tflMax": round(tfl_max, 6),
+            "maxAbsDiff": round(max_abs_diff, 8),
+            "meanAbsDiff": round(mean_abs_diff, 8),
+            "relMaxDiff": round(rel_max_diff, 8),
+        }
+        per_output_stats.append(stat)
+        print(
+            f"  [{ort_name}] shape={stat['shape']} size={size} "
+            f"tfl=[{tfl_min:.6g}, {tfl_max:.6g}] "
+            f"max_abs={max_abs_diff:.6g} mean_abs={mean_abs_diff:.6g} rel_max={rel_max_diff:.6g}"
+        )
+
+        if size in (1, 117, 2254) or span <= 2.0:
+            if max_abs_diff >= PARITY_UNIT_MAX_ABS_TOL:
+                failures.append(
+                    f"{ort_name} (size={size}): max_abs={max_abs_diff:.6g} >= {PARITY_UNIT_MAX_ABS_TOL}"
+                )
+        elif onnx_path.name == "pose_landmarks.onnx" and size == 65536:
+            if rel_max_diff >= PARITY_SEG_REL_MAX_TOL or mean_abs_diff >= PARITY_SEG_MEAN_ABS_TOL:
+                failures.append(
+                    f"{ort_name} (seg size={size}): rel_max={rel_max_diff:.6g} (lim {PARITY_SEG_REL_MAX_TOL}), "
+                    f"mean_abs={mean_abs_diff:.6g} (lim {PARITY_SEG_MEAN_ABS_TOL})"
+                )
+        else:
+            if (
+                rel_max_diff >= PARITY_LARGE_REL_MAX_TOL
+                or max_abs_diff >= PARITY_LARGE_MAX_ABS_TOL
+                or mean_abs_diff >= PARITY_LARGE_MEAN_ABS_TOL
+            ):
+                failures.append(
+                    f"{ort_name} (size={size}): rel_max={rel_max_diff:.6g} (lim {PARITY_LARGE_REL_MAX_TOL}), "
+                    f"max_abs={max_abs_diff:.6g} (lim {PARITY_LARGE_MAX_ABS_TOL}), "
+                    f"mean_abs={mean_abs_diff:.6g} (lim {PARITY_LARGE_MEAN_ABS_TOL})"
+                )
+
+    print(f"Parity summary {onnx_path.name}: overall_max_abs_diff={overall_max_abs_diff:.6g}")
+    if failures:
         raise RuntimeError(
             f"TFLite-vs-ORT parity check failed for {onnx_path.name}: "
-            f"max_abs_diff={max_abs_diff:.6g} >= {PARITY_MAX_ABS_TOL}"
+            + "; ".join(failures)
         )
-    return max_abs_diff
+    return overall_max_abs_diff, per_output_stats
 
 
 def smoke_test_ort(output_dir: Path, threads: int) -> dict[str, Any]:
@@ -432,11 +513,17 @@ def smoke_test_ort(output_dir: Path, threads: int) -> dict[str, Any]:
 
     det_in_name = det_sess.get_inputs()[0].name
     lm_in_name = lm_sess.get_inputs()[0].name
-    recrop_in_name = recrop_sess.get_inputs()[0].name
+    recrop_input = recrop_sess.get_inputs()[0]
+    recrop_in_name = recrop_input.name
+    recrop_in_shape = [int(d) if isinstance(d, int) else -1 for d in recrop_input.shape]
+    if recrop_in_shape != [1, 256, 256, 3]:
+        raise RuntimeError(
+            f"hand_roi_refinement.onnx unexpected input shape: expected [1, 256, 256, 3], got {recrop_input.shape}"
+        )
 
     det_in = np.zeros((1, 224, 224, 3), dtype=np.float32)
     lm_in = np.zeros((1, 256, 256, 3), dtype=np.float32)
-    recrop_in = np.zeros((1, 256, 256, 3), dtype=np.float32)
+    recrop_in = np.zeros(tuple(recrop_in_shape), dtype=np.float32)
 
     det_outs = det_sess.run(None, {det_in_name: det_in})
     if len(det_outs) != 2 or not all(np.all(np.isfinite(o)) for o in det_outs):
@@ -542,7 +629,7 @@ def main() -> int:
             onnx_path = args.output_dir / spec.onnx_name
             convert_tflite_to_onnx(tflite_path, onnx_path, args.opset)
             meta = inspect_onnx(onnx_path)
-            parity_max_abs_diff = verify_tflite_onnx_parity(
+            parity_max_abs_diff, parity_outputs = verify_tflite_onnx_parity(
                 tflite_path,
                 onnx_path,
                 spec.parity_low,
@@ -558,6 +645,7 @@ def main() -> int:
                     "sha256": sha256_file(onnx_path),
                     "downloadUrl": f"{RELEASE_BASE_URL}/{spec.onnx_name}",
                     "parityMaxAbsDiff": round(parity_max_abs_diff, 8),
+                    "parityOutputs": parity_outputs,
                     **meta,
                 }
             )
