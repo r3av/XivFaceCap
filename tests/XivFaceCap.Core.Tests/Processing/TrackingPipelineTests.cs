@@ -787,17 +787,17 @@ public sealed class TrackingPipelineTests
         pipe120.Process(pkt0, pkt0.TimestampUtcTicks, pkt0.TimestampUtcTicks, 1f / 120f, 1.0f);
         pipe120.Process(pkt0, pkt0.TimestampUtcTicks, pkt0.TimestampUtcTicks, 1f / 120f, 1.0f);
 
-        // New packet 1 must apply immediately on sub-tick 0 (zero inter-packet interpolation lag)
-        // and stay identical across duplicate sub-ticks while matching a 60 FPS reference pipeline.
+        // New packet 1 must respond immediately on sub-tick 0 (zero 1-frame buffer lag)
+        // and continue gliding smoothly on sub-tick 1 at 120 FPS (matching 60 FPS target by end of interval).
         TrackingPipelineResult r60 = pipe60.Process(pkt1, pkt1.TimestampUtcTicks, pkt1.TimestampUtcTicks, 1f / 60f, 1.0f);
         TrackingPipelineResult sub0 = pipe120.Process(pkt1, pkt1.TimestampUtcTicks, pkt1.TimestampUtcTicks, 1f / 120f, 1.0f);
         TrackingPipelineResult sub1 = pipe120.Process(pkt1, pkt1.TimestampUtcTicks, pkt1.TimestampUtcTicks, 1f / 120f, 1.0f);
 
-        Assert.Equal(JawDeg(sub0), JawDeg(sub1), 4);
-        Assert.Equal(sub0.HeadYawDegrees, sub1.HeadYawDegrees, 4);
-        Assert.InRange(JawDeg(sub0), JawDeg(r60) - 0.5f, JawDeg(r60) + 0.5f);
-        Assert.InRange(sub0.HeadYawDegrees, r60.HeadYawDegrees - 0.5f, r60.HeadYawDegrees + 0.5f);
         Assert.True(JawDeg(sub0) > 1.0f, $"Expected immediate jaw response on sub0, got {JawDeg(sub0)}");
+        Assert.True(JawDeg(sub1) > JawDeg(sub0), $"Expected smooth render-rate glide on sub1: {JawDeg(sub0)} -> {JawDeg(sub1)}");
+        Assert.True(sub1.HeadYawDegrees > sub0.HeadYawDegrees, $"Expected smooth head yaw glide on sub1: {sub0.HeadYawDegrees} -> {sub1.HeadYawDegrees}");
+        Assert.InRange(JawDeg(sub1), JawDeg(r60) - 2.0f, JawDeg(r60) + 2.0f);
+        Assert.InRange(sub1.HeadYawDegrees, r60.HeadYawDegrees - 2.0f, r60.HeadYawDegrees + 2.0f);
     }
 
     [Fact]

@@ -1,5 +1,7 @@
 // XivFaceCap Browser Webcam Tracker — Native 60 FPS Google MediaPipe (Face + Pose + Hands)
-// Runs 100% locally in parallel ES module Web Workers with MediaStreamTrackProcessor + silent keepalive.
+// Worker 1 owns MediaStreamTrackProcessor.readable + FaceLandmarker (GPU) + WebSocket (XFC3),
+// completely off the main thread so backgrounded/occluded tabs never throttle.
+// Worker 2 runs Pose + Hands on CPU (XNNPACK) via direct MessageChannel so it never contends with FFXIV/Face GPU.
 
 const MEDIAPIPE_ESM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/vision_bundle.mjs";
 const MEDIAPIPE_WASM_DIR = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm";
@@ -79,46 +81,24 @@ const CANONICAL_BLENDSHAPES = Object.freeze([
   "tongueOut",
 ]);
 
-const BS_INDEX = Object.freeze(
-  Object.fromEntries(CANONICAL_BLENDSHAPES.map((name, i) => [name, i]))
-);
-
 const POSE_LANDMARK_COUNT = 33;
 const HAND_LANDMARK_COUNT = 21;
-const POSE_HOLD_MS = 220;
-const HAND_HOLD_MS = 220;
+const POSE_HOLD_MS = 250;
+const HAND_HOLD_MS = 250;
+const BODY_MIN_INTERVAL_MS = 33; // Cap Worker 2 to ~30 Hz so CPU stays cool alongside FFXIV.
 
 const FALLBACK_WS_URL = "ws://127.0.0.1:39540/ws";
 const MAX_BUFFERED_BYTES = 16384;
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
-// XFC3 compact binary protocol layout matching WebSocketTrackerServer.cs.
-const XFC3_HEADER_BYTES = 24;
-const XFC3_FACE_BYTES = (CANONICAL_BLENDSHAPES.length + 4) * 4; // 52 blendshapes + 4 head quat = 224 B
-const XFC3_POSE_BYTES = POSE_LANDMARK_COUNT * 4 * 4; // 33 * (x,y,z,vis) = 528 B
-const XFC3_HAND_BYTES = HAND_LANDMARK_COUNT * 3 * 4; // 21 * (x,y,z) = 252 B
-const XFC3_MAX_BYTES = XFC3_HEADER_BYTES + XFC3_FACE_BYTES + XFC3_POSE_BYTES + (XFC3_HAND_BYTES * 2);
-const FLAG_HAS_FACE = 0x01;
-const FLAG_HAS_POSE = 0x02;
-const FLAG_HAS_LEFT_HAND = 0x04;
-const FLAG_HAS_RIGHT_HAND = 0x08;
-
-// Key MediaPipe FaceMesh contour polylines for optional preview overlay (zero-cost when preview is OFF).
 const FACE_OVERLAY_LOOPS = [
-  // Lips outer
   [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
-  // Lips inner
   [78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78],
-  // Left eye
   [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7, 33],
-  // Right eye
   [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382, 362],
-  // Left brow
   [70, 63, 105, 66, 107],
-  // Right brow
   [300, 293, 334, 296, 336],
-  // Face oval
   [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10],
 ];
 
@@ -193,82 +173,59 @@ const ui = {
 };
 
 const overlayCtx = ui.overlayCanvas ? ui.overlayCanvas.getContext("2d") : null;
-const xfc3Buf = new ArrayBuffer(XFC3_MAX_BYTES);
-const xfc3View = new DataView(xfc3Buf);
 
 const state = {
   isTracking: false,
   activeRunToken: 0,
-  pumpMode: "idle", // "mstp" | "fallback" | "idle"
+  pumpMode: "idle", // "worker-mstp" | "fallback" | "idle"
   mediaStream: null,
-  trackReader: null,
   rafId: null,
   vfcId: null,
-  fallbackWorker: null,
-  fallbackWorkerUrl: null,
+  fallbackTicker: null,
+  fallbackTickerUrl: null,
   lastVideoCurrentTime: -1,
   audioCtx: null,
   audioSource: null,
 
-  // Cached model bytes (reused across restarts without redownloading)
   faceModelBytes: null,
   poseModelBytes: { lite: null, full: null },
   handModelBytes: null,
 
-  // Worker 1 (Face @ 60 FPS)
   faceWorker: null,
   faceWorkerUrl: null,
-  faceReady: false,
-  faceBusy: false,
-  faceDelegate: "none",
-  faceInferMs: 0,
-
-  // Worker 2 (Body & Hands, asynchronous / non-blocking)
   bodyWorker: null,
   bodyWorkerUrl: null,
+
+  faceReady: false,
   bodyReady: false,
-  bodyBusy: false,
+  faceDelegate: "none",
   poseDelegate: "none",
   handDelegate: "none",
   poseModelVariant: null,
-  bodyInferMs: 0,
 
-  // Latest tracking state
-  lastFaceTimeMs: -Infinity,
-  lastFaceImage: null,
-  lastHeadQuat: new Float32Array([0, 0, 0, 1]),
-  lastBlendShapes: new Float32Array(CANONICAL_BLENDSHAPES.length),
-  lastImgW: 640,
-  lastImgH: 480,
-
-  lastPoseWorld: null,
-  lastPoseImage: null,
-  lastPoseTimeMs: -Infinity,
-  lastLeftHandWorld: null,
-  lastLeftHandImage: null,
-  lastRightHandWorld: null,
-  lastRightHandImage: null,
-  lastHandsTimeMs: -Infinity,
-
-  // WebSocket & telemetry
-  ws: null,
-  wsUrl: "",
-  reconnectAttempt: 0,
-  reconnectTimerId: null,
-  faceFpsCount: 0,
-  faceFpsWindowStart: 0,
+  // Telemetry mirrors updated by Worker 1 at ~15 Hz (never on hot path).
+  wsState: "idle",
   faceFps: 0,
-  bodyFpsCount: 0,
-  bodyFpsWindowStart: 0,
   bodyFps: 0,
+  faceInferMs: 0,
+  bodyInferMs: 0,
   framesSent: 0,
   framesDropped: 0,
   lastPayloadBytes: 0,
-  lastReadoutUpdateMs: 0,
+  hasFace: false,
+  hasPose: false,
+  hasLeftHand: false,
+  hasRightHand: false,
+  lastImgW: 640,
+  lastImgH: 480,
 };
 
 // ---------------------------------------------------------------------------
-// Inline ES Module Worker Source (shared by Worker 1: Face and Worker 2: Body+Hands)
+// Inline ES Module Worker Source
+// Worker 1 ("face"): owns MediaStreamTrackProcessor.readable + FaceLandmarker (GPU)
+//                    + WebSocket (XFC3) + direct MessagePort to Worker 2.
+// Worker 2 ("body"): owns PoseLandmarker + HandLandmarker on CPU (XNNPACK) so it
+//                    NEVER contends with FFXIV or Worker 1 on the GPU.
 // ---------------------------------------------------------------------------
 const WORKER_SOURCE = `
 const MEDIAPIPE_ESM_URL = ${JSON.stringify(MEDIAPIPE_ESM_URL)};
@@ -277,18 +234,78 @@ const CANONICAL_BLENDSHAPES = ${JSON.stringify(CANONICAL_BLENDSHAPES)};
 const BS_INDEX = Object.fromEntries(CANONICAL_BLENDSHAPES.map((n, i) => [n, i]));
 const POSE_COUNT = ${POSE_LANDMARK_COUNT};
 const HAND_COUNT = ${HAND_LANDMARK_COUNT};
+const POSE_HOLD_MS = ${POSE_HOLD_MS};
+const HAND_HOLD_MS = ${HAND_HOLD_MS};
+const BODY_MIN_INTERVAL_MS = ${BODY_MIN_INTERVAL_MS};
+const MAX_BUFFERED_BYTES = ${MAX_BUFFERED_BYTES};
+const RECONNECT_DELAYS_MS = ${JSON.stringify(RECONNECT_DELAYS_MS)};
+
+const XFC3_HEADER_BYTES = 24;
+const XFC3_FACE_BYTES = (CANONICAL_BLENDSHAPES.length + 4) * 4;
+const XFC3_POSE_BYTES = POSE_COUNT * 4 * 4;
+const XFC3_HAND_BYTES = HAND_COUNT * 3 * 4;
+const XFC3_MAX_BYTES = XFC3_HEADER_BYTES + XFC3_FACE_BYTES + XFC3_POSE_BYTES + (XFC3_HAND_BYTES * 2);
+const FLAG_HAS_FACE = 0x01;
+const FLAG_HAS_POSE = 0x02;
+const FLAG_HAS_LEFT_HAND = 0x04;
+const FLAG_HAS_RIGHT_HAND = 0x08;
 
 let role = "face";
 let mp = null;
 let vision = null;
 let wasmFactory = null;
+
+// Face worker state
 let faceLandmarker = null;
+let faceDelegate = "none";
+let peerPort = null;
+let streamReader = null;
+let ws = null;
+let wsUrl = "";
+let wsReconnectAttempt = 0;
+let wsReconnectTimer = null;
+let stopped = false;
+
+let wantBody = true;
+let wantHands = true;
+let bodyCadence = "interleaved";
+let needOverlay = false;
+let bodyBusy = false;
+let lastBodyDispatchMs = 0;
+
+let lastPoseWorld = null;
+let lastPoseImage = null;
+let lastPoseTimeMs = -Infinity;
+let lastLeftHandWorld = null;
+let lastLeftHandImage = null;
+let lastRightHandWorld = null;
+let lastRightHandImage = null;
+let lastHandsTimeMs = -Infinity;
+
+let faceFpsCount = 0;
+let faceFpsWindowStart = 0;
+let faceFps = 0;
+let faceInferMs = 0;
+let bodyFpsCount = 0;
+let bodyFpsWindowStart = 0;
+let bodyFps = 0;
+let bodyInferMs = 0;
+let framesSent = 0;
+let framesDropped = 0;
+let lastPayloadBytes = 0;
+let lastUiPostMs = 0;
+let lastTs = 0;
+
+const xfc3Buf = new ArrayBuffer(XFC3_MAX_BYTES);
+const xfc3View = new DataView(xfc3Buf);
+const workWeights = new Float32Array(CANONICAL_BLENDSHAPES.length);
+const workHeadQuat = new Float32Array(4);
+
+// Body worker state
 let poseLandmarker = null;
 let handLandmarker = null;
 let poseDelegate = "none";
 let handDelegate = "none";
-let faceDelegate = "none";
-let lastTs = 0;
 let bodyParity = 0;
 let lastPoseImageForHands = null;
 
@@ -377,21 +394,16 @@ function matrix4x4ColMajorToQuat(data, out) {
 }
 
 async function ensureRuntime() {
-  if (!mp) {
-    mp = await import(MEDIAPIPE_ESM_URL);
-  }
-  if (!vision) {
-    vision = await mp.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_DIR, true);
-  }
+  if (!mp) mp = await import(MEDIAPIPE_ESM_URL);
+  if (!vision) vision = await mp.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_DIR, true);
   if (!wasmFactory) {
     const mod = await import(vision.wasmLoaderPath);
     wasmFactory = mod.default;
   }
 }
 
-async function createTask(factory, bytes, extraOptions) {
+async function createTask(factory, bytes, extraOptions, preferredDelegate) {
   const tryDelegate = async (delegate) => {
-    // @mediapipe/tasks-vision@1.5.0 clears self.ModuleFactory after the first task in a module worker.
     self.ModuleFactory = wasmFactory;
     return factory.createFromOptions(vision, {
       baseOptions: {
@@ -402,11 +414,15 @@ async function createTask(factory, bytes, extraOptions) {
       ...extraOptions,
     });
   };
+  if (preferredDelegate === "CPU") {
+    const instance = await tryDelegate("CPU");
+    return { instance, delegate: "CPU" };
+  }
   try {
     const instance = await tryDelegate("GPU");
     return { instance, delegate: "GPU" };
   } catch (gpuErr) {
-    console.warn("MediaPipe GPU delegate unavailable in worker; falling back to CPU:", gpuErr);
+    console.warn("MediaPipe GPU delegate unavailable; falling back to CPU:", gpuErr);
     const instance = await tryDelegate("CPU");
     return { instance, delegate: "CPU" };
   }
@@ -417,11 +433,10 @@ function packPoseWorld(world) {
   for (let i = 0; i < POSE_COUNT; i++) {
     const p = world[i];
     const o = i * 4;
-    arr[o] = p ? (Number.isFinite(p.x) ? p.x : 0) : 0;
-    arr[o + 1] = p ? (Number.isFinite(p.y) ? p.y : 0) : 0;
-    arr[o + 2] = p ? (Number.isFinite(p.z) ? p.z : 0) : 0;
-    const vis = p && Number.isFinite(p.visibility) ? p.visibility : 1;
-    arr[o + 3] = clamp01(vis);
+    arr[o] = p && Number.isFinite(p.x) ? p.x : 0;
+    arr[o + 1] = p && Number.isFinite(p.y) ? p.y : 0;
+    arr[o + 2] = p && Number.isFinite(p.z) ? p.z : 0;
+    arr[o + 3] = clamp01(p && Number.isFinite(p.visibility) ? p.visibility : 1);
   }
   return arr;
 }
@@ -431,9 +446,9 @@ function packHandWorld(world) {
   for (let i = 0; i < HAND_COUNT; i++) {
     const p = world[i];
     const o = i * 3;
-    arr[o] = p ? (Number.isFinite(p.x) ? p.x : 0) : 0;
-    arr[o + 1] = p ? (Number.isFinite(p.y) ? p.y : 0) : 0;
-    arr[o + 2] = p ? (Number.isFinite(p.z) ? p.z : 0) : 0;
+    arr[o] = p && Number.isFinite(p.x) ? p.x : 0;
+    arr[o + 1] = p && Number.isFinite(p.y) ? p.y : 0;
+    arr[o + 2] = p && Number.isFinite(p.z) ? p.z : 0;
   }
   return arr;
 }
@@ -494,186 +509,394 @@ function extractHandsBySide(handResult, poseImg) {
 }
 
 function getFrameSize(frame) {
-  const w = frame.displayWidth || frame.codedWidth || frame.width || 640;
-  const h = frame.displayHeight || frame.codedHeight || frame.height || 480;
-  return [w, h];
+  return [
+    frame.displayWidth || frame.codedWidth || frame.width || 640,
+    frame.displayHeight || frame.codedHeight || frame.height || 480,
+  ];
 }
 
-self.onmessage = async (e) => {
-  const msg = e.data;
+// --- Worker 1 WebSocket & XFC3 Packet Sending (100% off main thread!) ---
+function closeWs() {
+  if (wsReconnectTimer !== null) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  if (ws) {
+    const old = ws;
+    ws = null;
+    old.onopen = null;
+    old.onerror = null;
+    old.onclose = null;
+    try {
+      if (old.readyState === WebSocket.OPEN || old.readyState === WebSocket.CONNECTING) {
+        old.close(1000, "Stopped");
+      }
+    } catch { /* ignore */ }
+  }
+}
+
+function connectWs() {
+  closeWs();
+  if (stopped || !wsUrl) return;
+  self.postMessage({ type: "wsState", state: "connecting", label: "Connecting…" });
+  let sock;
   try {
-    if (msg.type === "init") {
-      role = msg.role;
-      await ensureRuntime();
-      if (role === "face") {
-        if (faceLandmarker) {
-          try { faceLandmarker.close(); } catch { /* ignore */ }
-          faceLandmarker = null;
-        }
-        const created = await createTask(mp.FaceLandmarker, msg.faceBytes, {
-          numFaces: 1,
-          outputFaceBlendshapes: true,
-          outputFacialTransformationMatrixes: true,
-          minFaceDetectionConfidence: 0.5,
-          minFacePresenceConfidence: 0.5,
-          minTrackingConfidence: 0.5,
-        });
-        faceLandmarker = created.instance;
-        faceDelegate = created.delegate;
-        self.postMessage({ type: "ready", role: "face", faceDelegate });
-      } else if (role === "body") {
-        await configureBodyTasks(msg);
-        self.postMessage({ type: "ready", role: "body", poseDelegate, handDelegate });
-      }
-      return;
+    sock = new WebSocket(wsUrl);
+  } catch (err) {
+    self.postMessage({ type: "wsState", state: "error", label: "Error", message: err?.message || String(err) });
+    scheduleWsReconnect();
+    return;
+  }
+  sock.binaryType = "arraybuffer";
+  ws = sock;
+  sock.onopen = () => {
+    wsReconnectAttempt = 0;
+    self.postMessage({ type: "wsState", state: "ok", label: "Connected" });
+  };
+  sock.onerror = () => {
+    self.postMessage({ type: "wsState", state: "error", label: "Error" });
+  };
+  sock.onclose = () => {
+    if (ws === sock) ws = null;
+    if (!stopped) {
+      scheduleWsReconnect();
+    } else {
+      self.postMessage({ type: "wsState", state: "idle", label: "Disconnected" });
     }
+  };
+}
 
-    if (msg.type === "configure" && role === "body") {
-      await ensureRuntime();
-      await configureBodyTasks(msg);
-      self.postMessage({ type: "configured", poseDelegate, handDelegate });
-      return;
-    }
+function scheduleWsReconnect() {
+  if (stopped) return;
+  if (wsReconnectTimer !== null) clearTimeout(wsReconnectTimer);
+  const delay = RECONNECT_DELAYS_MS[Math.min(wsReconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+  wsReconnectAttempt += 1;
+  self.postMessage({ type: "wsState", state: "warn", label: "Retrying (" + (delay / 1000).toFixed(1) + "s)" });
+  wsReconnectTimer = setTimeout(() => {
+    wsReconnectTimer = null;
+    connectWs();
+  }, delay);
+}
 
-    if (msg.type === "frame") {
-      const frame = msg.frame;
-      const [imgW, imgH] = getFrameSize(frame);
-      const rawTs = typeof frame.timestamp === "number" ? frame.timestamp / 1000 : msg.nowPerf;
-      const t0 = performance.now();
+function writeF32(offset, arr) {
+  for (let i = 0; i < arr.length; i++) {
+    xfc3View.setFloat32(offset + (i * 4), arr[i], true);
+  }
+  return offset + (arr.length * 4);
+}
+
+function sendXfc3(hasFace, poseWorld, leftHandWorld, rightHandWorld, imgW, imgH, nowEpochMs) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+    framesDropped += 1;
+    return;
+  }
+  let flags = 0;
+  if (hasFace) flags |= FLAG_HAS_FACE;
+  if (poseWorld) flags |= FLAG_HAS_POSE;
+  if (leftHandWorld) flags |= FLAG_HAS_LEFT_HAND;
+  if (rightHandWorld) flags |= FLAG_HAS_RIGHT_HAND;
+  if (flags === 0) return;
+
+  xfc3View.setUint8(0, 0x58);
+  xfc3View.setUint8(1, 0x46);
+  xfc3View.setUint8(2, 0x43);
+  xfc3View.setUint8(3, 0x33);
+  xfc3View.setUint16(4, 3, true);
+  xfc3View.setUint16(6, flags, true);
+  xfc3View.setBigInt64(8, BigInt(Math.round(nowEpochMs)), true);
+  xfc3View.setFloat32(16, imgW, true);
+  xfc3View.setFloat32(20, imgH, true);
+
+  let offset = XFC3_HEADER_BYTES;
+  if ((flags & FLAG_HAS_FACE) !== 0) {
+    offset = writeF32(offset, workWeights);
+    offset = writeF32(offset, workHeadQuat);
+  }
+  if ((flags & FLAG_HAS_POSE) !== 0) offset = writeF32(offset, poseWorld);
+  if ((flags & FLAG_HAS_LEFT_HAND) !== 0) offset = writeF32(offset, leftHandWorld);
+  if ((flags & FLAG_HAS_RIGHT_HAND) !== 0) offset = writeF32(offset, rightHandWorld);
+
+  try {
+    ws.send(new Uint8Array(xfc3Buf, 0, offset));
+    framesSent += 1;
+    lastPayloadBytes = offset;
+  } catch {
+    framesDropped += 1;
+  }
+}
+
+function processFaceFrame(frame) {
+  const [imgW, imgH] = getFrameSize(frame);
+  const rawTs = typeof frame.timestamp === "number" ? frame.timestamp / 1000 : performance.now();
+  const nowPerf = performance.now();
+
+  // Clone to Worker 2 (CPU) over direct MessagePort when idle & rate limit satisfied (never blocks Face GPU).
+  if (peerPort && !bodyBusy && (wantBody || wantHands) && (nowPerf - lastBodyDispatchMs >= BODY_MIN_INTERVAL_MS)) {
+    if (typeof frame.clone === "function") {
       try {
-        if (role === "face") {
-          if (!faceLandmarker) {
-            self.postMessage({ type: "faceResult", hasFace: false, inferMs: 0, imgW, imgH });
-            return;
-          }
-          const ts = nextTimestampMs(rawTs);
-          const res = faceLandmarker.detectForVideo(frame, ts);
-          const inferMs = performance.now() - t0;
-          const cats = res?.faceBlendshapes?.[0]?.categories;
-          const mat = res?.facialTransformationMatrixes?.[0]?.data;
-          const lm = res?.faceLandmarks?.[0];
-          if (!cats || cats.length === 0) {
-            self.postMessage({ type: "faceResult", hasFace: false, inferMs, imgW, imgH });
-            return;
-          }
+        const cloned = frame.clone();
+        bodyBusy = true;
+        lastBodyDispatchMs = nowPerf;
+        peerPort.postMessage(
+          { type: "bodyFrame", frame: cloned, wantBody, wantHands, cadence: bodyCadence, needOverlay, rawTs },
+          [cloned]
+        );
+      } catch {
+        bodyBusy = false;
+      }
+    }
+  }
 
-          const weights = new Float32Array(CANONICAL_BLENDSHAPES.length);
-          for (let i = 0; i < cats.length; i++) {
-            const c = cats[i];
-            const idx = BS_INDEX[c.categoryName];
-            if (idx !== undefined) {
-              weights[idx] = clamp01(c.score);
-            }
-          }
-          const headQuat = new Float32Array(4);
-          matrix4x4ColMajorToQuat(mat, headQuat);
-
-          let faceImage = null;
-          const transfers = [weights.buffer, headQuat.buffer];
-          if (msg.needOverlay && Array.isArray(lm) && lm.length >= 468) {
-            faceImage = packImage2D(lm, lm.length);
-            transfers.push(faceImage.buffer);
-          }
-
-          self.postMessage(
-            { type: "faceResult", hasFace: true, weights, headQuat, faceImage, inferMs, imgW, imgH },
-            transfers
-          );
-        } else if (role === "body") {
-          const wantBody = Boolean(msg.wantBody) && Boolean(poseLandmarker);
-          const wantHands = Boolean(msg.wantHands) && Boolean(handLandmarker);
-          const cadence = msg.cadence === "every" ? "every" : "interleaved";
-          const runPose = wantBody && (cadence === "every" || !wantHands || (bodyParity & 1) === 0);
-          const runHands = wantHands && (cadence === "every" || !wantBody || (bodyParity & 1) === 1);
-          bodyParity += 1;
-
-          let poseUpdated = false;
-          let poseWorld = null;
-          let poseImage = null;
-          let handsUpdated = false;
-          let leftHandWorld = null;
-          let leftHandImage = null;
-          let rightHandWorld = null;
-          let rightHandImage = null;
-          const transfers = [];
-
-          if (runPose) {
-            poseUpdated = true;
-            const ts = nextTimestampMs(rawTs);
-            const pRes = poseLandmarker.detectForVideo(frame, ts);
-            const w = pRes?.worldLandmarks?.[0];
-            const img = pRes?.landmarks?.[0];
-            if (Array.isArray(w) && w.length >= POSE_COUNT) {
-              poseWorld = packPoseWorld(w);
-              transfers.push(poseWorld.buffer);
-              lastPoseImageForHands = Array.isArray(img) && img.length >= POSE_COUNT ? img : null;
-              if (msg.needOverlay && lastPoseImageForHands) {
-                poseImage = packImage2D(lastPoseImageForHands, POSE_COUNT);
-                transfers.push(poseImage.buffer);
-              }
-            }
-          }
-
-          if (runHands) {
-            handsUpdated = true;
-            const ts = nextTimestampMs(rawTs);
-            const hRes = handLandmarker.detectForVideo(frame, ts);
-            const hands = extractHandsBySide(hRes, lastPoseImageForHands);
-            if (hands.leftWorld) {
-              leftHandWorld = hands.leftWorld;
-              transfers.push(leftHandWorld.buffer);
-              if (msg.needOverlay && hands.leftImage) {
-                leftHandImage = hands.leftImage;
-                transfers.push(leftHandImage.buffer);
-              }
-            }
-            if (hands.rightWorld) {
-              rightHandWorld = hands.rightWorld;
-              transfers.push(rightHandWorld.buffer);
-              if (msg.needOverlay && hands.rightImage) {
-                rightHandImage = hands.rightImage;
-                transfers.push(rightHandImage.buffer);
-              }
-            }
-          }
-
-          const inferMs = performance.now() - t0;
-          self.postMessage(
-            {
-              type: "bodyResult",
-              poseUpdated,
-              poseWorld,
-              poseImage,
-              handsUpdated,
-              leftHandWorld,
-              leftHandImage,
-              rightHandWorld,
-              rightHandImage,
-              inferMs,
-              imgW,
-              imgH,
-            },
-            transfers
-          );
+  const t0 = performance.now();
+  let hasFace = false;
+  let faceImage = null;
+  try {
+    if (faceLandmarker) {
+      const ts = nextTimestampMs(rawTs);
+      const res = faceLandmarker.detectForVideo(frame, ts);
+      const cats = res?.faceBlendshapes?.[0]?.categories;
+      const mat = res?.facialTransformationMatrixes?.[0]?.data;
+      const lm = res?.faceLandmarks?.[0];
+      if (cats && cats.length > 0) {
+        hasFace = true;
+        workWeights.fill(0);
+        for (let i = 0; i < cats.length; i++) {
+          const c = cats[i];
+          const idx = BS_INDEX[c.categoryName];
+          if (idx !== undefined) workWeights[idx] = clamp01(c.score);
         }
-      } finally {
-        if (frame && typeof frame.close === "function") {
-          frame.close();
+        matrix4x4ColMajorToQuat(mat, workHeadQuat);
+        if (needOverlay && Array.isArray(lm) && lm.length >= 468) {
+          faceImage = packImage2D(lm, lm.length);
         }
       }
-      return;
     }
+  } finally {
+    if (frame && typeof frame.close === "function") frame.close();
+  }
 
-    if (msg.type === "close") {
-      if (faceLandmarker) { try { faceLandmarker.close(); } catch { /* ignore */ } faceLandmarker = null; }
-      if (poseLandmarker) { try { poseLandmarker.close(); } catch { /* ignore */ } poseLandmarker = null; }
-      if (handLandmarker) { try { handLandmarker.close(); } catch { /* ignore */ } handLandmarker = null; }
-      self.close();
+  const dtMs = performance.now() - t0;
+  faceInferMs = faceInferMs <= 0 ? dtMs : (faceInferMs * 0.85) + (dtMs * 0.15);
+
+  const afterPerf = performance.now();
+  if (faceFpsWindowStart <= 0) {
+    faceFpsWindowStart = afterPerf;
+    faceFpsCount = 1;
+  } else {
+    faceFpsCount += 1;
+    const elapsed = afterPerf - faceFpsWindowStart;
+    if (elapsed >= 500) {
+      faceFps = (faceFpsCount * 1000) / elapsed;
+      faceFpsWindowStart = afterPerf;
+      faceFpsCount = 0;
+    }
+  }
+
+  const poseFresh = wantBody && lastPoseWorld && (afterPerf - lastPoseTimeMs <= POSE_HOLD_MS);
+  const handsFresh = wantHands && (afterPerf - lastHandsTimeMs <= HAND_HOLD_MS);
+  const poseW = poseFresh ? lastPoseWorld : null;
+  const leftW = handsFresh ? lastLeftHandWorld : null;
+  const rightW = handsFresh ? lastRightHandWorld : null;
+
+  sendXfc3(hasFace, poseW, leftW, rightW, imgW, imgH, Date.now());
+
+  // Throttled UI telemetry (~15 Hz when hidden/no overlay, ~30 Hz when overlay active).
+  const uiInterval = needOverlay ? 33 : 66;
+  if (afterPerf - lastUiPostMs >= uiInterval) {
+    lastUiPostMs = afterPerf;
+    const transfers = [];
+    let poseImgOut = null;
+    let leftImgOut = null;
+    let rightImgOut = null;
+    if (faceImage) transfers.push(faceImage.buffer);
+    if (needOverlay) {
+      if (poseFresh && lastPoseImage) { poseImgOut = lastPoseImage.slice(); transfers.push(poseImgOut.buffer); }
+      if (handsFresh && lastLeftHandImage) { leftImgOut = lastLeftHandImage.slice(); transfers.push(leftImgOut.buffer); }
+      if (handsFresh && lastRightHandImage) { rightImgOut = lastRightHandImage.slice(); transfers.push(rightImgOut.buffer); }
+    }
+    self.postMessage(
+      {
+        type: "telemetry",
+        hasFace,
+        hasPose: Boolean(poseW),
+        hasLeftHand: Boolean(leftW),
+        hasRightHand: Boolean(rightW),
+        jawOpen: hasFace ? workWeights[BS_INDEX.jawOpen] : 0,
+        pucker: hasFace ? workWeights[BS_INDEX.mouthPucker] : 0,
+        blinkL: hasFace ? workWeights[BS_INDEX.eyeBlinkLeft] : 0,
+        blinkR: hasFace ? workWeights[BS_INDEX.eyeBlinkRight] : 0,
+        smile: hasFace ? 0.5 * (workWeights[BS_INDEX.mouthSmileLeft] + workWeights[BS_INDEX.mouthSmileRight]) : 0,
+        headQuat: hasFace ? [workHeadQuat[0], workHeadQuat[1], workHeadQuat[2], workHeadQuat[3]] : [0, 0, 0, 1],
+        faceFps,
+        bodyFps,
+        faceInferMs,
+        bodyInferMs,
+        framesSent,
+        framesDropped,
+        lastPayloadBytes,
+        imgW,
+        imgH,
+        faceImage,
+        poseImage: poseImgOut,
+        leftHandImage: leftImgOut,
+        rightHandImage: rightImgOut,
+      },
+      transfers
+    );
+  }
+}
+
+async function pumpReadable(readable) {
+  if (streamReader) {
+    try { await streamReader.cancel(); } catch { /* ignore */ }
+    streamReader = null;
+  }
+  const reader = readable.getReader();
+  streamReader = reader;
+  try {
+    while (!stopped && streamReader === reader) {
+      const { value: frame, done } = await reader.read();
+      if (done || !frame) break;
+      if (stopped || streamReader !== reader) {
+        frame.close();
+        break;
+      }
+      processFaceFrame(frame);
     }
   } catch (err) {
-    self.postMessage({ type: "error", role, message: err?.message || String(err) });
+    if (!stopped) console.warn("Worker stream pump ended:", err);
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+    if (streamReader === reader) streamReader = null;
   }
-};
+}
+
+function attachPeerPort(port) {
+  peerPort = port;
+  if (role === "face") {
+    peerPort.onmessage = (e) => {
+      const m = e.data;
+      if (m.type !== "bodyResult") return;
+      bodyBusy = false;
+      const now = performance.now();
+      bodyInferMs = bodyInferMs <= 0 ? m.inferMs : (bodyInferMs * 0.85) + (m.inferMs * 0.15);
+      if (bodyFpsWindowStart <= 0) {
+        bodyFpsWindowStart = now;
+        bodyFpsCount = 1;
+      } else {
+        bodyFpsCount += 1;
+        const elapsed = now - bodyFpsWindowStart;
+        if (elapsed >= 500) {
+          bodyFps = (bodyFpsCount * 1000) / elapsed;
+          bodyFpsWindowStart = now;
+          bodyFpsCount = 0;
+        }
+      }
+      if (m.poseUpdated && m.poseWorld) {
+        lastPoseWorld = m.poseWorld;
+        lastPoseImage = m.poseImage || null;
+        lastPoseTimeMs = now;
+      }
+      if (m.handsUpdated && (m.leftHandWorld || m.rightHandWorld)) {
+        lastLeftHandWorld = m.leftHandWorld || null;
+        lastLeftHandImage = m.leftHandImage || null;
+        lastRightHandWorld = m.rightHandWorld || null;
+        lastRightHandImage = m.rightHandImage || null;
+        lastHandsTimeMs = now;
+      }
+    };
+  } else {
+    peerPort.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === "bodyFrame") {
+        handleBodyFrame(m);
+      }
+    };
+  }
+}
+
+function handleBodyFrame(msg) {
+  const frame = msg.frame;
+  const t0 = performance.now();
+  let poseUpdated = false;
+  let poseWorld = null;
+  let poseImage = null;
+  let handsUpdated = false;
+  let leftHandWorld = null;
+  let leftHandImage = null;
+  let rightHandWorld = null;
+  let rightHandImage = null;
+  const transfers = [];
+  try {
+    const doBody = Boolean(msg.wantBody) && Boolean(poseLandmarker);
+    const doHands = Boolean(msg.wantHands) && Boolean(handLandmarker);
+    const runPose = doBody && (msg.cadence === "every" || !doHands || (bodyParity & 1) === 0);
+    const runHands = doHands && (msg.cadence === "every" || !doBody || (bodyParity & 1) === 1);
+    bodyParity += 1;
+
+    if (runPose) {
+      poseUpdated = true;
+      const ts = nextTimestampMs(msg.rawTs);
+      const pRes = poseLandmarker.detectForVideo(frame, ts);
+      const w = pRes?.worldLandmarks?.[0];
+      const img = pRes?.landmarks?.[0];
+      if (Array.isArray(w) && w.length >= POSE_COUNT) {
+        poseWorld = packPoseWorld(w);
+        transfers.push(poseWorld.buffer);
+        lastPoseImageForHands = Array.isArray(img) && img.length >= POSE_COUNT ? img : null;
+        if (msg.needOverlay && lastPoseImageForHands) {
+          poseImage = packImage2D(lastPoseImageForHands, POSE_COUNT);
+          transfers.push(poseImage.buffer);
+        }
+      }
+    }
+
+    if (runHands) {
+      handsUpdated = true;
+      const ts = nextTimestampMs(msg.rawTs);
+      const hRes = handLandmarker.detectForVideo(frame, ts);
+      const hands = extractHandsBySide(hRes, lastPoseImageForHands);
+      if (hands.leftWorld) {
+        leftHandWorld = hands.leftWorld;
+        transfers.push(leftHandWorld.buffer);
+        if (msg.needOverlay && hands.leftImage) {
+          leftHandImage = hands.leftImage;
+          transfers.push(leftHandImage.buffer);
+        }
+      }
+      if (hands.rightWorld) {
+        rightHandWorld = hands.rightWorld;
+        transfers.push(rightHandWorld.buffer);
+        if (msg.needOverlay && hands.rightImage) {
+          rightHandImage = hands.rightImage;
+          transfers.push(rightHandImage.buffer);
+        }
+      }
+    }
+  } finally {
+    if (frame && typeof frame.close === "function") frame.close();
+  }
+
+  const inferMs = performance.now() - t0;
+  if (peerPort) {
+    peerPort.postMessage(
+      {
+        type: "bodyResult",
+        poseUpdated,
+        poseWorld,
+        poseImage,
+        handsUpdated,
+        leftHandWorld,
+        leftHandImage,
+        rightHandWorld,
+        rightHandImage,
+        inferMs,
+      },
+      transfers
+    );
+  }
+}
 
 async function configureBodyTasks(msg) {
   if (!msg.wantBody && poseLandmarker) {
@@ -688,6 +911,7 @@ async function configureBodyTasks(msg) {
     handDelegate = "none";
   }
 
+  // Always run Body & Hands on CPU (XNNPACK) so Worker 2 NEVER contends on the GPU with FFXIV or FaceLandmarker.
   if (msg.wantBody && msg.poseBytes && (!poseLandmarker || msg.reloadPose)) {
     if (poseLandmarker) {
       try { poseLandmarker.close(); } catch { /* ignore */ }
@@ -698,7 +922,7 @@ async function configureBodyTasks(msg) {
       minPoseDetectionConfidence: 0.5,
       minPosePresenceConfidence: 0.5,
       minTrackingConfidence: 0.5,
-    });
+    }, "CPU");
     poseLandmarker = created.instance;
     poseDelegate = created.delegate;
   }
@@ -709,11 +933,93 @@ async function configureBodyTasks(msg) {
       minHandDetectionConfidence: 0.5,
       minHandPresenceConfidence: 0.5,
       minTrackingConfidence: 0.5,
-    });
+    }, "CPU");
     handLandmarker = created.instance;
     handDelegate = created.delegate;
   }
 }
+
+self.onmessage = async (e) => {
+  const msg = e.data;
+  try {
+    if (msg.type === "init") {
+      role = msg.role;
+      stopped = false;
+      if (msg.port) attachPeerPort(msg.port);
+      await ensureRuntime();
+      if (role === "face") {
+        wantBody = Boolean(msg.wantBody);
+        wantHands = Boolean(msg.wantHands);
+        bodyCadence = msg.cadence === "every" ? "every" : "interleaved";
+        needOverlay = Boolean(msg.needOverlay);
+        wsUrl = msg.wsUrl || "";
+        const created = await createTask(mp.FaceLandmarker, msg.faceBytes, {
+          numFaces: 1,
+          outputFaceBlendshapes: true,
+          outputFacialTransformationMatrixes: true,
+          minFaceDetectionConfidence: 0.5,
+          minFacePresenceConfidence: 0.5,
+          minTrackingConfidence: 0.5,
+        }, "GPU");
+        faceLandmarker = created.instance;
+        faceDelegate = created.delegate;
+        connectWs();
+        self.postMessage({ type: "ready", role: "face", faceDelegate });
+      } else {
+        await configureBodyTasks(msg);
+        self.postMessage({ type: "ready", role: "body", poseDelegate, handDelegate });
+      }
+      return;
+    }
+
+    if (msg.type === "startStream" && role === "face") {
+      pumpReadable(msg.readable);
+      return;
+    }
+
+    if (msg.type === "fallbackFrame" && role === "face") {
+      processFaceFrame(msg.frame);
+      return;
+    }
+
+    if (msg.type === "options" && role === "face") {
+      if (msg.wantBody !== undefined) {
+        wantBody = Boolean(msg.wantBody);
+        if (!wantBody) { lastPoseWorld = null; lastPoseImage = null; lastPoseTimeMs = -Infinity; }
+      }
+      if (msg.wantHands !== undefined) {
+        wantHands = Boolean(msg.wantHands);
+        if (!wantHands) {
+          lastLeftHandWorld = null; lastLeftHandImage = null;
+          lastRightHandWorld = null; lastRightHandImage = null;
+          lastHandsTimeMs = -Infinity;
+        }
+      }
+      if (msg.cadence !== undefined) bodyCadence = msg.cadence === "every" ? "every" : "interleaved";
+      if (msg.needOverlay !== undefined) needOverlay = Boolean(msg.needOverlay);
+      return;
+    }
+
+    if (msg.type === "configure" && role === "body") {
+      await ensureRuntime();
+      await configureBodyTasks(msg);
+      self.postMessage({ type: "configured", poseDelegate, handDelegate });
+      return;
+    }
+
+    if (msg.type === "close") {
+      stopped = true;
+      closeWs();
+      if (streamReader) { try { streamReader.cancel(); } catch { /* ignore */ } streamReader = null; }
+      if (faceLandmarker) { try { faceLandmarker.close(); } catch { /* ignore */ } faceLandmarker = null; }
+      if (poseLandmarker) { try { poseLandmarker.close(); } catch { /* ignore */ } poseLandmarker = null; }
+      if (handLandmarker) { try { handLandmarker.close(); } catch { /* ignore */ } handLandmarker = null; }
+      self.close();
+    }
+  } catch (err) {
+    self.postMessage({ type: "error", role, message: err?.message || String(err) });
+  }
+};
 `;
 
 // ---------------------------------------------------------------------------
@@ -759,9 +1065,7 @@ function deriveDefaultWsUrl() {
 
 function validateWsUrl(rawUrl) {
   const trimmed = (rawUrl || "").trim();
-  if (!trimmed) {
-    return { ok: false, error: "WebSocket URL cannot be empty." };
-  }
+  if (!trimmed) return { ok: false, error: "WebSocket URL cannot be empty." };
   let parsed;
   try {
     parsed = new URL(trimmed);
@@ -779,16 +1083,12 @@ function validateWsUrl(rawUrl) {
 
 function applyPreviewVisibility(showPreview) {
   const enabled = Boolean(showPreview);
-  if (ui.previewBox) {
-    ui.previewBox.dataset.preview = enabled ? "on" : "off";
-  }
-  if (ui.overlayToggleRow) {
-    ui.overlayToggleRow.hidden = !enabled;
-  }
+  if (ui.previewBox) ui.previewBox.dataset.preview = enabled ? "on" : "off";
+  if (ui.overlayToggleRow) ui.overlayToggleRow.hidden = !enabled;
   if (ui.video) {
     if (enabled) {
       ui.video.classList.remove("video-hidden");
-      ui.video.classList.add("video-visible");
+      ui.video.classList.add("video-preview");
       if (ui.previewBox && ui.video.parentElement !== ui.previewBox) {
         ui.previewBox.insertBefore(ui.video, ui.overlayCanvas || null);
       }
@@ -797,13 +1097,12 @@ function applyPreviewVisibility(showPreview) {
         ui.video.play().catch(() => { /* ignore */ });
       }
     } else {
-      ui.video.classList.remove("video-visible");
+      ui.video.classList.remove("video-preview");
       ui.video.classList.add("video-hidden");
       if (ui.video.parentElement !== document.body) {
         document.body.appendChild(ui.video);
       }
-      // When MediaStreamTrackProcessor is active, detach hidden <video> so Chromium does zero video compositing.
-      if (state.pumpMode === "mstp" && ui.video.srcObject) {
+      if (state.pumpMode === "worker-mstp" && ui.video.srcObject) {
         ui.video.srcObject = null;
       }
       if (overlayCtx && ui.overlayCanvas) {
@@ -811,6 +1110,18 @@ function applyPreviewVisibility(showPreview) {
       }
     }
   }
+  syncFaceWorkerOptions();
+}
+
+function syncFaceWorkerOptions() {
+  if (!state.faceWorker || !state.faceReady) return;
+  state.faceWorker.postMessage({
+    type: "options",
+    wantBody: Boolean(ui.bodyToggle?.checked),
+    wantHands: Boolean(ui.handsToggle?.checked),
+    cadence: ui.mpCadenceSelect?.value === "every" ? "every" : "interleaved",
+    needOverlay: Boolean(ui.previewToggle?.checked && ui.overlayToggle?.checked),
+  });
 }
 
 async function enumerateCameras(preferredDeviceId) {
@@ -842,7 +1153,7 @@ async function enumerateCameras(preferredDeviceId) {
 }
 
 // ---------------------------------------------------------------------------
-// Cached Model Loading (Cache API)
+// Cached Model Loading
 // ---------------------------------------------------------------------------
 async function loadCachedBytes(cacheName, url, downloadLabel, cachedLabel, expectedBytes) {
   let cache = null;
@@ -864,9 +1175,7 @@ async function loadCachedBytes(cacheName, url, downloadLabel, cachedLabel, expec
 
   setProgress(true, downloadLabel, 0, expectedBytes);
   const resp = await fetch(url, { mode: "cors", credentials: "omit" });
-  if (!resp.ok) {
-    throw new Error(`Model download failed (HTTP ${resp.status}) from ${url}`);
-  }
+  if (!resp.ok) throw new Error(`Model download failed (HTTP ${resp.status}) from ${url}`);
 
   const contentLength = Number(resp.headers.get("content-length")) || expectedBytes;
   let bytes;
@@ -904,9 +1213,7 @@ async function loadCachedBytes(cacheName, url, downloadLabel, cachedLabel, expec
           },
         })
       );
-    } catch {
-      // Cache quota exceeded; non-fatal.
-    }
+    } catch { /* non-fatal */ }
   }
   return bytes;
 }
@@ -946,7 +1253,7 @@ async function ensureModelBytes({ wantBody, wantHands, poseVariant }) {
 }
 
 // ---------------------------------------------------------------------------
-// Silent Audio Keepalive (prevents Chromium 3 FPS background occlusion throttling)
+// Silent Audio Keepalive
 // ---------------------------------------------------------------------------
 function startSilentKeepalive() {
   stopSilentKeepalive();
@@ -955,9 +1262,8 @@ function startSilentKeepalive() {
   try {
     const ctx = new AudioCtx();
     const gain = ctx.createGain();
-    gain.gain.value = 0.00001; // Completely inaudible, keeps renderer process active behind fullscreen FFXIV.
+    gain.gain.value = 0.00001;
     gain.connect(ctx.destination);
-
     let source;
     if (typeof ctx.createConstantSource === "function") {
       source = ctx.createConstantSource();
@@ -968,9 +1274,7 @@ function startSilentKeepalive() {
     }
     source.connect(gain);
     source.start();
-    if (ctx.state === "suspended") {
-      ctx.resume().catch(() => { /* ignore */ });
-    }
+    if (ctx.state === "suspended") ctx.resume().catch(() => { /* ignore */ });
     state.audioCtx = ctx;
     state.audioSource = source;
   } catch (err) {
@@ -991,13 +1295,12 @@ function stopSilentKeepalive() {
 }
 
 // ---------------------------------------------------------------------------
-// Parallel Worker Lifecycle (Worker 1: Face 60 FPS, Worker 2: Body & Hands)
+// Worker Lifecycle (Worker 1: Face+Stream+WS, Worker 2: Body+Hands CPU)
 // ---------------------------------------------------------------------------
 function spawnModuleWorker() {
   const blob = new Blob([WORKER_SOURCE], { type: "text/javascript" });
   const url = URL.createObjectURL(blob);
-  const worker = new Worker(url, { type: "module" });
-  return { worker, url };
+  return { worker: new Worker(url, { type: "module" }), url };
 }
 
 function terminateWorkers() {
@@ -1020,16 +1323,14 @@ function terminateWorkers() {
     state.bodyWorkerUrl = null;
   }
   state.faceReady = false;
-  state.faceBusy = false;
-  state.faceDelegate = "none";
   state.bodyReady = false;
-  state.bodyBusy = false;
+  state.faceDelegate = "none";
   state.poseDelegate = "none";
   state.handDelegate = "none";
   state.poseModelVariant = null;
 }
 
-async function initWorkers(runToken) {
+async function initWorkers(runToken, wsUrl) {
   const wantBody = Boolean(ui.bodyToggle?.checked);
   const wantHands = Boolean(ui.handsToggle?.checked);
   const poseVariant = ui.poseModelSelect?.value === "full" ? "full" : "lite";
@@ -1038,14 +1339,17 @@ async function initWorkers(runToken) {
   await ensureModelBytes({ wantBody, wantHands, poseVariant });
   if (runToken !== state.activeRunToken) return false;
 
-  // Worker 1: FaceLandmarker (dedicated 60 FPS worker)
-  if (!state.faceWorker) {
-    const spawned = spawnModuleWorker();
-    state.faceWorker = spawned.worker;
-    state.faceWorkerUrl = spawned.url;
-  }
+  const channel = new MessageChannel();
 
-  const faceInitPromise = new Promise((resolve, reject) => {
+  const fSpawn = spawnModuleWorker();
+  state.faceWorker = fSpawn.worker;
+  state.faceWorkerUrl = fSpawn.url;
+
+  const bSpawn = spawnModuleWorker();
+  state.bodyWorker = bSpawn.worker;
+  state.bodyWorkerUrl = bSpawn.url;
+
+  const faceReadyPromise = new Promise((resolve, reject) => {
     const w = state.faceWorker;
     const onMsg = (e) => {
       const m = e.data;
@@ -1068,21 +1372,23 @@ async function initWorkers(runToken) {
     };
     w.addEventListener("message", onMsg);
     w.addEventListener("error", onErr);
-    w.postMessage({
-      type: "init",
-      role: "face",
-      faceBytes: state.faceModelBytes.buffer.slice(0),
-    });
+    w.postMessage(
+      {
+        type: "init",
+        role: "face",
+        port: channel.port1,
+        faceBytes: state.faceModelBytes.buffer.slice(0),
+        wsUrl,
+        wantBody,
+        wantHands,
+        cadence: ui.mpCadenceSelect?.value === "every" ? "every" : "interleaved",
+        needOverlay: Boolean(ui.previewToggle?.checked && ui.overlayToggle?.checked),
+      },
+      [channel.port1]
+    );
   });
 
-  // Worker 2: PoseLandmarker + HandLandmarker (decoupled background worker)
-  if (!state.bodyWorker) {
-    const spawned = spawnModuleWorker();
-    state.bodyWorker = spawned.worker;
-    state.bodyWorkerUrl = spawned.url;
-  }
-
-  const bodyInitPromise = new Promise((resolve, reject) => {
+  const bodyReadyPromise = new Promise((resolve, reject) => {
     const w = state.bodyWorker;
     const onMsg = (e) => {
       const m = e.data;
@@ -1107,51 +1413,49 @@ async function initWorkers(runToken) {
     };
     w.addEventListener("message", onMsg);
     w.addEventListener("error", onErr);
-    w.postMessage({
-      type: "init",
-      role: "body",
-      wantBody,
-      wantHands,
-      poseBytes: wantBody && state.poseModelBytes[poseVariant] ? state.poseModelBytes[poseVariant].buffer.slice(0) : null,
-      handBytes: wantHands && state.handModelBytes ? state.handModelBytes.buffer.slice(0) : null,
-      reloadPose: true,
-    });
+    w.postMessage(
+      {
+        type: "init",
+        role: "body",
+        port: channel.port2,
+        wantBody,
+        wantHands,
+        poseBytes: wantBody && state.poseModelBytes[poseVariant] ? state.poseModelBytes[poseVariant].buffer.slice(0) : null,
+        handBytes: wantHands && state.handModelBytes ? state.handModelBytes.buffer.slice(0) : null,
+        reloadPose: true,
+      },
+      [channel.port2]
+    );
   });
 
-  await Promise.all([faceInitPromise, bodyInitPromise]);
+  await Promise.all([faceReadyPromise, bodyReadyPromise]);
   if (runToken !== state.activeRunToken) return false;
 
-  state.faceWorker.onmessage = (e) => handleFaceWorkerMessage(e.data, runToken);
-  state.bodyWorker.onmessage = (e) => handleBodyWorkerMessage(e.data, runToken);
+  state.faceWorker.onmessage = (e) => handleFaceUiMessage(e.data, runToken);
+  state.bodyWorker.onmessage = (e) => {
+    if (runToken !== state.activeRunToken) return;
+    if (e.data.type === "configured") {
+      state.poseDelegate = e.data.poseDelegate || "none";
+      state.handDelegate = e.data.handDelegate || "none";
+      updateBodyHandPills();
+    }
+  };
 
-  setPill(ui.enginePill, ui.engineStatus, `MediaPipe (${state.faceDelegate})`, "ok");
-  updateBodyHandPills(performance.now());
+  setPill(ui.enginePill, ui.engineStatus, `Face ${state.faceDelegate} · Body CPU`, "ok");
+  updateBodyHandPills();
   return true;
 }
 
 async function reconfigureBodyWorker() {
+  syncFaceWorkerOptions();
   if (!state.isTracking || !state.bodyWorker || !state.bodyReady) {
-    updateBodyHandPills(performance.now());
+    updateBodyHandPills();
     return;
   }
   const wantBody = Boolean(ui.bodyToggle?.checked);
   const wantHands = Boolean(ui.handsToggle?.checked);
   const poseVariant = ui.poseModelSelect?.value === "full" ? "full" : "lite";
   const reloadPose = wantBody && state.poseModelVariant !== poseVariant;
-
-  if (!wantBody) {
-    state.lastPoseWorld = null;
-    state.lastPoseImage = null;
-    state.lastPoseTimeMs = -Infinity;
-  }
-  if (!wantHands) {
-    state.lastLeftHandWorld = null;
-    state.lastLeftHandImage = null;
-    state.lastRightHandWorld = null;
-    state.lastRightHandImage = null;
-    state.lastHandsTimeMs = -Infinity;
-  }
-
   try {
     await ensureModelBytes({ wantBody, wantHands, poseVariant });
     if (!state.isTracking || !state.bodyWorker) return;
@@ -1167,340 +1471,46 @@ async function reconfigureBodyWorker() {
   } catch (err) {
     showBanner(`Failed to load Body/Hands model: ${err?.message || err}`, "warn");
   }
-  updateBodyHandPills(performance.now());
+  updateBodyHandPills();
 }
 
 // ---------------------------------------------------------------------------
-// XFC3 Compact Binary Packet Builder
+// UI Telemetry & Overlay Rendering (throttled, never blocks Worker 1)
 // ---------------------------------------------------------------------------
-function writeFloat32Array(view, offset, arr) {
-  for (let i = 0; i < arr.length; i++) {
-    view.setFloat32(offset + (i * 4), arr[i], true);
-  }
-  return offset + (arr.length * 4);
+function setMeter(key, value) {
+  const clamped = Math.max(0, Math.min(1, value || 0));
+  if (ui.bars[key]) ui.bars[key].style.width = `${(clamped * 100).toFixed(1)}%`;
+  if (ui.vals[key]) ui.vals[key].textContent = clamped.toFixed(2);
 }
 
-function buildXfc3Packet({ hasFace, weights, headQuat, poseWorld, leftHandWorld, rightHandWorld, imgW, imgH, nowEpochMs }) {
-  let flags = 0;
-  if (hasFace && weights && headQuat) flags |= FLAG_HAS_FACE;
-  if (poseWorld) flags |= FLAG_HAS_POSE;
-  if (leftHandWorld) flags |= FLAG_HAS_LEFT_HAND;
-  if (rightHandWorld) flags |= FLAG_HAS_RIGHT_HAND;
-  if (flags === 0) return null;
-
-  // Magic "XFC3"
-  xfc3View.setUint8(0, 0x58); // X
-  xfc3View.setUint8(1, 0x46); // F
-  xfc3View.setUint8(2, 0x43); // C
-  xfc3View.setUint8(3, 0x33); // 3
-  xfc3View.setUint16(4, 3, true); // version = 3
-  xfc3View.setUint16(6, flags, true);
-  xfc3View.setBigInt64(8, BigInt(Math.round(nowEpochMs)), true);
-  xfc3View.setFloat32(16, imgW, true);
-  xfc3View.setFloat32(20, imgH, true);
-
-  let offset = XFC3_HEADER_BYTES;
-  if ((flags & FLAG_HAS_FACE) !== 0) {
-    offset = writeFloat32Array(xfc3View, offset, weights);
-    offset = writeFloat32Array(xfc3View, offset, headQuat);
-  }
-  if ((flags & FLAG_HAS_POSE) !== 0) {
-    offset = writeFloat32Array(xfc3View, offset, poseWorld);
-  }
-  if ((flags & FLAG_HAS_LEFT_HAND) !== 0) {
-    offset = writeFloat32Array(xfc3View, offset, leftHandWorld);
-  }
-  if ((flags & FLAG_HAS_RIGHT_HAND) !== 0) {
-    offset = writeFloat32Array(xfc3View, offset, rightHandWorld);
-  }
-
-  return new Uint8Array(xfc3Buf, 0, offset);
-}
-
-// ---------------------------------------------------------------------------
-// Worker Message Handlers
-// ---------------------------------------------------------------------------
-function getFreshBodyState(nowPerf) {
-  const wantBody = Boolean(ui.bodyToggle?.checked);
-  const wantHands = Boolean(ui.handsToggle?.checked);
-  const poseFresh = wantBody && state.lastPoseWorld && (nowPerf - state.lastPoseTimeMs <= POSE_HOLD_MS);
-  const handsFresh = wantHands && (nowPerf - state.lastHandsTimeMs <= HAND_HOLD_MS);
-  return {
-    poseWorld: poseFresh ? state.lastPoseWorld : null,
-    poseImage: poseFresh ? state.lastPoseImage : null,
-    leftHandWorld: handsFresh ? state.lastLeftHandWorld : null,
-    leftHandImage: handsFresh ? state.lastLeftHandImage : null,
-    rightHandWorld: handsFresh ? state.lastRightHandWorld : null,
-    rightHandImage: handsFresh ? state.lastRightHandImage : null,
-  };
-}
-
-function handleFaceWorkerMessage(msg, runToken) {
-  if (runToken !== state.activeRunToken) return;
-  if (msg.type === "error") {
-    state.faceBusy = false;
-    console.warn("Face worker error:", msg.message);
-    return;
-  }
-  if (msg.type !== "faceResult") return;
-
-  state.faceBusy = false;
-  const nowPerf = performance.now();
-  const nowEpochMs = Date.now();
-  state.lastImgW = msg.imgW || state.lastImgW;
-  state.lastImgH = msg.imgH || state.lastImgH;
-  state.faceInferMs = state.faceInferMs <= 0 ? msg.inferMs : (state.faceInferMs * 0.85) + (msg.inferMs * 0.15);
-  updateFaceFps(nowPerf);
-
-  if (msg.hasFace) {
-    state.lastFaceTimeMs = nowPerf;
-    state.lastBlendShapes = msg.weights;
-    state.lastHeadQuat = msg.headQuat;
-    state.lastFaceImage = msg.faceImage || null;
-  } else {
-    state.lastFaceImage = null;
-  }
-
-  const body = getFreshBodyState(nowPerf);
-  const packet = buildXfc3Packet({
-    hasFace: msg.hasFace,
-    weights: msg.hasFace ? msg.weights : null,
-    headQuat: msg.hasFace ? msg.headQuat : null,
-    poseWorld: body.poseWorld,
-    leftHandWorld: body.leftHandWorld,
-    rightHandWorld: body.rightHandWorld,
-    imgW: state.lastImgW,
-    imgH: state.lastImgH,
-    nowEpochMs,
-  });
-
-  if (packet) {
-    sendPacket(packet);
-  }
-
-  if (ui.previewToggle?.checked && ui.overlayToggle?.checked) {
-    drawOverlay(state.lastImgW, state.lastImgH, msg.hasFace ? state.lastFaceImage : null, body);
-  }
-
-  updateReadout(msg.hasFace, nowPerf);
-}
-
-function handleBodyWorkerMessage(msg, runToken) {
-  if (runToken !== state.activeRunToken) return;
-  if (msg.type === "configured") {
-    state.poseDelegate = msg.poseDelegate || "none";
-    state.handDelegate = msg.handDelegate || "none";
-    updateBodyHandPills(performance.now());
-    return;
-  }
-  if (msg.type === "error") {
-    state.bodyBusy = false;
-    console.warn("Body/Hands worker error:", msg.message);
-    return;
-  }
-  if (msg.type !== "bodyResult") return;
-
-  state.bodyBusy = false;
-  const nowPerf = performance.now();
-  state.bodyInferMs = state.bodyInferMs <= 0 ? msg.inferMs : (state.bodyInferMs * 0.85) + (msg.inferMs * 0.15);
-  updateBodyFps(nowPerf);
-
-  if (msg.poseUpdated) {
-    if (msg.poseWorld) {
-      state.lastPoseWorld = msg.poseWorld;
-      state.lastPoseImage = msg.poseImage || null;
-      state.lastPoseTimeMs = nowPerf;
-    }
-  }
-  if (msg.handsUpdated) {
-    if (msg.leftHandWorld || msg.rightHandWorld) {
-      state.lastLeftHandWorld = msg.leftHandWorld || null;
-      state.lastLeftHandImage = msg.leftHandImage || null;
-      state.lastRightHandWorld = msg.rightHandWorld || null;
-      state.lastRightHandImage = msg.rightHandImage || null;
-      state.lastHandsTimeMs = nowPerf;
-    }
-  }
-
-  updateBodyHandPills(nowPerf);
-}
-
-// ---------------------------------------------------------------------------
-// Camera Frame Dispatch (MediaStreamTrackProcessor + Fallback)
-// ---------------------------------------------------------------------------
-function dispatchVideoFrame(frame) {
-  const needOverlay = Boolean(ui.previewToggle?.checked && ui.overlayToggle?.checked);
+function updateBodyHandPills() {
   const wantBody = Boolean(ui.bodyToggle?.checked);
   const wantHands = Boolean(ui.handsToggle?.checked);
 
-  // Worker 2 (Body & Hands): clone only when idle so it NEVER blocks Worker 1 (Face 60 FPS).
-  if ((wantBody || wantHands) && state.bodyReady && !state.bodyBusy && state.bodyWorker) {
-    try {
-      const cloned = frame.clone();
-      state.bodyBusy = true;
-      state.bodyWorker.postMessage(
-        {
-          type: "frame",
-          frame: cloned,
-          wantBody,
-          wantHands,
-          cadence: ui.mpCadenceSelect?.value === "every" ? "every" : "interleaved",
-          needOverlay,
-          nowPerf: performance.now(),
-        },
-        [cloned]
-      );
-    } catch {
-      state.bodyBusy = false;
-    }
-  }
-
-  // Worker 1 (Face): transfer original VideoFrame directly at native 60 FPS.
-  if (state.faceReady && !state.faceBusy && state.faceWorker) {
-    state.faceBusy = true;
-    state.faceWorker.postMessage(
-      { type: "frame", frame, needOverlay, nowPerf: performance.now() },
-      [frame]
-    );
+  if (!wantBody) {
+    setPill(ui.bodyPill, ui.bodyStatus, "Off", "idle");
+  } else if (!state.bodyReady) {
+    setPill(ui.bodyPill, ui.bodyStatus, "Idle", "idle");
+  } else if (state.hasPose) {
+    setPill(ui.bodyPill, ui.bodyStatus, `Tracked (${state.poseDelegate})`, "ok");
   } else {
-    state.framesDropped += 1;
-    frame.close();
-  }
-}
-
-async function startTrackProcessorPump(track, runToken) {
-  const processor = new MediaStreamTrackProcessor({ track });
-  const reader = processor.readable.getReader();
-  state.trackReader = reader;
-  state.pumpMode = "mstp";
-
-  // If preview is OFF, detach <video> so Chromium skips hidden video compositing completely.
-  if (!ui.previewToggle?.checked && ui.video) {
-    ui.video.srcObject = null;
+    setPill(ui.bodyPill, ui.bodyStatus, `Searching (${state.poseDelegate})`, "warn");
   }
 
-  try {
-    while (state.isTracking && runToken === state.activeRunToken) {
-      const { value: frame, done } = await reader.read();
-      if (done || !frame) break;
-      if (!state.isTracking || runToken !== state.activeRunToken) {
-        frame.close();
-        break;
-      }
-      dispatchVideoFrame(frame);
-    }
-  } catch (err) {
-    if (state.isTracking && runToken === state.activeRunToken) {
-      console.warn("MediaStreamTrackProcessor pump stopped:", err);
-    }
-  } finally {
-    try { reader.releaseLock(); } catch { /* ignore */ }
-    if (state.trackReader === reader) {
-      state.trackReader = null;
+  if (!wantHands) {
+    setPill(ui.handsPill, ui.handsStatus, "Off", "idle");
+  } else if (!state.bodyReady) {
+    setPill(ui.handsPill, ui.handsStatus, "Idle", "idle");
+  } else {
+    const count = (state.hasLeftHand ? 1 : 0) + (state.hasRightHand ? 1 : 0);
+    if (count > 0) {
+      setPill(ui.handsPill, ui.handsStatus, `${count} hand${count === 1 ? "" : "s"} (${state.handDelegate})`, "ok");
+    } else {
+      setPill(ui.handsPill, ui.handsStatus, `Searching (${state.handDelegate})`, "warn");
     }
   }
 }
 
-function startFallbackVideoPump(runToken) {
-  state.pumpMode = "fallback";
-  if (ui.video && state.mediaStream && ui.video.srcObject !== state.mediaStream) {
-    ui.video.srcObject = state.mediaStream;
-    ui.video.play().catch(() => { /* ignore */ });
-  }
-
-  const pumpTick = async () => {
-    if (!state.isTracking || runToken !== state.activeRunToken) return;
-    if (ui.video.readyState >= 2 && ui.video.videoWidth > 0) {
-      const ct = ui.video.currentTime;
-      if (ct !== state.lastVideoCurrentTime || document.hidden) {
-        state.lastVideoCurrentTime = ct;
-        const needOverlay = Boolean(ui.previewToggle?.checked && ui.overlayToggle?.checked);
-        const wantBody = Boolean(ui.bodyToggle?.checked);
-        const wantHands = Boolean(ui.handsToggle?.checked);
-        if (state.faceReady && !state.faceBusy && state.faceWorker) {
-          try {
-            const bmp = await createImageBitmap(ui.video);
-            state.faceBusy = true;
-            state.faceWorker.postMessage({ type: "frame", frame: bmp, needOverlay, nowPerf: performance.now() }, [bmp]);
-          } catch {
-            state.faceBusy = false;
-          }
-        }
-        if ((wantBody || wantHands) && state.bodyReady && !state.bodyBusy && state.bodyWorker) {
-          try {
-            const bmp = await createImageBitmap(ui.video);
-            state.bodyBusy = true;
-            state.bodyWorker.postMessage(
-              {
-                type: "frame",
-                frame: bmp,
-                wantBody,
-                wantHands,
-                cadence: ui.mpCadenceSelect?.value === "every" ? "every" : "interleaved",
-                needOverlay,
-                nowPerf: performance.now(),
-              },
-              [bmp]
-            );
-          } catch {
-            state.bodyBusy = false;
-          }
-        }
-      }
-    }
-    if (state.isTracking && runToken === state.activeRunToken && !document.hidden) {
-      if (typeof ui.video.requestVideoFrameCallback === "function") {
-        state.vfcId = ui.video.requestVideoFrameCallback(() => pumpTick());
-      } else {
-        state.rafId = requestAnimationFrame(() => pumpTick());
-      }
-    }
-  };
-
-  // Unthrottled worker timer for background tabs in fallback browsers.
-  try {
-    const tickerBlob = new Blob(["setInterval(() => postMessage(0), 16);"], { type: "text/javascript" });
-    state.fallbackWorkerUrl = URL.createObjectURL(tickerBlob);
-    state.fallbackWorker = new Worker(state.fallbackWorkerUrl);
-    state.fallbackWorker.onmessage = () => {
-      if (state.isTracking && runToken === state.activeRunToken && document.hidden) {
-        pumpTick();
-      }
-    };
-  } catch {
-    // Ignore if Worker blocked.
-  }
-
-  pumpTick();
-}
-
-function stopCameraPump() {
-  if (state.trackReader) {
-    try { state.trackReader.cancel(); } catch { /* ignore */ }
-    state.trackReader = null;
-  }
-  if (state.vfcId !== null && ui.video && typeof ui.video.cancelVideoFrameCallback === "function") {
-    try { ui.video.cancelVideoFrameCallback(state.vfcId); } catch { /* ignore */ }
-    state.vfcId = null;
-  }
-  if (state.rafId !== null) {
-    cancelAnimationFrame(state.rafId);
-    state.rafId = null;
-  }
-  if (state.fallbackWorker) {
-    try { state.fallbackWorker.terminate(); } catch { /* ignore */ }
-    state.fallbackWorker = null;
-  }
-  if (state.fallbackWorkerUrl) {
-    URL.revokeObjectURL(state.fallbackWorkerUrl);
-    state.fallbackWorkerUrl = null;
-  }
-  state.pumpMode = "idle";
-}
-
-// ---------------------------------------------------------------------------
-// Overlay Drawing (only when preview ON + overlay ON)
-// ---------------------------------------------------------------------------
 function drawFlatEdges(ctx, flatCoords, edges, imgW, imgH, strokeStyle, lineWidth) {
   if (!flatCoords || flatCoords.length < 4) return;
   ctx.strokeStyle = strokeStyle;
@@ -1516,7 +1526,7 @@ function drawFlatEdges(ctx, flatCoords, edges, imgW, imgH, strokeStyle, lineWidt
   ctx.stroke();
 }
 
-function drawOverlay(imgW, imgH, faceImage, body) {
+function drawOverlay(imgW, imgH, faceImage, poseImage, leftHandImage, rightHandImage) {
   if (!overlayCtx || !ui.overlayCanvas) return;
   if (ui.overlayCanvas.width !== imgW || ui.overlayCanvas.height !== imgH) {
     ui.overlayCanvas.width = imgW;
@@ -1524,15 +1534,9 @@ function drawOverlay(imgW, imgH, faceImage, body) {
   }
   overlayCtx.clearRect(0, 0, imgW, imgH);
 
-  if (body?.poseImage) {
-    drawFlatEdges(overlayCtx, body.poseImage, POSE_OVERLAY_EDGES, imgW, imgH, "rgba(192, 132, 252, 0.85)", 2.2);
-  }
-  if (body?.leftHandImage) {
-    drawFlatEdges(overlayCtx, body.leftHandImage, HAND_OVERLAY_EDGES, imgW, imgH, "rgba(52, 211, 153, 0.9)", 1.8);
-  }
-  if (body?.rightHandImage) {
-    drawFlatEdges(overlayCtx, body.rightHandImage, HAND_OVERLAY_EDGES, imgW, imgH, "rgba(251, 191, 36, 0.9)", 1.8);
-  }
+  if (poseImage) drawFlatEdges(overlayCtx, poseImage, POSE_OVERLAY_EDGES, imgW, imgH, "rgba(192, 132, 252, 0.85)", 2.2);
+  if (leftHandImage) drawFlatEdges(overlayCtx, leftHandImage, HAND_OVERLAY_EDGES, imgW, imgH, "rgba(52, 211, 153, 0.9)", 1.8);
+  if (rightHandImage) drawFlatEdges(overlayCtx, rightHandImage, HAND_OVERLAY_EDGES, imgW, imgH, "rgba(251, 191, 36, 0.9)", 1.8);
 
   if (faceImage && faceImage.length >= 936) {
     overlayCtx.strokeStyle = "rgba(96, 165, 250, 0.85)";
@@ -1552,116 +1556,64 @@ function drawOverlay(imgW, imgH, faceImage, body) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Telemetry, Pills, and Meters
-// ---------------------------------------------------------------------------
-function updateFaceFps(nowPerf) {
-  if (state.faceFpsWindowStart <= 0) {
-    state.faceFpsWindowStart = nowPerf;
-    state.faceFpsCount = 1;
+function handleFaceUiMessage(msg, runToken) {
+  if (runToken !== state.activeRunToken) return;
+  if (msg.type === "wsState") {
+    state.wsState = msg.state;
+    setPill(ui.wsPill, ui.wsStatus, msg.label, msg.state === "connecting" ? "info" : msg.state);
     return;
   }
-  state.faceFpsCount += 1;
-  const elapsed = nowPerf - state.faceFpsWindowStart;
-  if (elapsed >= 500) {
-    state.faceFps = (state.faceFpsCount * 1000) / elapsed;
-    state.faceFpsWindowStart = nowPerf;
-    state.faceFpsCount = 0;
-    const level = state.faceFps >= 45 ? "ok" : (state.faceFps >= 20 ? "warn" : "error");
-    setPill(ui.fpsPill, ui.fpsReadout, state.faceFps.toFixed(1), level);
-  }
-}
-
-function updateBodyFps(nowPerf) {
-  if (state.bodyFpsWindowStart <= 0) {
-    state.bodyFpsWindowStart = nowPerf;
-    state.bodyFpsCount = 1;
+  if (msg.type === "error") {
+    console.warn("Face worker error:", msg.message);
     return;
   }
-  state.bodyFpsCount += 1;
-  const elapsed = nowPerf - state.bodyFpsWindowStart;
-  if (elapsed >= 500) {
-    state.bodyFps = (state.bodyFpsCount * 1000) / elapsed;
-    state.bodyFpsWindowStart = nowPerf;
-    state.bodyFpsCount = 0;
+  if (msg.type !== "telemetry") return;
+
+  state.hasFace = msg.hasFace;
+  state.hasPose = msg.hasPose;
+  state.hasLeftHand = msg.hasLeftHand;
+  state.hasRightHand = msg.hasRightHand;
+  state.faceFps = msg.faceFps;
+  state.bodyFps = msg.bodyFps;
+  state.faceInferMs = msg.faceInferMs;
+  state.bodyInferMs = msg.bodyInferMs;
+  state.framesSent = msg.framesSent;
+  state.framesDropped = msg.framesDropped;
+  state.lastPayloadBytes = msg.lastPayloadBytes;
+  state.lastImgW = msg.imgW;
+  state.lastImgH = msg.imgH;
+
+  const fpsLevel = msg.faceFps >= 45 ? "ok" : (msg.faceFps >= 20 ? "warn" : "error");
+  setPill(ui.fpsPill, ui.fpsReadout, msg.faceFps.toFixed(1), fpsLevel);
+  setPill(ui.facePill, ui.faceStatus, msg.hasFace ? "Tracked" : "Searching", msg.hasFace ? "ok" : "warn");
+  updateBodyHandPills();
+
+  setMeter("jawOpen", msg.jawOpen);
+  setMeter("pucker", msg.pucker);
+  setMeter("blinkL", msg.blinkL);
+  setMeter("blinkR", msg.blinkR);
+  setMeter("smile", msg.smile);
+
+  const q = msg.headQuat || [0, 0, 0, 1];
+  if (ui.roiReadout) {
+    ui.roiReadout.textContent = msg.hasFace
+      ? `head: [${q[0].toFixed(2)}, ${q[1].toFixed(2)}, ${q[2].toFixed(2)}, ${q[3].toFixed(2)}] · pump: ${state.pumpMode} · ${msg.imgW}×${msg.imgH}`
+      : `head: searching… · pump: ${state.pumpMode}`;
   }
-}
-
-function updateBodyHandPills(nowPerf) {
-  const wantBody = Boolean(ui.bodyToggle?.checked);
-  const wantHands = Boolean(ui.handsToggle?.checked);
-
-  if (!wantBody) {
-    setPill(ui.bodyPill, ui.bodyStatus, "Off", "idle");
-  } else if (!state.bodyReady) {
-    setPill(ui.bodyPill, ui.bodyStatus, "Idle", "idle");
-  } else if (nowPerf - state.lastPoseTimeMs <= POSE_HOLD_MS && state.lastPoseWorld) {
-    setPill(ui.bodyPill, ui.bodyStatus, `Tracked (${state.poseDelegate})`, "ok");
-  } else {
-    setPill(ui.bodyPill, ui.bodyStatus, `Searching (${state.poseDelegate})`, "warn");
-  }
-
-  if (!wantHands) {
-    setPill(ui.handsPill, ui.handsStatus, "Off", "idle");
-  } else if (!state.bodyReady) {
-    setPill(ui.handsPill, ui.handsStatus, "Idle", "idle");
-  } else {
-    const hasL = nowPerf - state.lastHandsTimeMs <= HAND_HOLD_MS && Boolean(state.lastLeftHandWorld);
-    const hasR = nowPerf - state.lastHandsTimeMs <= HAND_HOLD_MS && Boolean(state.lastRightHandWorld);
-    const count = (hasL ? 1 : 0) + (hasR ? 1 : 0);
-    if (count > 0) {
-      setPill(ui.handsPill, ui.handsStatus, `${count} hand${count === 1 ? "" : "s"} (${state.handDelegate})`, "ok");
-    } else {
-      setPill(ui.handsPill, ui.handsStatus, `Searching (${state.handDelegate})`, "warn");
-    }
-  }
-}
-
-function setMeter(key, value) {
-  const clamped = Math.max(0, Math.min(1, value || 0));
-  if (ui.bars[key]) ui.bars[key].style.width = `${(clamped * 100).toFixed(1)}%`;
-  if (ui.vals[key]) ui.vals[key].textContent = clamped.toFixed(2);
-}
-
-function updateReadout(hasFace, nowPerf) {
-  if (nowPerf - state.lastReadoutUpdateMs < 50) return;
-  state.lastReadoutUpdateMs = nowPerf;
-
-  if (hasFace) {
-    setPill(ui.facePill, ui.faceStatus, "Tracked", "ok");
-    const bs = state.lastBlendShapes;
-    setMeter("jawOpen", bs[BS_INDEX.jawOpen]);
-    setMeter("pucker", bs[BS_INDEX.mouthPucker]);
-    setMeter("blinkL", bs[BS_INDEX.eyeBlinkLeft]);
-    setMeter("blinkR", bs[BS_INDEX.eyeBlinkRight]);
-    setMeter("smile", 0.5 * (bs[BS_INDEX.mouthSmileLeft] + bs[BS_INDEX.mouthSmileRight]));
-    const q = state.lastHeadQuat;
-    if (ui.roiReadout) {
-      ui.roiReadout.textContent =
-        `head: [${q[0].toFixed(2)}, ${q[1].toFixed(2)}, ${q[2].toFixed(2)}, ${q[3].toFixed(2)}] · pump: ${state.pumpMode} · ${state.lastImgW}×${state.lastImgH}`;
-    }
-  } else {
-    setPill(ui.facePill, ui.faceStatus, "Searching", "warn");
-    setMeter("jawOpen", 0);
-    setMeter("pucker", 0);
-    setMeter("blinkL", 0);
-    setMeter("blinkR", 0);
-    setMeter("smile", 0);
-    if (ui.roiReadout) {
-      ui.roiReadout.textContent = `head: searching… · pump: ${state.pumpMode}`;
-    }
-  }
-
-  updateBodyHandPills(nowPerf);
   if (ui.packetStats) {
     ui.packetStats.textContent =
-      `sent: ${state.framesSent} · body fps: ${state.bodyFps.toFixed(1)} · payload: ${state.lastPayloadBytes} B · infer: face ${state.faceInferMs.toFixed(1)} ms · body ${state.bodyInferMs.toFixed(1)} ms`;
+      `sent: ${msg.framesSent} · body fps: ${msg.bodyFps.toFixed(1)} · payload: ${msg.lastPayloadBytes} B · infer: face ${msg.faceInferMs.toFixed(1)} ms · body ${msg.bodyInferMs.toFixed(1)} ms`;
+  }
+
+  if (ui.previewToggle?.checked && ui.overlayToggle?.checked) {
+    drawOverlay(msg.imgW, msg.imgH, msg.faceImage, msg.poseImage, msg.leftHandImage, msg.rightHandImage);
   }
 }
 
 function resetReadout() {
   setPill(ui.fpsPill, ui.fpsReadout, "0.0", "idle");
   setPill(ui.facePill, ui.faceStatus, "Idle", "idle");
+  setPill(ui.wsPill, ui.wsStatus, "Disconnected", "idle");
   setMeter("jawOpen", 0);
   setMeter("pucker", 0);
   setMeter("blinkL", 0);
@@ -1669,111 +1621,72 @@ function resetReadout() {
   setMeter("smile", 0);
   if (ui.roiReadout) ui.roiReadout.textContent = "head: [0.00, 0.00, 0.00, 1.00] · pump: idle";
   if (ui.packetStats) ui.packetStats.textContent = "sent: 0 · body fps: 0.0 · payload: 0 B · infer: face 0.0 ms · body 0.0 ms";
-  updateBodyHandPills(performance.now());
+  updateBodyHandPills();
 }
 
 // ---------------------------------------------------------------------------
-// Loopback WebSocket Client
+// Camera Pump (Direct Transferable Stream to Worker 1, or Fallback)
 // ---------------------------------------------------------------------------
-function clearReconnectTimer() {
-  if (state.reconnectTimerId !== null) {
-    clearTimeout(state.reconnectTimerId);
-    state.reconnectTimerId = null;
+function startFallbackVideoPump(runToken) {
+  state.pumpMode = "fallback";
+  if (ui.video && state.mediaStream && ui.video.srcObject !== state.mediaStream) {
+    ui.video.srcObject = state.mediaStream;
+    ui.video.play().catch(() => { /* ignore */ });
   }
-}
 
-function closeWebSocket() {
-  clearReconnectTimer();
-  if (state.ws) {
-    const ws = state.ws;
-    state.ws = null;
-    ws.onopen = null;
-    ws.onmessage = null;
-    ws.onerror = null;
-    ws.onclose = null;
-    try {
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close(1000, "Stopped");
+  const pumpTick = async () => {
+    if (!state.isTracking || runToken !== state.activeRunToken) return;
+    if (ui.video.readyState >= 2 && ui.video.videoWidth > 0 && state.faceWorker && state.faceReady) {
+      const ct = ui.video.currentTime;
+      if (ct !== state.lastVideoCurrentTime || document.hidden) {
+        state.lastVideoCurrentTime = ct;
+        try {
+          const bmp = await createImageBitmap(ui.video);
+          state.faceWorker.postMessage({ type: "fallbackFrame", frame: bmp }, [bmp]);
+        } catch { /* ignore */ }
       }
-    } catch { /* ignore */ }
-  }
-  setPill(ui.wsPill, ui.wsStatus, "Disconnected", "idle");
-}
-
-function scheduleReconnect(runToken) {
-  if (!state.isTracking || runToken !== state.activeRunToken) return;
-  clearReconnectTimer();
-  const delay = RECONNECT_DELAYS_MS[Math.min(state.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
-  state.reconnectAttempt += 1;
-  setPill(ui.wsPill, ui.wsStatus, `Retrying (${(delay / 1000).toFixed(1)}s)`, "warn");
-  state.reconnectTimerId = setTimeout(() => {
-    state.reconnectTimerId = null;
-    if (state.isTracking && runToken === state.activeRunToken) {
-      connectWebSocket(runToken);
     }
-  }, delay);
-}
+    if (state.isTracking && runToken === state.activeRunToken && !document.hidden) {
+      if (typeof ui.video.requestVideoFrameCallback === "function") {
+        state.vfcId = ui.video.requestVideoFrameCallback(() => pumpTick());
+      } else {
+        state.rafId = requestAnimationFrame(() => pumpTick());
+      }
+    }
+  };
 
-function connectWebSocket(runToken) {
-  closeWebSocket();
-  if (!state.isTracking || runToken !== state.activeRunToken) return;
-
-  setPill(ui.wsPill, ui.wsStatus, "Connecting…", "info");
-  let ws;
   try {
-    ws = new WebSocket(state.wsUrl);
-  } catch (err) {
-    showBanner(`WebSocket error: ${err?.message || err}`, "error");
-    scheduleReconnect(runToken);
-    return;
-  }
+    const tickerBlob = new Blob(["setInterval(() => postMessage(0), 16);"], { type: "text/javascript" });
+    state.fallbackTickerUrl = URL.createObjectURL(tickerBlob);
+    state.fallbackTicker = new Worker(state.fallbackTickerUrl);
+    state.fallbackTicker.onmessage = () => {
+      if (state.isTracking && runToken === state.activeRunToken && document.hidden) pumpTick();
+    };
+  } catch { /* ignore */ }
 
-  ws.binaryType = "arraybuffer";
-  state.ws = ws;
-
-  ws.onopen = () => {
-    if (runToken !== state.activeRunToken) return;
-    state.reconnectAttempt = 0;
-    setPill(ui.wsPill, ui.wsStatus, "Connected", "ok");
-  };
-
-  ws.onerror = () => {
-    if (runToken !== state.activeRunToken) return;
-    setPill(ui.wsPill, ui.wsStatus, "Error", "error");
-  };
-
-  ws.onclose = () => {
-    if (state.ws === ws) {
-      state.ws = null;
-    }
-    if (state.isTracking && runToken === state.activeRunToken) {
-      scheduleReconnect(runToken);
-    } else {
-      setPill(ui.wsPill, ui.wsStatus, "Disconnected", "idle");
-    }
-  };
+  pumpTick();
 }
 
-function sendPacket(payloadBytes) {
-  const ws = state.ws;
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  if (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
-    state.framesDropped += 1;
-    return;
+function stopFallbackPump() {
+  if (state.vfcId !== null && ui.video && typeof ui.video.cancelVideoFrameCallback === "function") {
+    try { ui.video.cancelVideoFrameCallback(state.vfcId); } catch { /* ignore */ }
+    state.vfcId = null;
   }
-  try {
-    ws.send(payloadBytes);
-    state.framesSent += 1;
-    state.lastPayloadBytes = payloadBytes.byteLength;
-  } catch {
-    state.framesDropped += 1;
+  if (state.rafId !== null) {
+    cancelAnimationFrame(state.rafId);
+    state.rafId = null;
+  }
+  if (state.fallbackTicker) {
+    try { state.fallbackTicker.terminate(); } catch { /* ignore */ }
+    state.fallbackTicker = null;
+  }
+  if (state.fallbackTickerUrl) {
+    URL.revokeObjectURL(state.fallbackTickerUrl);
+    state.fallbackTickerUrl = null;
   }
 }
 
-// ---------------------------------------------------------------------------
-// Camera & Start / Stop Lifecycle
-// ---------------------------------------------------------------------------
-async function startCamera(deviceId) {
+async function openCameraTrack(deviceId) {
   stopCamera();
   setPill(ui.camPill, ui.camStatus, "Opening…", "info");
 
@@ -1783,14 +1696,9 @@ async function startCamera(deviceId) {
     height: { ideal: use720p ? 720 : 480 },
     frameRate: { ideal: 60, min: 30 },
   };
-  if (deviceId) {
-    videoConstraints.deviceId = { exact: deviceId };
-  }
+  if (deviceId) videoConstraints.deviceId = { exact: deviceId };
 
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: videoConstraints,
-    audio: false,
-  });
+  const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
   state.mediaStream = stream;
 
   const track = stream.getVideoTracks()[0];
@@ -1812,17 +1720,28 @@ async function startCamera(deviceId) {
 }
 
 function stopCamera() {
-  stopCameraPump();
+  stopFallbackPump();
   if (state.mediaStream) {
     for (const track of state.mediaStream.getTracks()) {
       try { track.stop(); } catch { /* ignore */ }
     }
     state.mediaStream = null;
   }
-  if (ui.video) {
-    ui.video.srcObject = null;
-  }
+  if (ui.video) ui.video.srcObject = null;
+  state.pumpMode = "idle";
   setPill(ui.camPill, ui.camStatus, "Idle", "idle");
+}
+
+function attachTrackToWorker(track, runToken) {
+  if (track && typeof MediaStreamTrackProcessor === "function" && state.faceWorker) {
+    const processor = new MediaStreamTrackProcessor({ track });
+    const readable = processor.readable;
+    state.pumpMode = "worker-mstp";
+    if (!ui.previewToggle?.checked && ui.video) ui.video.srcObject = null;
+    state.faceWorker.postMessage({ type: "startStream", readable }, [readable]);
+  } else {
+    startFallbackVideoPump(runToken);
+  }
 }
 
 async function startTracking() {
@@ -1835,45 +1754,31 @@ async function startTracking() {
     return;
   }
 
-  state.wsUrl = wsCheck.url;
   state.isTracking = true;
   state.activeRunToken += 1;
   const runToken = state.activeRunToken;
   state.framesSent = 0;
   state.framesDropped = 0;
   state.lastPayloadBytes = 0;
-  state.faceFpsCount = 0;
-  state.faceFpsWindowStart = 0;
   state.faceFps = 0;
-  state.bodyFpsCount = 0;
-  state.bodyFpsWindowStart = 0;
   state.bodyFps = 0;
-  state.faceInferMs = 0;
-  state.bodyInferMs = 0;
-  state.lastPoseWorld = null;
-  state.lastLeftHandWorld = null;
-  state.lastRightHandWorld = null;
+  state.hasFace = false;
+  state.hasPose = false;
+  state.hasLeftHand = false;
+  state.hasRightHand = false;
 
   ui.startBtn.disabled = true;
   ui.stopBtn.disabled = false;
 
-  // Start silent audio keepalive inside the user's click gesture so Chromium never throttles to 3 FPS.
   startSilentKeepalive();
 
   try {
     const [track, workersOk] = await Promise.all([
-      startCamera(ui.cameraSelect.value),
-      initWorkers(runToken),
+      openCameraTrack(ui.cameraSelect.value),
+      initWorkers(runToken, wsCheck.url),
     ]);
     if (!workersOk || runToken !== state.activeRunToken || !state.isTracking) return;
-
-    connectWebSocket(runToken);
-
-    if (track && typeof MediaStreamTrackProcessor === "function") {
-      startTrackProcessorPump(track, runToken);
-    } else {
-      startFallbackVideoPump(runToken);
-    }
+    attachTrackToWorker(track, runToken);
   } catch (err) {
     if (runToken !== state.activeRunToken) return;
     showBanner(`Failed to start tracking: ${err?.message || err}`, "error");
@@ -1886,7 +1791,6 @@ function stopTracking() {
   state.activeRunToken += 1;
   stopSilentKeepalive();
   stopCamera();
-  closeWebSocket();
   terminateWorkers();
   resetReadout();
   setPill(ui.enginePill, ui.engineStatus, "Stopped", "idle");
@@ -1914,12 +1818,9 @@ async function clearCachedModel() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Initialization
-// ---------------------------------------------------------------------------
 function initUi() {
   ui.wsUrlInput.value = deriveDefaultWsUrl();
-  ui.previewToggle.checked = false; // Privacy invariant: camera preview MUST default to OFF.
+  ui.previewToggle.checked = false; // Privacy invariant: preview MUST default to OFF.
   applyPreviewVisibility(false);
   resetReadout();
   enumerateCameras();
@@ -1929,50 +1830,41 @@ function initUi() {
   ui.refreshCamerasBtn.addEventListener("click", () => enumerateCameras());
   ui.clearCacheBtn.addEventListener("click", () => clearCachedModel());
 
-  ui.previewToggle.addEventListener("change", () => {
-    applyPreviewVisibility(ui.previewToggle.checked);
-  });
+  ui.previewToggle.addEventListener("change", () => applyPreviewVisibility(ui.previewToggle.checked));
+  ui.overlayToggle.addEventListener("change", () => syncFaceWorkerOptions());
 
   ui.bodyToggle.addEventListener("change", () => reconfigureBodyWorker());
   ui.handsToggle.addEventListener("change", () => reconfigureBodyWorker());
   ui.poseModelSelect.addEventListener("change", () => reconfigureBodyWorker());
+  ui.mpCadenceSelect.addEventListener("change", () => syncFaceWorkerOptions());
 
-  ui.cameraSelect.addEventListener("change", async () => {
+  const restartCamera = async () => {
     if (!state.isTracking) return;
     const runToken = state.activeRunToken;
     try {
-      stopCameraPump();
-      const track = await startCamera(ui.cameraSelect.value);
+      const track = await openCameraTrack(ui.cameraSelect.value);
       if (runToken !== state.activeRunToken || !state.isTracking) return;
-      if (track && typeof MediaStreamTrackProcessor === "function") {
-        startTrackProcessorPump(track, runToken);
-      } else {
-        startFallbackVideoPump(runToken);
-      }
+      attachTrackToWorker(track, runToken);
     } catch (err) {
       showBanner(`Camera switch failed: ${err?.message || err}`, "error");
     }
-  });
+  };
 
-  ui.resolutionSelect.addEventListener("change", async () => {
-    if (!state.isTracking) return;
-    ui.cameraSelect.dispatchEvent(new Event("change"));
-  });
+  ui.cameraSelect.addEventListener("change", restartCamera);
+  ui.resolutionSelect.addEventListener("change", restartCamera);
 
   ui.popOutBtn.addEventListener("click", () => {
     window.open(window.location.href, "xivfacecap_tracker", "width=820,height=780,noopener=no");
   });
 
-  window.addEventListener("beforeunload", () => {
-    stopTracking();
-  });
+  window.addEventListener("beforeunload", () => stopTracking());
 
-  // Diagnostic read-only snapshot hook for automated verification.
   window.__xivFaceCap = {
     getSnapshot: () => ({
       isTracking: state.isTracking,
       pumpMode: state.pumpMode,
       previewOn: Boolean(ui.previewToggle?.checked),
+      videoClass: ui.video ? ui.video.className : "",
       faceReady: state.faceReady,
       faceDelegate: state.faceDelegate,
       bodyReady: state.bodyReady,
@@ -1986,12 +1878,11 @@ function initUi() {
       framesDropped: state.framesDropped,
       lastPayloadBytes: state.lastPayloadBytes,
       hasAudioKeepalive: Boolean(state.audioCtx && state.audioSource),
-      hasFace: performance.now() - state.lastFaceTimeMs < 500,
-      hasPose: performance.now() - state.lastPoseTimeMs <= POSE_HOLD_MS && Boolean(state.lastPoseWorld),
-      hasLeftHand: performance.now() - state.lastHandsTimeMs <= HAND_HOLD_MS && Boolean(state.lastLeftHandWorld),
-      hasRightHand: performance.now() - state.lastHandsTimeMs <= HAND_HOLD_MS && Boolean(state.lastRightHandWorld),
+      hasFace: state.hasFace,
+      hasPose: state.hasPose,
+      hasLeftHand: state.hasLeftHand,
+      hasRightHand: state.hasRightHand,
     }),
-    buildXfc3Packet,
   };
 }
 

@@ -28,7 +28,7 @@ public sealed class OneEuroFilter
 
     public float DCutoff { get; set; }
 
-    public float Filter(float value, float deltaSeconds)
+    public float Filter(float value, float deltaSeconds, bool isNewSample = true, float derivativeDeltaSeconds = -1f)
     {
         if (!float.IsFinite(value))
         {
@@ -46,14 +46,20 @@ public sealed class OneEuroFilter
             return _prevFilteredValue;
         }
 
-        float rawDerivative = (value - _prevValue) / deltaSeconds;
-        float derivative = float.IsFinite(rawDerivative) ? rawDerivative : 0f;
-        _prevValue = value;
+        if (isNewSample)
+        {
+            float dDelta = float.IsFinite(derivativeDeltaSeconds) && derivativeDeltaSeconds > 0f
+                ? derivativeDeltaSeconds
+                : deltaSeconds;
+            float rawDerivative = (value - _prevValue) / dDelta;
+            float derivative = float.IsFinite(rawDerivative) ? rawDerivative : 0f;
+            _prevValue = value;
 
-        float safeDCutoff = SanitizeCutoff(DCutoff, 1.0f);
-        float alphaD = ComputeAlpha(safeDCutoff, deltaSeconds);
-        float filteredDerivative = (alphaD * derivative) + ((1f - alphaD) * _prevDerivative);
-        _prevDerivative = float.IsFinite(filteredDerivative) ? filteredDerivative : 0f;
+            float safeDCutoff = SanitizeCutoff(DCutoff, 1.0f);
+            float alphaD = ComputeAlpha(safeDCutoff, dDelta);
+            float filteredDerivative = (alphaD * derivative) + ((1f - alphaD) * _prevDerivative);
+            _prevDerivative = float.IsFinite(filteredDerivative) ? filteredDerivative : 0f;
+        }
 
         float safeMinCutoff = SanitizeCutoff(MinCutoff, 1.0f);
         float safeBeta = float.IsFinite(Beta) && Beta > 0f ? Beta : 0f;
@@ -150,7 +156,9 @@ public sealed class FaceSignalFilter
         Span<float> outputWeights,
         out Quaternion outHead,
         out Quaternion outEyeL,
-        out Quaternion outEyeR)
+        out Quaternion outEyeR,
+        bool isNewSample = true,
+        float derivativeDeltaSeconds = -1f)
     {
         if (inputWeights.Length != BlendShapeNames.Count)
         {
@@ -200,13 +208,13 @@ public sealed class FaceSignalFilter
             filter.DCutoff = DefaultDCutoff;
 
             float input = float.IsFinite(inputWeights[i]) ? Math.Clamp(inputWeights[i], 0f, 1f) : 0f;
-            float filtered = filter.Filter(input, deltaSeconds);
+            float filtered = filter.Filter(input, deltaSeconds, isNewSample, derivativeDeltaSeconds);
             outputWeights[i] = float.IsFinite(filtered) ? Math.Clamp(filtered, 0f, 1f) : 0f;
         }
 
-        outHead = _headFilter.Filter(head, minCutoff, beta, DefaultDCutoff, deltaSeconds);
-        outEyeL = _leftEyeFilter.Filter(eyeL, minCutoff, beta, DefaultDCutoff, deltaSeconds);
-        outEyeR = _rightEyeFilter.Filter(eyeR, minCutoff, beta, DefaultDCutoff, deltaSeconds);
+        outHead = _headFilter.Filter(head, minCutoff, beta, DefaultDCutoff, deltaSeconds, isNewSample, derivativeDeltaSeconds);
+        outEyeL = _leftEyeFilter.Filter(eyeL, minCutoff, beta, DefaultDCutoff, deltaSeconds, isNewSample, derivativeDeltaSeconds);
+        outEyeR = _rightEyeFilter.Filter(eyeR, minCutoff, beta, DefaultDCutoff, deltaSeconds, isNewSample, derivativeDeltaSeconds);
     }
 
     private static bool IsFastSpeechOrBlinkChannel(int index)
@@ -280,7 +288,7 @@ public sealed class FaceSignalFilter
             return q;
         }
 
-        public Quaternion Filter(Quaternion value, float minCutoff, float beta, float dCutoff, float deltaSeconds)
+        public Quaternion Filter(Quaternion value, float minCutoff, float beta, float dCutoff, float deltaSeconds, bool isNewSample = true, float derivativeDeltaSeconds = -1f)
         {
             Quaternion q = SanitizeQuaternion(value);
             if (_hasPrev && Quaternion.Dot(q, _prev) < 0f)
@@ -294,10 +302,10 @@ public sealed class FaceSignalFilter
             SetParameters(_w, minCutoff, beta, dCutoff);
 
             Quaternion filtered = new(
-                _x.Filter(q.X, deltaSeconds),
-                _y.Filter(q.Y, deltaSeconds),
-                _z.Filter(q.Z, deltaSeconds),
-                _w.Filter(q.W, deltaSeconds));
+                _x.Filter(q.X, deltaSeconds, isNewSample, derivativeDeltaSeconds),
+                _y.Filter(q.Y, deltaSeconds, isNewSample, derivativeDeltaSeconds),
+                _z.Filter(q.Z, deltaSeconds, isNewSample, derivativeDeltaSeconds),
+                _w.Filter(q.W, deltaSeconds, isNewSample, derivativeDeltaSeconds));
 
             Quaternion result = SanitizeQuaternion(filtered, _hasPrev ? _prev : Quaternion.Identity);
             _prev = result;

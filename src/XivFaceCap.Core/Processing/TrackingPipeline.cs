@@ -60,7 +60,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private readonly float[] _fadeWeights = new float[BlendShapeNames.Count];
     private readonly float[] _calibratedWeights = new float[BlendShapeNames.Count];
     private readonly float[] _filteredWeights = new float[BlendShapeNames.Count];
-    private readonly float[] _cachedFilteredWeights = new float[BlendShapeNames.Count];
+    private readonly float[] _cachedCalibratedWeights = new float[BlendShapeNames.Count];
     private readonly float[] _prevCalibratedWeights = new float[BlendShapeNames.Count];
     private readonly float[] _prevFilteredWeights = new float[BlendShapeNames.Count];
     private readonly float[] _channelMultipliers = new float[BlendShapeNames.Count];
@@ -76,9 +76,9 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private FaceTrackingFrame? _lastFilteredFrame;
     private Quaternion _lastEstimatedRawHead = Quaternion.Identity;
     private Quaternion _cachedRawHeadForAlign = Quaternion.Identity;
-    private Quaternion _cachedFilteredHead = Quaternion.Identity;
-    private Quaternion _cachedFilteredEyeL = Quaternion.Identity;
-    private Quaternion _cachedFilteredEyeR = Quaternion.Identity;
+    private Quaternion _cachedCalibratedHead = Quaternion.Identity;
+    private Quaternion _cachedRawEyeL = Quaternion.Identity;
+    private Quaternion _cachedRawEyeR = Quaternion.Identity;
     private FaceMeasurements _cachedFilteredMeasures = FaceMeasurements.Neutral;
     private bool _cachedHasAlignedLandmarks;
     private float _cachedSmoothingIn;
@@ -254,11 +254,19 @@ public sealed class TrackingPipeline : ITrackingPipeline
             hasAlignedLandmarks = _cachedHasAlignedLandmarks;
             smoothingIn = _cachedSmoothingIn;
             smoothingOut = _cachedSmoothingOut;
-            filteredHead = _cachedFilteredHead;
-            filteredEyeL = _cachedFilteredEyeL;
-            filteredEyeR = _cachedFilteredEyeR;
             filteredMeasures = _cachedFilteredMeasures;
-            Array.Copy(_cachedFilteredWeights, _filteredWeights, BlendShapeNames.Count);
+            _signalFilter.Filter(
+                _cachedCalibratedWeights,
+                _cachedCalibratedHead,
+                _cachedRawEyeL,
+                _cachedRawEyeR,
+                _settings.Smoothing,
+                safeDelta,
+                _filteredWeights,
+                out filteredHead,
+                out filteredEyeL,
+                out filteredEyeR,
+                isNewSample: false);
             if (hasAlignedLandmarks)
             {
                 Array.Copy(_cachedFilteredDisplacements, _filteredDisplacements, CanonicalFaceData.VertexCount);
@@ -414,18 +422,20 @@ public sealed class TrackingPipeline : ITrackingPipeline
                 }
             }
 
-            // 3. Adaptive One Euro smoothing.
+            // 3. Adaptive One Euro smoothing (render-rate low-pass step with packet-rate derivative).
             _signalFilter.Filter(
                 _calibratedWeights,
                 calibratedHead,
                 rawEyeL,
                 rawEyeR,
                 _settings.Smoothing,
-                filterDelta,
+                safeDelta,
                 _filteredWeights,
                 out filteredHead,
                 out filteredEyeL,
-                out filteredEyeR);
+                out filteredEyeR,
+                isNewSample: true,
+                derivativeDeltaSeconds: filterDelta);
 
             smoothingIn = 0f;
             smoothingOut = 0f;
@@ -446,14 +456,14 @@ public sealed class TrackingPipeline : ITrackingPipeline
                 _cachedHasAlignedLandmarks = hasAlignedLandmarks;
                 _cachedSmoothingIn = smoothingIn;
                 _cachedSmoothingOut = smoothingOut;
-                _cachedFilteredHead = filteredHead;
-                _cachedFilteredEyeL = filteredEyeL;
-                _cachedFilteredEyeR = filteredEyeR;
+                _cachedCalibratedHead = calibratedHead;
+                _cachedRawEyeL = rawEyeL;
+                _cachedRawEyeR = rawEyeR;
                 _cachedFilteredMeasures = filteredMeasures;
                 _cachedSmoothingSetting = _settings.Smoothing;
                 _cachedNeutralDeadzone = _settings.NeutralDeadzone;
                 _cachedHasBaselineLandmarks = _calibrator.HasBaselineLandmarks;
-                Array.Copy(_filteredWeights, _cachedFilteredWeights, BlendShapeNames.Count);
+                Array.Copy(_calibratedWeights, _cachedCalibratedWeights, BlendShapeNames.Count);
                 if (hasAlignedLandmarks)
                 {
                     Array.Copy(_filteredDisplacements, _cachedFilteredDisplacements, CanonicalFaceData.VertexCount);
