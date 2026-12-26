@@ -176,7 +176,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
             FreezeBrioActor: FreezeBrioActor,
             BakeToBrio: BakeToBrio,
             IsStreamRigWindowOpen: () => _streamRigWindow?.IsOpen ?? false,
-            SetStreamRigWindowOpen: SetStreamRigWindowOpen);
+            SetStreamRigWindowOpen: SetStreamRigWindowOpen,
+            SetHandTrackingEnabled: SetHandTrackingEnabled);
 
         _mainWindow = new MainWindow(
             Configuration,
@@ -358,7 +359,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
             result.ConditionedFrame.LeftEyeRotation,
             result.ConditionedFrame.RightEyeRotation,
             suspendForBootstrap,
-            streamRigCharacterBase);
+            streamRigCharacterBase,
+            result.HandPose);
     }
 
     private void PollHotkeys()
@@ -491,6 +493,11 @@ public sealed class Plugin : IAsyncDalamudPlugin
             FadeToNeutralSeconds = Configuration.FadeToNeutralSeconds,
             SideFaceSymmetry = Configuration.SideFaceSymmetry,
             SideFaceSymmetryYawDegrees = Configuration.SideFaceSymmetryYawDegrees,
+            EnableHands = Configuration.EnableHands,
+            EnableWristRotation = Configuration.EnableWristRotation,
+            EnableArmFollow = Configuration.EnableArmFollow,
+            HandsGain = Configuration.HandsGain,
+            HandSmoothing = Configuration.HandSmoothing,
         }).Clamp();
     }
 
@@ -628,13 +635,22 @@ public sealed class Plugin : IAsyncDalamudPlugin
             Configuration.WebcamAutoExposure,
             Configuration.WebcamManualExposure,
             Configuration.WebcamDisableLowLightCompensation,
-            Configuration.WebcamIntraOpThreads);
+            Configuration.WebcamIntraOpThreads,
+            Configuration.EnableHands,
+            Configuration.WebcamHandThreads);
         return provider;
     }
 
     private NativeWebcamProvider? GetNativeWebcamProvider()
     {
         return Volatile.Read(ref _activeSource) as NativeWebcamProvider;
+    }
+
+    private void SetHandTrackingEnabled(bool enabled)
+    {
+        Configuration.EnableHands = enabled;
+        SaveConfiguration();
+        GetNativeWebcamProvider()?.SetHandTrackingEnabled(enabled);
     }
 
     private void TriggerCalibrate()

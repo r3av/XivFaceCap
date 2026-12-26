@@ -184,6 +184,51 @@ public sealed class VmcOscProviderTests
         Assert.True(MathF.Abs(Quaternion.Dot(head, frame.HeadRotation)) > 0.9999f);
         Assert.True(MathF.Abs(Quaternion.Dot(leftEye, frame.LeftEyeRotation)) > 0.9999f);
         Assert.True(MathF.Abs(Quaternion.Dot(rightEye, frame.RightEyeRotation)) > 0.9999f);
+        Assert.Null(frame.Hands);
+    }
+
+    [Fact]
+    public async Task ProcessPacket_ParsesVmcHandFingerAndArmBonesAndExpiresAfterTwoSeconds()
+    {
+        await using var provider = new VmcOscProvider(port: 0);
+        Quaternion upperArm = Quaternion.Normalize(new Quaternion(0.1f, 0.2f, 0.3f, 0.9f));
+        Quaternion lowerArm = Quaternion.Normalize(new Quaternion(-0.1f, 0.3f, 0.05f, 0.94f));
+        Quaternion hand = Quaternion.Normalize(new Quaternion(0.05f, -0.1f, 0.15f, 0.98f));
+        Quaternion indexProx = Quaternion.Normalize(new Quaternion(0f, 0f, -0.35f, 0.93f));
+        Quaternion indexMid = Quaternion.Normalize(new Quaternion(0f, 0f, -0.45f, 0.89f));
+        Quaternion indexDist = Quaternion.Normalize(new Quaternion(0f, 0f, -0.25f, 0.96f));
+        Quaternion thumbProx = Quaternion.Normalize(new Quaternion(0.15f, 0.05f, 0.1f, 0.98f));
+
+        long t0 = TimeSpan.TicksPerSecond * 10;
+        byte[] bundle = BuildBundle(
+            BuildBonePosMessage("LeftUpperArm", upperArm),
+            BuildBonePosMessage("LeftLowerArm", lowerArm),
+            BuildBonePosMessage("LeftHand", hand),
+            BuildBonePosMessage("LeftIndexProximal", indexProx),
+            BuildBonePosMessage("LeftIndexIntermediate", indexMid),
+            BuildBonePosMessage("LeftIndexDistal", indexDist),
+            BuildBonePosMessage("RightThumbProximal", thumbProx),
+            BuildApplyMessage());
+
+        Assert.Equal(1, provider.ProcessPacket(bundle, t0));
+        Assert.True(provider.Mailbox.TryReadLatest(out FaceTrackingFrame? frame));
+        Assert.NotNull(frame);
+        Assert.NotNull(frame.Hands);
+        Assert.NotNull(frame.Hands.VmcLeftHand);
+        Assert.NotNull(frame.Hands.VmcRightHand);
+        Assert.True(frame.Hands.VmcLeftHand.HasAnyArmBone);
+        Assert.True(frame.Hands.VmcLeftHand.HasAnyFingerBone);
+        Assert.True(frame.Hands.VmcRightHand.HasAnyFingerBone);
+
+        Quaternion expectedUpper = XivFaceCap.Core.Processing.HandRigSolver.UnityToFfxiv(upperArm);
+        Assert.True(MathF.Abs(Quaternion.Dot(expectedUpper, frame.Hands.VmcLeftHand.UpperArm!.Value)) > 0.9999f);
+
+        // After 2.5s without new hand bone messages, Apply publishes a frame with Hands == null.
+        long tExpired = t0 + TimeSpan.FromMilliseconds(2500).Ticks;
+        Assert.Equal(1, provider.ProcessPacket(BuildApplyMessage(), tExpired));
+        Assert.True(provider.Mailbox.TryReadLatest(out FaceTrackingFrame? expiredFrame));
+        Assert.NotNull(expiredFrame);
+        Assert.Null(expiredFrame.Hands);
     }
 
     [Fact]

@@ -15,7 +15,8 @@ public sealed class FaceTrackingFrame
         Quaternion leftEyeRotation,
         Quaternion rightEyeRotation,
         long timestampUtcTicks,
-        TrackingSourceKind source)
+        TrackingSourceKind source,
+        HandTrackingSnapshot? hands)
     {
         _weights = weights;
         HeadRotation = headRotation;
@@ -23,6 +24,7 @@ public sealed class FaceTrackingFrame
         RightEyeRotation = rightEyeRotation;
         TimestampUtcTicks = timestampUtcTicks;
         Source = source;
+        Hands = hands;
     }
 
     public static FaceTrackingFrame Neutral { get; } = new(
@@ -31,7 +33,8 @@ public sealed class FaceTrackingFrame
         Quaternion.Identity,
         Quaternion.Identity,
         0L,
-        TrackingSourceKind.NativeWebcam);
+        TrackingSourceKind.NativeWebcam,
+        hands: null);
 
     public ReadOnlySpan<float> Weights => _weights;
 
@@ -59,6 +62,8 @@ public sealed class FaceTrackingFrame
 
     public TrackingSourceKind Source { get; }
 
+    public HandTrackingSnapshot? Hands { get; }
+
     /// <summary>
     /// Creates an immutable frame by copying and sanitizing the 52 ARKit weights into [0, 1]
     /// and normalizing head and eye quaternions.
@@ -69,7 +74,8 @@ public sealed class FaceTrackingFrame
         Quaternion leftEyeRotation,
         Quaternion rightEyeRotation,
         long timestampUtcTicks,
-        TrackingSourceKind source)
+        TrackingSourceKind source,
+        HandTrackingSnapshot? hands = null)
     {
         if (weights.Length != BlendShapeNames.Count)
         {
@@ -89,7 +95,8 @@ public sealed class FaceTrackingFrame
             SanitizeQuaternion(leftEyeRotation),
             SanitizeQuaternion(rightEyeRotation),
             timestampUtcTicks,
-            source);
+            source,
+            hands);
     }
 
     private static Quaternion SanitizeQuaternion(Quaternion q)

@@ -26,12 +26,17 @@ public sealed class NativeWebcamOptions
     public int IntraOpThreads { get; set; } = 3;
 
     public bool EnablePreview { get; set; }
+
+    public bool EnableHandTracking { get; set; }
+
+    public int HandIntraOpThreads { get; set; } = 2;
 }
 
 /// <summary>
 /// In-process native Windows MediaFoundation + ONNX Runtime (CPU) MediaPipe facial tracking provider.
 /// Runs camera capture, BlazeFace detection, 478-pt FaceMesh, 52-category blendshapes, PnP head pose,
-/// and iris gaze estimation on a dedicated background thread with zero per-frame tensor allocations.
+/// and iris gaze estimation on a dedicated background thread with zero per-frame tensor allocations,
+/// while opportunistically feeding a decoupled ~30 FPS <see cref="NativeHandTrackerWorker"/>.
 /// </summary>
 public sealed class NativeWebcamProvider : IFaceTrackingSource
 {
@@ -52,6 +57,7 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
     private const double TelemetryEmaAlpha = 0.15;
 
     private readonly ModelAssetManager _modelAssetManager;
+    private readonly NativeHandTrackerWorker _handWorker;
     private readonly string? _pluginDirectory;
     private readonly object _lifecycleLock = new();
     private readonly object _optionsLock = new();
@@ -89,6 +95,7 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
     {
         _modelAssetManager = modelAssetManager ?? throw new ArgumentNullException(nameof(modelAssetManager));
         _pluginDirectory = pluginDirectory;
+        _handWorker = new NativeHandTrackerWorker(modelAssetManager, pluginDirectory);
         Mailbox = mailbox ?? new FrameMailbox();
     }
 
@@ -105,6 +112,22 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
     public string ActiveModeLabel => Volatile.Read(ref _activeModeLabel);
 
     public bool IsFaceLocked => Volatile.Read(ref _isFaceLocked) != 0;
+
+    public double HandInferenceFps => _handWorker.HandInferenceFps;
+
+    public double HandInferenceMs => _handWorker.HandInferenceMs;
+
+    public int TrackedHandCount => _handWorker.TrackedHandCount;
+
+    public bool IsLeftHandTracked => _handWorker.IsLeftHandTracked;
+
+    public bool IsRightHandTracked => _handWorker.IsRightHandTracked;
+
+    public string HandStatusMessage => _handWorker.StatusMessage;
+
+    public string HandLastError => _handWorker.LastError;
+
+    public ModelDownloadProgress HandModelDownloadProgress => _handWorker.DownloadProgress;
 
     public CameraExposureRange ExposureRange
     {
@@ -153,9 +176,9 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
     }
 
     /// <summary>
-    /// Updates camera device, mode, exposure, and ONNX thread settings.
-    /// Device/mode/thread changes take effect on next <see cref="StartAsync"/>; exposure changes
-    /// also apply immediately if the camera is currently running.
+    /// Updates camera device, mode, exposure, face ONNX threads, and optional hand tracking settings.
+    /// Device/mode/thread changes take effect on next <see cref="StartAsync"/>; exposure and hand enable
+    /// changes also apply immediately if the camera is currently running.
     /// </summary>
     public void Configure(
         string deviceSymbolicLink,
@@ -163,7 +186,9 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
         bool autoExposure,
         int manualExposure,
         bool disableLowLightCompensation,
-        int intraOpThreads = 3)
+        int intraOpThreads = 3,
+        bool enableHandTracking = false,
+        int handIntraOpThreads = 2)
     {
         lock (_optionsLock)
         {
@@ -173,9 +198,41 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
             _options.ManualExposure = manualExposure;
             _options.DisableLowLightCompensation = disableLowLightCompensation;
             _options.IntraOpThreads = Math.Clamp(intraOpThreads, 1, 4);
+            _options.EnableHandTracking = enableHandTracking;
+            _options.HandIntraOpThreads = Math.Clamp(handIntraOpThreads, 1, 2);
+        }
+
+        _handWorker.Configure(handIntraOpThreads);
+        if (IsTrackerRunning())
+        {
+            _handWorker.SetEnabled(enableHandTracking);
         }
 
         ApplyExposure(autoExposure, manualExposure, disableLowLightCompensation);
+    }
+
+    /// <summary>
+    /// Toggles the decoupled native hand tracker worker live without restarting the webcam stream.
+    /// </summary>
+    public void SetHandTrackingEnabled(bool enabled)
+    {
+        lock (_optionsLock)
+        {
+            _options.EnableHandTracking = enabled;
+        }
+
+        if (IsTrackerRunning() || !enabled)
+        {
+            _handWorker.SetEnabled(enabled);
+        }
+    }
+
+    private bool IsTrackerRunning()
+    {
+        lock (_lifecycleLock)
+        {
+            return _workerTask is not null && !_workerTask.IsCompleted;
+        }
     }
 
     /// <summary>
@@ -343,6 +400,7 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
             }
         }
 
+        _handWorker.Stop();
         cts?.Dispose();
         ResetTelemetry();
         SetState(TrackingConnectionState.Stopped, "Stopped");
@@ -357,6 +415,7 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
 
         _disposed = true;
         await StopAsync().ConfigureAwait(false);
+        _handWorker.Dispose();
     }
 
     private async Task RunWorkerAsync(CancellationToken ct)
@@ -392,6 +451,8 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
                     DisableLowLightCompensation = _options.DisableLowLightCompensation,
                     IntraOpThreads = _options.IntraOpThreads,
                     EnablePreview = _options.EnablePreview,
+                    EnableHandTracking = _options.EnableHandTracking,
+                    HandIntraOpThreads = _options.HandIntraOpThreads,
                 };
             }
 
@@ -435,6 +496,9 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
             Volatile.Write(ref _activeModeLabel, camera.ActiveModeLabel);
             SetState(TrackingConnectionState.Listening, $"Camera active ({camera.ActiveModeLabel}) — searching for face...");
 
+            _handWorker.Configure(snapshot.HandIntraOpThreads);
+            _handWorker.SetEnabled(snapshot.EnableHandTracking);
+
             RunInferenceLoop(camera, detectorSession, landmarksSession, blendshapesSession, ct);
         }
         catch (OperationCanceledException)
@@ -447,6 +511,8 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
         }
         finally
         {
+            _handWorker.SetEnabled(false);
+
             lock (_optionsLock)
             {
                 if (ReferenceEquals(_activeCamera, camera))
@@ -574,6 +640,7 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
                 if (count <= 0)
                 {
                     Volatile.Write(ref _isFaceLocked, 0);
+                    _handWorker.TrySubmitFrame(frameBgra32, width, height, FaceAnchorMetadata.Invalid);
                     SetState(TrackingConnectionState.Listening, $"Camera active ({camera.ActiveModeLabel}) — no face detected");
                     continue;
                 }
@@ -608,6 +675,7 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
                 }
 
                 Volatile.Write(ref _isFaceLocked, 0);
+                _handWorker.TrySubmitFrame(frameBgra32, width, height, FaceAnchorMetadata.Invalid);
                 SetState(TrackingConnectionState.Listening, $"Camera active ({camera.ActiveModeLabel}) — searching for face...");
                 continue;
             }
@@ -639,19 +707,25 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
             MediaPipeFaceMath.MapMediaPipeBlendshapesToArkit(rawBlendshapes, arkitWeights);
 
             // 4. Solve Head Pose (LM-PnP) & Iris Gaze.
-            if (MediaPipeFaceMath.EstimateHeadPose(
+            FaceAnchorMetadata faceAnchor = FaceAnchorMetadata.Invalid;
+            if (MediaPipeFaceMath.EstimateHeadPoseWithTranslation(
                 unprojectedLandmarks,
                 width,
                 height,
                 lastHeadRotation,
-                out var headRotation))
+                out var headRotation,
+                out var headPosMeters,
+                out var effectiveFx))
             {
                 lastHeadRotation = headRotation;
+                faceAnchor = new FaceAnchorMetadata(true, headPosMeters, effectiveFx, width, height);
             }
             else
             {
                 headRotation = lastHeadRotation;
             }
+
+            _handWorker.TrySubmitFrame(frameBgra32, width, height, in faceAnchor);
 
             if (!MediaPipeFaceMath.EstimateIrisGaze(
                 unprojectedLandmarks,
@@ -670,7 +744,8 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
                 leftEyeRotation,
                 rightEyeRotation,
                 DateTime.UtcNow.Ticks,
-                TrackingSourceKind.NativeWebcam);
+                TrackingSourceKind.NativeWebcam,
+                _handWorker.LatestSnapshot);
             Mailbox.Publish(frame);
 
             var inferEnd = Stopwatch.GetTimestamp();

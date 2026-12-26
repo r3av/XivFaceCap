@@ -46,7 +46,15 @@ public sealed class DebugTab
     private SkeletonScanSnapshot? _cachedSnapshot;
     private RigPoseProfile? _lastSeenProfile;
 
+    private static readonly string[] BoneCategoryFilterLabels =
+    [
+        "All Bones",
+        "Facial Bones Only",
+        "Hands & Arms Only",
+    ];
+
     private bool _facialBonesOnly = true;
+    private int _boneCategoryFilter;
     private bool _hideZeroBlendShapes;
     private string _boneFilter = string.Empty;
     private string _blendShapeFilter = string.Empty;
@@ -104,6 +112,9 @@ public sealed class DebugTab
         ImGui.Spacing();
 
         DrawActiveProfileAndDeltasSection();
+        ImGui.Spacing();
+
+        DrawHandDiagnosticsSection();
         ImGui.Spacing();
 
         DrawRigBuilderDiagnosticsSection(actor, buildStatus);
@@ -281,6 +292,60 @@ public sealed class DebugTab
                     string.Create(CultureInfo.InvariantCulture, $"  ... +{activeDeltas.Count - shown} more"));
             }
         }
+    }
+
+    private void DrawHandDiagnosticsSection()
+    {
+        if (!ImGui.CollapsingHeader("Hand Tracking Diagnostics", ImGuiTreeNodeFlags.None))
+        {
+            return;
+        }
+
+        HandPoseOutput? handPose = _getLatestPipelineResult?.Invoke()?.HandPose;
+        if (handPose is null || !handPose.HasAnyActive)
+        {
+            UiHelpers.ColoredText(StatusColors.Muted, "Hand tracking inactive or no hands detected.");
+            return;
+        }
+
+        DrawHandSideDiagnostics("Left", handPose.LeftArm, handPose.LeftHand);
+        ImGui.Spacing();
+        DrawHandSideDiagnostics("Right", handPose.RightArm, handPose.RightHand);
+    }
+
+    private static void DrawHandSideDiagnostics(string label, ArmIkTarget arm, HandPoseTarget hand)
+    {
+        string mode = arm.UseDirectArmRotations ? "VMC Direct" : "2-Bone IK";
+        Vector3 offsetCm = arm.WristOffsetFromHeadMeters * 100f;
+        const float radToDeg = 180f / MathF.PI;
+
+        ImGui.TextUnformatted(
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"{label}: Hand W={hand.Weight:0.00} | Arm W={arm.ArmWeight:0.00} ({mode}) | Wrist W={arm.WristWeight:0.00}"));
+        UiHelpers.ColoredText(
+            StatusColors.Muted,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"  Wrist Offset (cm): X={offsetCm.X:+0.0;-0.0;0.0} Y={offsetCm.Y:+0.0;-0.0;0.0} Z={offsetCm.Z:+0.0;-0.0;0.0}"));
+        UiHelpers.ColoredText(
+            StatusColors.Muted,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"  Thumb Distal: {hand.ThumbDistalCurlRad * radToDeg:0.0}°"));
+        DrawFingerCurlLine("Index", hand.Index, radToDeg);
+        DrawFingerCurlLine("Middle", hand.Middle, radToDeg);
+        DrawFingerCurlLine("Ring", hand.Ring, radToDeg);
+        DrawFingerCurlLine("Pinky", hand.Pinky, radToDeg);
+    }
+
+    private static void DrawFingerCurlLine(string name, FingerCurlTarget finger, float radToDeg)
+    {
+        UiHelpers.ColoredText(
+            StatusColors.Muted,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"  {name}: MCP={finger.McpCurlRad * radToDeg:0.0}° (splay {finger.McpSplayRad * radToDeg:+0.0;-0.0;0.0}°) PIP={finger.PipCurlRad * radToDeg:0.0}° DIP={finger.DipCurlRad * radToDeg:0.0}°"));
     }
 
     private void DrawRigBuilderDiagnosticsSection(ResolvedGposeActor? actor, RigBuildStatus status)
@@ -533,8 +598,11 @@ public sealed class DebugTab
             }
         }
 
-        ImGui.SetNextItemWidth(220f);
+        ImGui.SetNextItemWidth(190f);
         ImGui.InputTextWithHint("##boneFilter", "Filter bone name...", ref _boneFilter, FilterMaxLength);
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(160f);
+        ImGui.Combo("##boneCategoryFilter", ref _boneCategoryFilter, BoneCategoryFilterLabels, BoneCategoryFilterLabels.Length);
         ImGui.SameLine();
         if (ImGui.Button("Copy Bone List", Vector2.Zero))
         {
@@ -561,6 +629,16 @@ public sealed class DebugTab
         for (int i = 0; i < snapshot.Bones.Count; i++)
         {
             ScannedBoneInfo bone = snapshot.Bones[i];
+            if (_boneCategoryFilter == 1 && !DawntrailFacialBones.IsGenuineExpressionBone(bone.Name))
+            {
+                continue;
+            }
+
+            if (_boneCategoryFilter == 2 && !DawntrailHandBones.IsAllowedHandOrArmBone(bone.Name))
+            {
+                continue;
+            }
+
             if (!string.IsNullOrWhiteSpace(_boneFilter)
                 && !bone.Name.Contains(_boneFilter, StringComparison.OrdinalIgnoreCase))
             {

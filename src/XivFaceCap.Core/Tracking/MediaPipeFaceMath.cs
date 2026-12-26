@@ -528,7 +528,35 @@ public static class MediaPipeFaceMath
         out Quaternion headRotation,
         float focalLengthPixels = 0f)
     {
+        return EstimateHeadPoseWithTranslation(
+            landmarks,
+            imageWidth,
+            imageHeight,
+            previousHeadRotation,
+            out headRotation,
+            out _,
+            out _,
+            focalLengthPixels);
+    }
+
+    /// <summary>
+    /// Solves 3D-to-2D perspective head pose using damped Levenberg-Marquardt PnP on MediaPipe's
+    /// canonical 468-pt rigid facial anchors, also returning the solved head position in meters
+    /// (<c>+X</c> subject left, <c>+Y</c> up, <c>+Z</c> camera depth) and effective focal length.
+    /// </summary>
+    public static bool EstimateHeadPoseWithTranslation(
+        ReadOnlySpan<Vector3> landmarks,
+        float imageWidth,
+        float imageHeight,
+        Quaternion previousHeadRotation,
+        out Quaternion headRotation,
+        out Vector3 headPositionMeters,
+        out float effectiveFocalLengthPixels,
+        float focalLengthPixels = 0f)
+    {
         headRotation = Quaternion.Identity;
+        headPositionMeters = Vector3.Zero;
+        effectiveFocalLengthPixels = 0f;
         if (landmarks.Length < 468
             || !float.IsFinite(imageWidth) || imageWidth <= 1f
             || !float.IsFinite(imageHeight) || imageHeight <= 1f)
@@ -542,6 +570,7 @@ public static class MediaPipeFaceMath
         float fx = float.IsFinite(focalLengthPixels) && focalLengthPixels > 1f
             ? focalLengthPixels
             : MathF.Max(imageWidth, imageHeight);
+        effectiveFocalLengthPixels = fx;
         float cx = imageWidth * 0.5f;
         float cy = imageHeight * 0.5f;
 
@@ -738,6 +767,7 @@ public static class MediaPipeFaceMath
                     if (improvement < 1e-5 && stepAngle < 1e-4f)
                     {
                         headRotation = q;
+                        headPositionMeters = new Vector3(tx * 0.01f, ty * 0.01f, tz * 0.01f);
                         return true;
                     }
 
@@ -754,6 +784,7 @@ public static class MediaPipeFaceMath
         }
 
         headRotation = QuaternionMath.NormalizeHemisphere(q);
+        headPositionMeters = new Vector3(tx * 0.01f, ty * 0.01f, tz * 0.01f);
         return true;
     }
 

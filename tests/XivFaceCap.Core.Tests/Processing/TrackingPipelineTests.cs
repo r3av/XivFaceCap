@@ -545,4 +545,52 @@ public sealed class TrackingPipelineTests
         Assert.Contains(unmirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_l" && d.TranslationDelta.Y > 0.001f);
         Assert.DoesNotContain(unmirrored.BoneDeltas, static d => d.BoneName == "j_f_uslip_r" && d.TranslationDelta.Y > 0.001f);
     }
+
+    [Fact]
+    public void Process_WithEnableHandsEnabledAndDisabled_ProducesOrOmitsHandPose()
+    {
+        var vmcLeft = new VmcHandSideData(
+            UpperArm: Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.25f),
+            LowerArm: Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.35f),
+            IndexProximal: Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -0.7f));
+
+        long t0 = TimeSpan.TicksPerSecond * 10;
+        var hands = new HandTrackingSnapshot(null, null, vmcLeft, null, FaceAnchorMetadata.Invalid, t0);
+        FaceTrackingFrame frame = FaceTrackingFrame.Create(
+            new float[BlendShapeNames.Count],
+            Quaternion.Identity,
+            Quaternion.Identity,
+            Quaternion.Identity,
+            t0,
+            TrackingSourceKind.VmcOsc,
+            hands);
+
+        var disabledPipe = new TrackingPipeline(settings: MacroSettings.Default with { EnableHands = false });
+        TrackingPipelineResult disabledRes = disabledPipe.Process(frame, t0, t0, 1f / 60f, 1.0f);
+        Assert.NotNull(disabledRes.HandPose);
+        Assert.False(disabledRes.HandPose.HasAnyActive);
+
+        MacroSettings enabledSettings = MacroSettings.Default with
+        {
+            EnableHands = true,
+            HandSmoothing = 0f,
+            TrackingLostMode = TrackingLostMode.FadeToNeutral,
+            TrackingLostTimeoutMs = 500,
+        };
+        var enabledPipe = new TrackingPipeline(settings: enabledSettings);
+        TrackingPipelineResult enabledRes = enabledPipe.Process(frame, t0, t0, 0.2f, 1.0f);
+        Assert.NotNull(enabledRes.HandPose);
+        Assert.True(enabledRes.HandPose.HasAnyActive);
+        Assert.True(enabledRes.HandPose.LeftHand.Weight > 0.9f);
+
+        // Timed-out packet with FadeToNeutral must fade hands down even though frame.Hands is still non-null.
+        long tLost = t0 + TimeSpan.FromMilliseconds(700).Ticks;
+        enabledPipe.Process(frame, t0, tLost, 0.25f, 1.0f);
+        enabledPipe.Process(frame, t0, tLost + TimeSpan.FromMilliseconds(250).Ticks, 0.25f, 1.0f);
+        TrackingPipelineResult fadedRes = enabledPipe.Process(frame, t0, tLost + TimeSpan.FromMilliseconds(500).Ticks, 0.25f, 1.0f);
+        Assert.True(fadedRes.IsTrackingLost);
+        Assert.NotNull(fadedRes.HandPose);
+        Assert.Equal(0f, fadedRes.HandPose.LeftHand.Weight, 4);
+        Assert.False(fadedRes.HandPose.HasAnyActive);
+    }
 }

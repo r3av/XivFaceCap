@@ -56,7 +56,8 @@ public sealed record MainWindowCallbacks(
     Func<ResolvedGposeActor, BrioActionResult> FreezeBrioActor,
     Func<ResolvedGposeActor, BrioActionResult> BakeToBrio,
     Func<bool> IsStreamRigWindowOpen,
-    Action<bool> SetStreamRigWindowOpen);
+    Action<bool> SetStreamRigWindowOpen,
+    Action<bool> SetHandTrackingEnabled);
 
 /// <summary>
 /// Primary XivFaceCap v2.0 control window with 5 streamlined tabs:
@@ -172,7 +173,7 @@ public sealed class MainWindow : Window, IDisposable
         NetworkDiagnostics networkDiagnostics,
         ITextureProvider textureProvider,
         MainWindowCallbacks callbacks)
-        : base("XivFaceCap v2.0###XivFaceCapMain")
+        : base("XivFaceCap v2.1###XivFaceCapMain")
     {
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(gposeActorService);
@@ -216,7 +217,7 @@ public sealed class MainWindow : Window, IDisposable
         {
             if (ImGui.BeginTabItem("Capture", ImGuiTabItemFlags.None))
             {
-                DrawCaptureTab(status);
+                DrawCaptureTab(status, pipelineResult);
                 ImGui.EndTabItem();
             }
 
@@ -309,7 +310,7 @@ public sealed class MainWindow : Window, IDisposable
         }
     }
 
-    private void DrawCaptureTab(TrackingConnectionStatus status)
+    private void DrawCaptureTab(TrackingConnectionStatus status, TrackingPipelineResult? pipelineResult)
     {
         ImGui.Spacing();
 
@@ -337,7 +338,7 @@ public sealed class MainWindow : Window, IDisposable
         }
         else
         {
-            DrawExternalUdpControls(status);
+            DrawExternalUdpControls(status, pipelineResult);
         }
 
         ImGui.Spacing();
@@ -572,6 +573,75 @@ public sealed class MainWindow : Window, IDisposable
             }
         }
 
+        // Hand Tracking (Native ONNX, decoupled ~30 FPS worker)
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+        ImGui.TextUnformatted("Hand Tracking");
+
+        bool enableHands = _configuration.EnableHands;
+        if (ImGui.Checkbox("Enable Hand Tracking (Native ONNX)", ref enableHands))
+        {
+            _callbacks.SetHandTrackingEnabled(enableHands);
+        }
+
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("Runs MediaPipe Hand Landmarker on a separate ~30 FPS background thread without slowing down 60 FPS face tracking. Downloads ~8 MB Apache-2.0 ONNX models on first enable.");
+
+        ImGui.BeginDisabled(!_configuration.EnableHands);
+        int handThreads = Math.Clamp(_configuration.WebcamHandThreads, 1, 2);
+        ImGui.SetNextItemWidth(160f);
+        if (ImGui.SliderInt("Hand CPU Threads", ref handThreads, 1, 2))
+        {
+            _configuration.WebcamHandThreads = handThreads;
+            _callbacks.SaveConfiguration();
+        }
+
+        ImGui.EndDisabled();
+
+        if (_configuration.EnableHands && webcam is not null)
+        {
+            bool leftTracked = webcam.IsLeftHandTracked;
+            bool rightTracked = webcam.IsRightHandTracked;
+            string handLabel = (leftTracked, rightTracked) switch
+            {
+                (true, true) => "Hands: L+R",
+                (true, false) => "Hands: L",
+                (false, true) => "Hands: R",
+                _ => "No Hands",
+            };
+            double handFps = webcam.HandInferenceFps;
+            double handMs = webcam.HandInferenceMs;
+
+            UiHelpers.StatusPill(handLabel, (leftTracked || rightTracked) ? StatusColors.Connected : StatusColors.Muted);
+            ImGui.SameLine();
+            UiHelpers.StatusPill(
+                string.Create(CultureInfo.InvariantCulture, $"Hand: {handFps:0.0} FPS"),
+                handFps >= 20.0 ? StatusColors.Connected : (handFps > 0.5 ? StatusColors.Listening : StatusColors.Muted));
+            ImGui.SameLine();
+            UiHelpers.StatusPill(
+                string.Create(CultureInfo.InvariantCulture, $"Hand Infer: {handMs:0.0} ms"),
+                handMs > 0.0 && handMs <= 25.0 ? StatusColors.Connected : (handMs > 25.0 ? StatusColors.Warning : StatusColors.Muted));
+
+            ModelDownloadProgress handDl = webcam.HandModelDownloadProgress;
+            if (handDl.IsDownloading)
+            {
+                ImGui.Spacing();
+                string overlay = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Downloading {handDl.CurrentFileName} ({handDl.CompletedFiles}/{handDl.TotalFiles})");
+                ImGui.ProgressBar(handDl.Fraction, new Vector2(-1f, 0f), overlay);
+            }
+            else if (!string.IsNullOrWhiteSpace(handDl.ErrorMessage))
+            {
+                UiHelpers.ColoredText(StatusColors.Error, $"Hand Model Error: {handDl.ErrorMessage}");
+            }
+            else if (!string.IsNullOrWhiteSpace(webcam.HandLastError))
+            {
+                UiHelpers.ColoredText(StatusColors.Error, $"Hand Tracker Error: {webcam.HandLastError}");
+            }
+        }
+
         // Optional mirrored camera preview (OFF by default)
         ImGui.Spacing();
         bool showPreview = _showCameraPreview;
@@ -629,7 +699,7 @@ public sealed class MainWindow : Window, IDisposable
         }
     }
 
-    private void DrawExternalUdpControls(TrackingConnectionStatus status)
+    private void DrawExternalUdpControls(TrackingConnectionStatus status, TrackingPipelineResult? pipelineResult)
     {
         bool isIFacial = _configuration.ActiveSource == TrackingSourceKind.IFacialMocap;
         int port = isIFacial ? _configuration.IFacialMocapPort : _configuration.VmcOscPort;
@@ -653,6 +723,40 @@ public sealed class MainWindow : Window, IDisposable
         UiHelpers.StatusPill(
             string.Create(CultureInfo.InvariantCulture, $"{status.State} ({status.FramesPerSecond:0.0} FPS)"),
             UiHelpers.GetConnectionColor(status.State));
+
+        if (!isIFacial)
+        {
+            ImGui.Spacing();
+            bool enableHands = _configuration.EnableHands;
+            if (ImGui.Checkbox("Enable VMC Hand & Arm Tracking", ref enableHands))
+            {
+                _callbacks.SetHandTrackingEnabled(enableHands);
+            }
+
+            if (_configuration.EnableHands)
+            {
+                HandPoseOutput? handPose = pipelineResult?.HandPose;
+                bool leftActive = handPose is not null
+                    && (handPose.LeftHand.Weight > 0.01f
+                        || handPose.LeftArm.ArmWeight > 0.01f
+                        || handPose.LeftArm.WristWeight > 0.01f);
+                bool rightActive = handPose is not null
+                    && (handPose.RightHand.Weight > 0.01f
+                        || handPose.RightArm.ArmWeight > 0.01f
+                        || handPose.RightArm.WristWeight > 0.01f);
+                string vmcLabel = (leftActive, rightActive) switch
+                {
+                    (true, true) => "VMC Hands: L+R",
+                    (true, false) => "VMC Hands: L",
+                    (false, true) => "VMC Hands: R",
+                    _ => "VMC Hands: No Hands",
+                };
+                ImGui.SameLine();
+                UiHelpers.StatusPill(
+                    vmcLabel,
+                    (leftActive || rightActive) ? StatusColors.Connected : StatusColors.Muted);
+            }
+        }
 
         ImGui.Spacing();
         ImGui.TextUnformatted("Local PC IPv4 Addresses");
@@ -984,6 +1088,57 @@ public sealed class MainWindow : Window, IDisposable
         }
 
         ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+        ImGui.TextUnformatted("Hand Tracking");
+
+        bool enableHands = _configuration.EnableHands;
+        if (ImGui.Checkbox("Enable Hand Tracking##tuning", ref enableHands))
+        {
+            macro = macro with { EnableHands = enableHands };
+            _configuration.MacroSettings = macro;
+            _callbacks.SetHandTrackingEnabled(enableHands);
+        }
+
+        ImGui.BeginDisabled(!_configuration.EnableHands);
+
+        float handsGain = _configuration.HandsGain;
+        if (ImGui.SliderFloat("Hands Gain", ref handsGain, 0.0f, 1.5f, "%.2fx"))
+        {
+            _configuration.HandsGain = handsGain;
+            changed = true;
+        }
+
+        bool enableArmFollow = _configuration.EnableArmFollow;
+        if (ImGui.Checkbox("Arm Follow (2-Bone IK)", ref enableArmFollow))
+        {
+            _configuration.EnableArmFollow = enableArmFollow;
+            changed = true;
+        }
+
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("Animates clavicles, upper arms, and forearms to follow tracked hand positions. Uncheck to keep custom GPose/Brio arm poses while still animating wrists & fingers.");
+
+        bool enableWristRotation = _configuration.EnableWristRotation;
+        if (ImGui.Checkbox("Wrist Rotation", ref enableWristRotation))
+        {
+            _configuration.EnableWristRotation = enableWristRotation;
+            changed = true;
+        }
+
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("Rotates wrists to match tracked hand orientation (clamped within ±75° of the forearm when Arm Follow is OFF).");
+
+        float handSmoothing = _configuration.HandSmoothing;
+        if (ImGui.SliderFloat("Hand Smoothing", ref handSmoothing, 0.0f, 1.0f, "%.2f"))
+        {
+            _configuration.HandSmoothing = handSmoothing;
+            changed = true;
+        }
+
+        ImGui.EndDisabled();
+
+        ImGui.Spacing();
         if (ImGui.Button("Reset Tuning Defaults", Vector2.Zero))
         {
             _configuration.ExpressionStrength = 1.0f;
@@ -1004,7 +1159,11 @@ public sealed class MainWindow : Window, IDisposable
             _configuration.InvertPitch = false;
             _configuration.InvertYaw = false;
             _configuration.InvertRoll = false;
-            macro = MacroSettings.Default;
+            _configuration.HandsGain = 1.0f;
+            _configuration.HandSmoothing = 0.5f;
+            _configuration.EnableWristRotation = true;
+            _configuration.EnableArmFollow = true;
+            macro = MacroSettings.Default with { EnableHands = _configuration.EnableHands };
             changed = true;
         }
 

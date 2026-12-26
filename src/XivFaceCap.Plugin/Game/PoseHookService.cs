@@ -44,7 +44,8 @@ public sealed unsafe class PoseHookService : IDisposable
         [],
         Quaternion.Identity,
         Quaternion.Identity,
-        Quaternion.Identity);
+        Quaternion.Identity,
+        HandPoseOutput.Empty);
 
     private readonly IGameInteropProvider _gameInteropProvider;
     private readonly IPluginLog _log;
@@ -139,7 +140,8 @@ public sealed unsafe class PoseHookService : IDisposable
         Quaternion leftEyeRotation,
         Quaternion rightEyeRotation,
         bool suspendForBootstrap,
-        nint streamRigCharacterBaseAddress = 0)
+        nint streamRigCharacterBaseAddress = 0,
+        HandPoseOutput? handPose = null)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {
@@ -180,6 +182,7 @@ public sealed unsafe class PoseHookService : IDisposable
         Quaternion modelHead = Quaternion.Identity;
         Quaternion modelLeftEye = Quaternion.Identity;
         Quaternion modelRightEye = Quaternion.Identity;
+        HandPoseOutput safeHandPose = HandPoseOutput.Empty;
 
         if (JawOnlyTestMode)
         {
@@ -214,10 +217,14 @@ public sealed unsafe class PoseHookService : IDisposable
             modelHead = SanitizeQuaternion(headRotation);
             modelLeftEye = SanitizeQuaternion(leftEyeRotation);
             modelRightEye = SanitizeQuaternion(rightEyeRotation);
+            if (handPose is not null)
+            {
+                safeHandPose = SanitizeHandPose(handPose);
+            }
         }
 
         BoneDelta[] localDeltas = _scratchDeltas.Count == 0 ? [] : _scratchDeltas.ToArray();
-        Volatile.Write(ref _activeSnapshot, new ActivePoseSnapshot(localDeltas, modelHead, modelLeftEye, modelRightEye));
+        Volatile.Write(ref _activeSnapshot, new ActivePoseSnapshot(localDeltas, modelHead, modelLeftEye, modelRightEye, safeHandPose));
     }
 
     public void SetPoseLocked(bool locked)
@@ -459,8 +466,9 @@ public sealed unsafe class PoseHookService : IDisposable
         bool hasHead = IsNonIdentity(snapshot.HeadRotationModelSpace);
         bool hasLeftEye = IsNonIdentity(snapshot.LeftEyeRotationModelSpace);
         bool hasRightEye = IsNonIdentity(snapshot.RightEyeRotationModelSpace);
+        bool hasHands = snapshot.HandPose.HasAnyActive;
 
-        if (snapshot.LocalDeltas.Length == 0 && !hasHead && !hasLeftEye && !hasRightEye)
+        if (snapshot.LocalDeltas.Length == 0 && !hasHead && !hasLeftEye && !hasRightEye && !hasHands)
         {
             Volatile.Write(ref _lastAppliedBoneCount, 0);
             return;
@@ -475,8 +483,11 @@ public sealed unsafe class PoseHookService : IDisposable
 
         int totalApplied = 0;
         bool headAppliedOnRoot = false;
+        bool armsAppliedOnRoot = false;
         int headBoneIndexInRoot = -1;
         int neckBoneIndexInRoot = -1;
+        int leftArmRootInRoot = -1;
+        int rightArmRootInRoot = -1;
         SkeletonCacheEntry? rootCache = null;
         hkArray<hkQsTransformf>* rootModelPose = null;
 
@@ -526,7 +537,33 @@ public sealed unsafe class PoseHookService : IDisposable
                     Quaternion.Identity);
             }
 
-            if (headAppliedOnRoot)
+            if (hasHands && rootCache is not null)
+            {
+                totalApplied += ApplyHandAndArmPose(
+                    rootPose,
+                    rootCache,
+                    snapshot.HandPose,
+                    out bool leftArmApplied,
+                    out bool rightArmApplied);
+
+                if (leftArmApplied)
+                {
+                    armsAppliedOnRoot = true;
+                    leftArmRootInRoot = rootCache.HandArmRig.LeftArm.ClavicleIdx >= 0
+                        ? rootCache.HandArmRig.LeftArm.ClavicleIdx
+                        : rootCache.HandArmRig.LeftArm.UpperArmIdx;
+                }
+
+                if (rightArmApplied)
+                {
+                    armsAppliedOnRoot = true;
+                    rightArmRootInRoot = rootCache.HandArmRig.RightArm.ClavicleIdx >= 0
+                        ? rootCache.HandArmRig.RightArm.ClavicleIdx
+                        : rootCache.HandArmRig.RightArm.UpperArmIdx;
+                }
+            }
+
+            if (headAppliedOnRoot || armsAppliedOnRoot)
             {
                 rootModelPose = rootPose->ModelInSync != 0
                     ? &rootPose->ModelPose
@@ -553,7 +590,7 @@ public sealed unsafe class PoseHookService : IDisposable
             SkeletonCacheEntry? childCache = GetOrBuildSkeletonCache(pose->Skeleton);
             Quaternion eyeParentOffset = Quaternion.Identity;
 
-            if (headAppliedOnRoot && rootCache is not null && rootModelPose != null && childCache is not null)
+            if ((headAppliedOnRoot || armsAppliedOnRoot) && rootCache is not null && rootModelPose != null && childCache is not null)
             {
                 bool reparented = TryReparentChildPartialToRoot(
                     partial,
@@ -563,6 +600,8 @@ public sealed unsafe class PoseHookService : IDisposable
                     rootModelPose,
                     headBoneIndexInRoot,
                     neckBoneIndexInRoot,
+                    leftArmRootInRoot,
+                    rightArmRootInRoot,
                     out eyeParentOffset);
 
                 if (reparented)
@@ -715,6 +754,404 @@ public sealed unsafe class PoseHookService : IDisposable
         return true;
     }
 
+    private static int ApplyHandAndArmPose(
+        hkaPose* pose,
+        SkeletonCacheEntry cache,
+        HandPoseOutput handPose,
+        out bool leftArmApplied,
+        out bool rightArmApplied)
+    {
+        leftArmApplied = false;
+        rightArmApplied = false;
+        if (pose == null || hkaPose.Addresses.AccessBoneModelSpace.Value == nint.Zero)
+        {
+            return 0;
+        }
+
+        HandArmRigCache rig = cache.HandArmRig;
+        Quaternion stanceRotation = ReadStanceRotation(pose, cache);
+        Vector3 chestHeadAnchor = ReadChestHeadAnchor(pose, cache, stanceRotation);
+
+        int applied = 0;
+        applied += ApplySideArmAndHand(
+            pose,
+            cache,
+            rig.LeftArm,
+            rig.LeftHand,
+            handPose.LeftArm,
+            handPose.LeftHand,
+            stanceRotation,
+            chestHeadAnchor,
+            out leftArmApplied);
+
+        applied += ApplySideArmAndHand(
+            pose,
+            cache,
+            rig.RightArm,
+            rig.RightHand,
+            handPose.RightArm,
+            handPose.RightHand,
+            stanceRotation,
+            chestHeadAnchor,
+            out rightArmApplied);
+
+        if (applied > 0)
+        {
+            pose->SyncModelSpace();
+        }
+
+        return applied;
+    }
+
+    private static Quaternion ReadStanceRotation(hkaPose* pose, SkeletonCacheEntry cache)
+    {
+        int refIdx = cache.HandArmRig.SpineCIdx >= 0 ? cache.HandArmRig.SpineCIdx : cache.HandArmRig.HaraIdx;
+        if ((uint)refIdx >= (uint)cache.RestModelRotations.Length)
+        {
+            return Quaternion.Identity;
+        }
+
+        hkQsTransformf* t = pose->AccessBoneModelSpace(refIdx, hkaPose.PropagateOrNot.DontPropagate);
+        if (t == null)
+        {
+            return Quaternion.Identity;
+        }
+
+        Quaternion qCurr = SanitizeQuaternion(t->Rotation.X, t->Rotation.Y, t->Rotation.Z, t->Rotation.W);
+        return SanitizeQuaternion(qCurr * Quaternion.Conjugate(cache.RestModelRotations[refIdx]));
+    }
+
+    private static Vector3 ReadChestHeadAnchor(hkaPose* pose, SkeletonCacheEntry cache, Quaternion stanceRotation)
+    {
+        HandArmRigCache rig = cache.HandArmRig;
+        if (rig.SpineCIdx >= 0
+            && rig.HeadIdx >= 0
+            && (uint)rig.SpineCIdx < (uint)cache.RestModelPositions.Length
+            && (uint)rig.HeadIdx < (uint)cache.RestModelPositions.Length)
+        {
+            hkQsTransformf* chest = pose->AccessBoneModelSpace(rig.SpineCIdx, hkaPose.PropagateOrNot.DontPropagate);
+            if (chest != null && IsFinite(chest->Translation.X, chest->Translation.Y, chest->Translation.Z))
+            {
+                var chestPos = new Vector3(chest->Translation.X, chest->Translation.Y, chest->Translation.Z);
+                Vector3 restOffset = cache.RestModelPositions[rig.HeadIdx] - cache.RestModelPositions[rig.SpineCIdx];
+                return chestPos + Vector3.Transform(restOffset, stanceRotation);
+            }
+        }
+
+        if (rig.HeadIdx >= 0 && (uint)rig.HeadIdx < (uint)cache.RestModelPositions.Length)
+        {
+            return cache.RestModelPositions[rig.HeadIdx];
+        }
+
+        return Vector3.Zero;
+    }
+
+    private static int ApplySideArmAndHand(
+        hkaPose* pose,
+        SkeletonCacheEntry cache,
+        ArmRigCache armRig,
+        HandRigCache handRig,
+        ArmIkTarget armTarget,
+        HandPoseTarget handTarget,
+        Quaternion stanceRotation,
+        Vector3 chestHeadAnchor,
+        out bool armApplied)
+    {
+        armApplied = false;
+        int applied = 0;
+
+        if (armTarget.ArmWeight > 1e-4f && armRig.UpperArmIdx >= 0 && armRig.ForearmIdx >= 0)
+        {
+            float armW = Math.Clamp(armTarget.ArmWeight, 0f, 1f);
+            float wristW = Math.Clamp(armTarget.WristWeight, 0f, 1f);
+
+            Quaternion clavDelta;
+            Quaternion upperCanon;
+            Quaternion foreCanon;
+            Quaternion wristCanon;
+
+            if (armTarget.UseDirectArmRotations)
+            {
+                clavDelta = armTarget.ClavicleDelta;
+                upperCanon = armTarget.UpperArmModelRotation;
+                foreCanon = armTarget.ForearmModelRotation;
+                wristCanon = armTarget.WristModelRotation;
+            }
+            else
+            {
+                hkQsTransformf* shoulderTransform = pose->AccessBoneModelSpace(armRig.UpperArmIdx, hkaPose.PropagateOrNot.DontPropagate);
+                if (shoulderTransform == null || !IsFinite(shoulderTransform->Translation.X, shoulderTransform->Translation.Y, shoulderTransform->Translation.Z))
+                {
+                    goto ApplyFingersOnly;
+                }
+
+                var shoulderPos = new Vector3(
+                    shoulderTransform->Translation.X,
+                    shoulderTransform->Translation.Y,
+                    shoulderTransform->Translation.Z);
+
+                HandRigSolver.SolveTwoBoneArmIk(
+                    shoulderPos,
+                    chestHeadAnchor,
+                    armRig.UpperArmLength,
+                    armRig.ForearmLength,
+                    stanceRotation,
+                    armTarget.WristOffsetFromHeadMeters,
+                    armTarget.WristModelRotation,
+                    handRig.IsLeft,
+                    armGain: 1.0f,
+                    out clavDelta,
+                    out upperCanon,
+                    out foreCanon,
+                    out wristCanon);
+            }
+
+            if (armRig.ClavicleIdx >= 0)
+            {
+                Quaternion scaledClav = SanitizeQuaternion(Quaternion.Slerp(Quaternion.Identity, clavDelta, armW));
+                if (ApplyHeadAlignedModelRotation(pose, cache.RestModelRotations[armRig.ClavicleIdx], armRig.ClavicleIdx, scaledClav))
+                {
+                    applied++;
+                    armApplied = true;
+                }
+            }
+
+            Quaternion qDesiredUpper = SanitizeQuaternion(
+                stanceRotation * upperCanon * Quaternion.Conjugate(armRig.UpperCanonToRest) * cache.RestModelRotations[armRig.UpperArmIdx]);
+            if (ApplyModelRotationTarget(pose, armRig.UpperArmIdx, qDesiredUpper, armW))
+            {
+                applied++;
+                armApplied = true;
+            }
+
+            Quaternion qDesiredFore = SanitizeQuaternion(
+                stanceRotation * foreCanon * Quaternion.Conjugate(armRig.ForearmCanonToRest) * cache.RestModelRotations[armRig.ForearmIdx]);
+            if (ApplyModelRotationTarget(pose, armRig.ForearmIdx, qDesiredFore, armW))
+            {
+                applied++;
+                armApplied = true;
+            }
+
+            if (wristW > 1e-4f && armRig.HandIdx >= 0)
+            {
+                Quaternion qDesiredWrist = SanitizeQuaternion(
+                    stanceRotation * wristCanon * Quaternion.Conjugate(armRig.HandCanonToRest) * cache.RestModelRotations[armRig.HandIdx]);
+                if (ApplyModelRotationTarget(pose, armRig.HandIdx, qDesiredWrist, wristW))
+                {
+                    applied++;
+                }
+            }
+        }
+        else if (armTarget.WristWeight > 1e-4f && armRig.HandIdx >= 0)
+        {
+            // Arm Follow OFF: preserve GPose/Brio arm pose and clamp wrist relative to live forearm (±75°).
+            float wristW = Math.Clamp(armTarget.WristWeight, 0f, 1f);
+            Quaternion qDesiredWrist = SanitizeQuaternion(
+                stanceRotation * armTarget.WristModelRotation * Quaternion.Conjugate(armRig.HandCanonToRest) * cache.RestModelRotations[armRig.HandIdx]);
+
+            if (armRig.ForearmIdx >= 0)
+            {
+                hkQsTransformf* forearmTransform = pose->AccessBoneModelSpace(armRig.ForearmIdx, hkaPose.PropagateOrNot.DontPropagate);
+                if (forearmTransform != null)
+                {
+                    Quaternion qCurrForearm = SanitizeQuaternion(
+                        forearmTransform->Rotation.X,
+                        forearmTransform->Rotation.Y,
+                        forearmTransform->Rotation.Z,
+                        forearmTransform->Rotation.W);
+                    Quaternion qRefWrist = SanitizeQuaternion(
+                        qCurrForearm
+                        * Quaternion.Conjugate(cache.RestModelRotations[armRig.ForearmIdx])
+                        * cache.RestModelRotations[armRig.HandIdx]);
+                    qDesiredWrist = HandRigSolver.ClampRelativeAngle(qRefWrist, qDesiredWrist, HandRigSolver.WristMaxDeviationRad);
+                }
+            }
+
+            if (ApplyModelRotationTarget(pose, armRig.HandIdx, qDesiredWrist, wristW))
+            {
+                applied++;
+            }
+        }
+
+    ApplyFingersOnly:
+        if (handTarget.Weight > 1e-4f)
+        {
+            applied += ApplyHandRotations(pose, cache, handRig, handTarget);
+        }
+
+        return applied;
+    }
+
+    private static int ApplyHandRotations(
+        hkaPose* pose,
+        SkeletonCacheEntry cache,
+        HandRigCache rig,
+        HandPoseTarget target)
+    {
+        if (pose == null
+            || hkaPose.Addresses.AccessBoneModelSpace.Value == nint.Zero
+            || target.Weight <= 1e-4f
+            || rig.HandIdx < 0)
+        {
+            return 0;
+        }
+
+        hkQsTransformf* handTransform = pose->AccessBoneModelSpace(rig.HandIdx, hkaPose.PropagateOrNot.DontPropagate);
+        if (handTransform == null)
+        {
+            return 0;
+        }
+
+        float w = Math.Clamp(target.Weight, 0f, 1f);
+        Quaternion qCurrTe = SanitizeQuaternion(
+            handTransform->Rotation.X,
+            handTransform->Rotation.Y,
+            handTransform->Rotation.Z,
+            handTransform->Rotation.W);
+
+        int applied = 0;
+        applied += ApplyFinger(pose, cache, qCurrTe, rig.IsLeft, rig.Index, target.Index, w);
+        applied += ApplyFinger(pose, cache, qCurrTe, rig.IsLeft, rig.Middle, target.Middle, w);
+        applied += ApplyFinger(pose, cache, qCurrTe, rig.IsLeft, rig.Ring, target.Ring, w);
+        applied += ApplyFinger(pose, cache, qCurrTe, rig.IsLeft, rig.Pinky, target.Pinky, w);
+        applied += ApplyThumb(pose, cache, rig, qCurrTe, target, w);
+        return applied;
+    }
+
+    private static int ApplyFinger(
+        hkaPose* pose,
+        SkeletonCacheEntry cache,
+        Quaternion qCurrTe,
+        bool isLeft,
+        FingerRigCache rig,
+        FingerCurlTarget target,
+        float weight)
+    {
+        int applied = 0;
+        if (rig.BoneAIdx < 0)
+        {
+            return 0;
+        }
+
+        float splayYaw = isLeft ? -target.McpSplayRad : target.McpSplayRad;
+        Quaternion qSplay = Quaternion.CreateFromAxisAngle(Vector3.UnitY, splayYaw);
+        Quaternion qCurlA = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -target.McpCurlRad);
+        Quaternion qDesiredA = SanitizeQuaternion(qCurrTe * cache.RefLocalRotations[rig.BoneAIdx] * qSplay * qCurlA);
+        if (!TryApplyAndReadModelRotation(pose, rig.BoneAIdx, qDesiredA, weight, out Quaternion qCurrA))
+        {
+            return 0;
+        }
+
+        applied++;
+        if (rig.BoneBIdx >= 0)
+        {
+            float curlB = rig.BoneCIdx >= 0
+                ? target.PipCurlRad
+                : target.PipCurlRad + (0.45f * target.DipCurlRad);
+            Quaternion qCurlB = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -curlB);
+            Quaternion qDesiredB = SanitizeQuaternion(qCurrA * cache.RefLocalRotations[rig.BoneBIdx] * qCurlB);
+            if (TryApplyAndReadModelRotation(pose, rig.BoneBIdx, qDesiredB, weight, out Quaternion qCurrB))
+            {
+                applied++;
+                if (rig.BoneCIdx >= 0)
+                {
+                    Quaternion qCurlC = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -target.DipCurlRad);
+                    Quaternion qDesiredC = SanitizeQuaternion(qCurrB * cache.RefLocalRotations[rig.BoneCIdx] * qCurlC);
+                    if (ApplyModelRotationTarget(pose, rig.BoneCIdx, qDesiredC, weight))
+                    {
+                        applied++;
+                    }
+                }
+            }
+        }
+
+        return applied;
+    }
+
+    private static int ApplyThumb(
+        hkaPose* pose,
+        SkeletonCacheEntry cache,
+        HandRigCache rig,
+        Quaternion qCurrTe,
+        HandPoseTarget target,
+        float weight)
+    {
+        if (rig.ThumbAIdx < 0)
+        {
+            return 0;
+        }
+
+        int applied = 0;
+        Quaternion qTeDelta = SanitizeQuaternion(qCurrTe * Quaternion.Conjugate(cache.RestModelRotations[rig.HandIdx]));
+        Vector3 localDir = target.ThumbDirInPalm;
+        Vector3 targetModelRest =
+            (localDir.X * rig.RestPalmOut)
+            + (localDir.Y * rig.RestPalmBack)
+            + (localDir.Z * rig.RestPalmThumb);
+        Vector3 dTarget = Vector3.Transform(targetModelRest, qTeDelta);
+        Vector3 dRestNow = Vector3.Transform(rig.RestThumbDir, qTeDelta);
+        Quaternion qSwing = HandRigSolver.FromToRotation(dRestNow, dTarget);
+        Quaternion qDesiredA = SanitizeQuaternion(qSwing * qTeDelta * cache.RestModelRotations[rig.ThumbAIdx]);
+
+        if (!TryApplyAndReadModelRotation(pose, rig.ThumbAIdx, qDesiredA, weight, out Quaternion qCurrA))
+        {
+            return 0;
+        }
+
+        applied++;
+        if (rig.ThumbBIdx >= 0)
+        {
+            Quaternion qCurlB = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -target.ThumbDistalCurlRad);
+            Quaternion qDesiredB = SanitizeQuaternion(qCurrA * cache.RefLocalRotations[rig.ThumbBIdx] * qCurlB);
+            if (ApplyModelRotationTarget(pose, rig.ThumbBIdx, qDesiredB, weight))
+            {
+                applied++;
+            }
+        }
+
+        return applied;
+    }
+
+    private static bool ApplyModelRotationTarget(hkaPose* pose, int boneIndex, Quaternion desiredModel, float weight)
+    {
+        return TryApplyAndReadModelRotation(pose, boneIndex, desiredModel, weight, out _);
+    }
+
+    private static bool TryApplyAndReadModelRotation(
+        hkaPose* pose,
+        int boneIndex,
+        Quaternion desiredModel,
+        float weight,
+        out Quaternion appliedRotation)
+    {
+        appliedRotation = Quaternion.Identity;
+        hkQsTransformf* modelTransform = pose->AccessBoneModelSpace(boneIndex, hkaPose.PropagateOrNot.Propagate);
+        if (modelTransform == null)
+        {
+            return false;
+        }
+
+        Quaternion qCurr = SanitizeQuaternion(
+            modelTransform->Rotation.X,
+            modelTransform->Rotation.Y,
+            modelTransform->Rotation.Z,
+            modelTransform->Rotation.W);
+
+        Quaternion target = Quaternion.Dot(qCurr, desiredModel) < 0f
+            ? new Quaternion(-desiredModel.X, -desiredModel.Y, -desiredModel.Z, -desiredModel.W)
+            : desiredModel;
+        Quaternion qNew = weight >= 0.9999f
+            ? SanitizeQuaternion(target)
+            : SanitizeQuaternion(Quaternion.Slerp(qCurr, target, weight));
+
+        modelTransform->Rotation.X = qNew.X;
+        modelTransform->Rotation.Y = qNew.Y;
+        modelTransform->Rotation.Z = qNew.Z;
+        modelTransform->Rotation.W = qNew.W;
+        appliedRotation = qNew;
+        return true;
+    }
+
     private static bool TryReparentChildPartialToRoot(
         PartialSkeleton* partial,
         hkaPose* pose,
@@ -723,12 +1160,21 @@ public sealed unsafe class PoseHookService : IDisposable
         hkArray<hkQsTransformf>* rootModelPose,
         int headBoneIndexInRoot,
         int neckBoneIndexInRoot,
+        int leftArmRootInRoot,
+        int rightArmRootInRoot,
         out Quaternion eyeParentOffset)
     {
         eyeParentOffset = Quaternion.Identity;
         if (hkaPose.Addresses.AccessBoneModelSpace.Value == nint.Zero)
         {
             return false;
+        }
+
+        bool IsAffectedParent(int parentIdx)
+        {
+            return IsBoneInHeadHierarchy(rootCache, parentIdx, headBoneIndexInRoot, neckBoneIndexInRoot)
+                || IsBoneInSubtree(rootCache, parentIdx, leftArmRootInRoot)
+                || IsBoneInSubtree(rootCache, parentIdx, rightArmRootInRoot);
         }
 
         if (childCache.RootIndices.Length == 1)
@@ -741,20 +1187,24 @@ public sealed unsafe class PoseHookService : IDisposable
                 return false;
             }
 
-            if (!IsBoneInHeadHierarchy(rootCache, connectedParent, headBoneIndexInRoot, neckBoneIndexInRoot))
+            if (!IsAffectedParent(connectedParent))
             {
                 return false;
             }
 
             if (ReparentBoneModelSpace(pose, connectedBone, &rootModelPose->Data[connectedParent]))
             {
-                Quaternion parentRest = (uint)connectedParent < (uint)rootCache.RestModelRotations.Length
-                    ? rootCache.RestModelRotations[connectedParent]
-                    : Quaternion.Identity;
-                Quaternion childRootRest = (uint)connectedBone < (uint)childCache.RestModelRotations.Length
-                    ? childCache.RestModelRotations[connectedBone]
-                    : Quaternion.Identity;
-                eyeParentOffset = SanitizeQuaternion(parentRest * Quaternion.Conjugate(childRootRest));
+                if (IsBoneInHeadHierarchy(rootCache, connectedParent, headBoneIndexInRoot, neckBoneIndexInRoot))
+                {
+                    Quaternion parentRest = (uint)connectedParent < (uint)rootCache.RestModelRotations.Length
+                        ? rootCache.RestModelRotations[connectedParent]
+                        : Quaternion.Identity;
+                    Quaternion childRootRest = (uint)connectedBone < (uint)childCache.RestModelRotations.Length
+                        ? childCache.RestModelRotations[connectedBone]
+                        : Quaternion.Identity;
+                    eyeParentOffset = SanitizeQuaternion(parentRest * Quaternion.Conjugate(childRootRest));
+                }
+
                 return true;
             }
 
@@ -779,14 +1229,14 @@ public sealed unsafe class PoseHookService : IDisposable
                 continue;
             }
 
-            if (!IsBoneInHeadHierarchy(rootCache, parentIdx, headBoneIndexInRoot, neckBoneIndexInRoot))
+            if (!IsAffectedParent(parentIdx))
             {
                 continue;
             }
 
             if (ReparentBoneModelSpace(pose, rootIdx, &rootModelPose->Data[parentIdx]))
             {
-                if (!headOffsetSet)
+                if (!headOffsetSet && IsBoneInHeadHierarchy(rootCache, parentIdx, headBoneIndexInRoot, neckBoneIndexInRoot))
                 {
                     Quaternion parentRest = (uint)parentIdx < (uint)rootCache.RestModelRotations.Length
                         ? rootCache.RestModelRotations[parentIdx]
@@ -993,6 +1443,30 @@ public sealed unsafe class PoseHookService : IDisposable
         return false;
     }
 
+    private static bool IsBoneInSubtree(SkeletonCacheEntry rootCache, int boneIndex, int ancestorIndex)
+    {
+        if (ancestorIndex < 0)
+        {
+            return false;
+        }
+
+        int cursor = boneIndex;
+        int hops = 0;
+        int count = rootCache.ParentIndices.Length;
+        while ((uint)cursor < (uint)count && hops < count)
+        {
+            if (cursor == ancestorIndex)
+            {
+                return true;
+            }
+
+            cursor = rootCache.ParentIndices[cursor];
+            hops++;
+        }
+
+        return false;
+    }
+
     private SkeletonCacheEntry? GetOrBuildSkeletonCache(hkaSkeleton* hkaSkel)
     {
         if (hkaSkel == null)
@@ -1049,6 +1523,7 @@ public sealed unsafe class PoseHookService : IDisposable
         }
 
         var refLocalRotations = new Quaternion[boneCount];
+        var refLocalTranslations = new Vector3[boneCount];
         bool hasRefPose = hkaSkel->ReferencePose.Data != null && hkaSkel->ReferencePose.Length == boneCount;
         for (int i = 0; i < boneCount; i++)
         {
@@ -1056,19 +1531,26 @@ public sealed unsafe class PoseHookService : IDisposable
             {
                 hkQsTransformf rest = hkaSkel->ReferencePose.Data[i];
                 refLocalRotations[i] = SanitizeQuaternion(rest.Rotation.X, rest.Rotation.Y, rest.Rotation.Z, rest.Rotation.W);
+                refLocalTranslations[i] = IsFinite(rest.Translation.X, rest.Translation.Y, rest.Translation.Z)
+                    ? new Vector3(rest.Translation.X, rest.Translation.Y, rest.Translation.Z)
+                    : Vector3.Zero;
             }
             else
             {
                 refLocalRotations[i] = Quaternion.Identity;
+                refLocalTranslations[i] = Vector3.Zero;
             }
         }
 
         var restModelRotations = new Quaternion[boneCount];
+        var restModelPositions = new Vector3[boneCount];
         var state = new byte[boneCount]; // 0 = unvisited, 1 = visiting, 2 = done
         for (int i = 0; i < boneCount; i++)
         {
-            ComputeRestModelRotation(i, parentIndices, refLocalRotations, restModelRotations, state);
+            ComputeRestModelTransform(i, parentIndices, refLocalRotations, refLocalTranslations, restModelRotations, restModelPositions, state);
         }
+
+        HandArmRigCache handArmRig = BuildHandArmRigCache(indexByName, restModelPositions);
 
         var entry = new SkeletonCacheEntry(
             boneCount,
@@ -1076,7 +1558,10 @@ public sealed unsafe class PoseHookService : IDisposable
             indexByName,
             parentIndices,
             rootList.ToArray(),
-            restModelRotations);
+            refLocalRotations,
+            restModelRotations,
+            restModelPositions,
+            handArmRig);
 
         lock (_cacheLock)
         {
@@ -1095,34 +1580,193 @@ public sealed unsafe class PoseHookService : IDisposable
         }
     }
 
-    private static Quaternion ComputeRestModelRotation(
+    private static (Quaternion Rotation, Vector3 Position) ComputeRestModelTransform(
         int index,
         short[] parentIndices,
         Quaternion[] refLocalRotations,
+        Vector3[] refLocalTranslations,
         Quaternion[] restModelRotations,
+        Vector3[] restModelPositions,
         byte[] state)
     {
         if (state[index] == 2)
         {
-            return restModelRotations[index];
+            return (restModelRotations[index], restModelPositions[index]);
         }
 
         if (state[index] == 1)
         {
-            return refLocalRotations[index];
+            return (refLocalRotations[index], refLocalTranslations[index]);
         }
 
         state[index] = 1;
         short parent = parentIndices[index];
-        Quaternion rot = parent >= 0 && parent < parentIndices.Length
-            ? SanitizeQuaternion(
-                ComputeRestModelRotation(parent, parentIndices, refLocalRotations, restModelRotations, state)
-                * refLocalRotations[index])
-            : refLocalRotations[index];
+        Quaternion rot;
+        Vector3 pos;
+        if (parent >= 0 && parent < parentIndices.Length)
+        {
+            (Quaternion parentRot, Vector3 parentPos) = ComputeRestModelTransform(
+                parent, parentIndices, refLocalRotations, refLocalTranslations, restModelRotations, restModelPositions, state);
+            rot = SanitizeQuaternion(parentRot * refLocalRotations[index]);
+            pos = parentPos + Vector3.Transform(refLocalTranslations[index], parentRot);
+        }
+        else
+        {
+            rot = refLocalRotations[index];
+            pos = refLocalTranslations[index];
+        }
 
         restModelRotations[index] = rot;
+        restModelPositions[index] = pos;
         state[index] = 2;
-        return rot;
+        return (rot, pos);
+    }
+
+    private static HandArmRigCache BuildHandArmRigCache(Dictionary<string, int> indexByName, Vector3[] restModelPositions)
+    {
+        int Find(string name) => indexByName.TryGetValue(name, out int idx) ? idx : -1;
+
+        HandRigCache leftHand = BuildHandRig(isLeft: true, indexByName, restModelPositions);
+        HandRigCache rightHand = BuildHandRig(isLeft: false, indexByName, restModelPositions);
+
+        return new HandArmRigCache(
+            HaraIdx: Find(DawntrailHandBones.RootWaist),
+            SpineCIdx: Find(DawntrailHandBones.SpineC),
+            HeadIdx: Find(DawntrailHandBones.Head),
+            LeftArm: BuildArmRig(isLeft: true, indexByName, restModelPositions, leftHand),
+            RightArm: BuildArmRig(isLeft: false, indexByName, restModelPositions, rightHand),
+            LeftHand: leftHand,
+            RightHand: rightHand);
+    }
+
+    private static ArmRigCache BuildArmRig(
+        bool isLeft,
+        Dictionary<string, int> indexByName,
+        Vector3[] restPos,
+        HandRigCache handRig)
+    {
+        int Find(string name) => indexByName.TryGetValue(name, out int idx) ? idx : -1;
+        int clavIdx = Find(isLeft ? DawntrailHandBones.LeftClavicle : DawntrailHandBones.RightClavicle);
+        int upperIdx = Find(isLeft ? DawntrailHandBones.LeftUpperArm : DawntrailHandBones.RightUpperArm);
+        int foreIdx = Find(isLeft ? DawntrailHandBones.LeftForearm : DawntrailHandBones.RightForearm);
+        int handIdx = Find(isLeft ? DawntrailHandBones.LeftHand : DawntrailHandBones.RightHand);
+
+        Vector3 refUp = handRig.HasPalmBasis ? handRig.RestPalmBack : Vector3.UnitY;
+
+        float upperLen = 0.28f;
+        Quaternion upperCanon = Quaternion.Identity;
+        if (upperIdx >= 0 && foreIdx >= 0)
+        {
+            Vector3 dir = restPos[foreIdx] - restPos[upperIdx];
+            float len = dir.Length();
+            if (float.IsFinite(len) && len > 0.02f)
+            {
+                upperLen = len;
+                upperCanon = HandRigSolver.BuildLimbBasis(dir, refUp, isLeft);
+            }
+        }
+
+        float foreLen = 0.26f;
+        Quaternion foreCanon = Quaternion.Identity;
+        if (foreIdx >= 0 && handIdx >= 0)
+        {
+            Vector3 dir = restPos[handIdx] - restPos[foreIdx];
+            float len = dir.Length();
+            if (float.IsFinite(len) && len > 0.02f)
+            {
+                foreLen = len;
+                foreCanon = HandRigSolver.BuildLimbBasis(dir, refUp, isLeft);
+            }
+        }
+
+        Quaternion handCanon = handRig.HasPalmBasis
+            ? HandRigSolver.BuildLimbBasis(handRig.RestPalmOut, handRig.RestPalmBack, isLeft)
+            : foreCanon;
+
+        return new ArmRigCache(clavIdx, upperIdx, foreIdx, handIdx, upperLen, foreLen, upperCanon, foreCanon, handCanon);
+    }
+
+    private static HandRigCache BuildHandRig(bool isLeft, Dictionary<string, int> indexByName, Vector3[] restPos)
+    {
+        int Find(string name) => indexByName.TryGetValue(name, out int idx) ? idx : -1;
+
+        int handIdx = Find(isLeft ? DawntrailHandBones.LeftHand : DawntrailHandBones.RightHand);
+        int thumbA = Find(isLeft ? DawntrailHandBones.LeftThumbA : DawntrailHandBones.RightThumbA);
+        int thumbB = Find(isLeft ? DawntrailHandBones.LeftThumbB : DawntrailHandBones.RightThumbB);
+
+        FingerRigCache index = new(
+            Find(isLeft ? DawntrailHandBones.LeftIndexA : DawntrailHandBones.RightIndexA),
+            Find(isLeft ? DawntrailHandBones.LeftIndexB : DawntrailHandBones.RightIndexB),
+            Find(isLeft ? DawntrailHandBones.LeftIndexC : DawntrailHandBones.RightIndexC));
+        FingerRigCache middle = new(
+            Find(isLeft ? DawntrailHandBones.LeftMiddleA : DawntrailHandBones.RightMiddleA),
+            Find(isLeft ? DawntrailHandBones.LeftMiddleB : DawntrailHandBones.RightMiddleB),
+            Find(isLeft ? DawntrailHandBones.LeftMiddleC : DawntrailHandBones.RightMiddleC));
+        FingerRigCache ring = new(
+            Find(isLeft ? DawntrailHandBones.LeftRingA : DawntrailHandBones.RightRingA),
+            Find(isLeft ? DawntrailHandBones.LeftRingB : DawntrailHandBones.RightRingB),
+            Find(isLeft ? DawntrailHandBones.LeftRingC : DawntrailHandBones.RightRingC));
+        FingerRigCache pinky = new(
+            Find(isLeft ? DawntrailHandBones.LeftPinkyA : DawntrailHandBones.RightPinkyA),
+            Find(isLeft ? DawntrailHandBones.LeftPinkyB : DawntrailHandBones.RightPinkyB),
+            Find(isLeft ? DawntrailHandBones.LeftPinkyC : DawntrailHandBones.RightPinkyC));
+
+        Vector3 restOut = isLeft ? Vector3.UnitX : -Vector3.UnitX;
+        Vector3 restBack = Vector3.UnitY;
+        Vector3 restThumbBasis = Vector3.UnitZ;
+        bool hasPalmBasis = false;
+
+        if (handIdx >= 0 && index.BoneAIdx >= 0 && middle.BoneAIdx >= 0 && pinky.BoneAIdx >= 0)
+        {
+            Vector3 pHand = restPos[handIdx];
+            Vector3 pIdx = restPos[index.BoneAIdx];
+            Vector3 pMid = restPos[middle.BoneAIdx];
+            Vector3 pPnk = restPos[pinky.BoneAIdx];
+            Vector3 outVec = ((pIdx + pMid + pPnk) / 3f) - pHand;
+            Vector3 radVec = pIdx - pPnk;
+            if (outVec.LengthSquared() > 1e-6f && radVec.LengthSquared() > 1e-6f)
+            {
+                Vector3 uOut = Vector3.Normalize(outVec);
+                Vector3 rawBack = isLeft ? Vector3.Cross(radVec, uOut) : Vector3.Cross(uOut, radVec);
+                if (rawBack.LengthSquared() > 1e-6f)
+                {
+                    Vector3 uBack = Vector3.Normalize(rawBack);
+                    Vector3 rawThumb = isLeft ? Vector3.Cross(uOut, uBack) : Vector3.Cross(uBack, uOut);
+                    if (rawThumb.LengthSquared() > 1e-6f)
+                    {
+                        restOut = uOut;
+                        restBack = uBack;
+                        restThumbBasis = Vector3.Normalize(rawThumb);
+                        hasPalmBasis = true;
+                    }
+                }
+            }
+        }
+
+        Vector3 restThumbDir = Vector3.Normalize((0.72f * restOut) + (-0.48f * restBack) + (0.50f * restThumbBasis));
+        if (thumbA >= 0 && thumbB >= 0)
+        {
+            Vector3 tv = restPos[thumbB] - restPos[thumbA];
+            if (tv.LengthSquared() > 1e-6f)
+            {
+                restThumbDir = Vector3.Normalize(tv);
+            }
+        }
+
+        return new HandRigCache(
+            isLeft,
+            handIdx,
+            thumbA,
+            thumbB,
+            index,
+            middle,
+            ring,
+            pinky,
+            hasPalmBasis,
+            restOut,
+            restBack,
+            restThumbBasis,
+            restThumbDir);
     }
 
     private void LogHookExceptionOnce(Exception ex, string hookName)
@@ -1219,6 +1863,81 @@ public sealed unsafe class PoseHookService : IDisposable
         return float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z) && float.IsFinite(w);
     }
 
+    private static HandPoseOutput SanitizeHandPose(HandPoseOutput raw)
+    {
+        ArmIkTarget leftArm = SanitizeArmTarget(raw.LeftArm);
+        ArmIkTarget rightArm = SanitizeArmTarget(raw.RightArm);
+        HandPoseTarget leftHand = SanitizeHandTarget(raw.LeftHand);
+        HandPoseTarget rightHand = SanitizeHandTarget(raw.RightHand);
+
+        bool hasAny = raw.HasAnyActive && (
+            leftArm.ArmWeight > 1e-4f
+            || leftArm.WristWeight > 1e-4f
+            || rightArm.ArmWeight > 1e-4f
+            || rightArm.WristWeight > 1e-4f
+            || leftHand.Weight > 1e-4f
+            || rightHand.Weight > 1e-4f);
+
+        return hasAny
+            ? new HandPoseOutput(true, leftArm, rightArm, leftHand, rightHand)
+            : HandPoseOutput.Empty;
+    }
+
+    private static ArmIkTarget SanitizeArmTarget(ArmIkTarget raw)
+    {
+        Vector3 offset = IsFinite(raw.WristOffsetFromHeadMeters.X, raw.WristOffsetFromHeadMeters.Y, raw.WristOffsetFromHeadMeters.Z)
+            ? raw.WristOffsetFromHeadMeters
+            : Vector3.Zero;
+
+        return new ArmIkTarget(
+            SanitizeUnit(raw.ArmWeight),
+            raw.UseDirectArmRotations,
+            offset,
+            SanitizeQuaternion(raw.ClavicleDelta),
+            SanitizeQuaternion(raw.UpperArmModelRotation),
+            SanitizeQuaternion(raw.ForearmModelRotation),
+            SanitizeUnit(raw.WristWeight),
+            SanitizeQuaternion(raw.WristModelRotation));
+    }
+
+    private static HandPoseTarget SanitizeHandTarget(HandPoseTarget raw)
+    {
+        float w = SanitizeUnit(raw.Weight);
+        Vector3 thumbDir = raw.ThumbDirInPalm;
+        if (!IsFinite(thumbDir.X, thumbDir.Y, thumbDir.Z) || thumbDir.LengthSquared() < MinQuaternionLengthSquared)
+        {
+            thumbDir = HandPoseTarget.Empty.ThumbDirInPalm;
+        }
+        else
+        {
+            thumbDir = Vector3.Normalize(thumbDir);
+        }
+
+        float distal = float.IsFinite(raw.ThumbDistalCurlRad) ? raw.ThumbDistalCurlRad : 0f;
+        return new HandPoseTarget(
+            w,
+            thumbDir,
+            distal,
+            SanitizeFinger(raw.Index),
+            SanitizeFinger(raw.Middle),
+            SanitizeFinger(raw.Ring),
+            SanitizeFinger(raw.Pinky));
+    }
+
+    private static FingerCurlTarget SanitizeFinger(FingerCurlTarget raw)
+    {
+        return new FingerCurlTarget(
+            float.IsFinite(raw.McpCurlRad) ? raw.McpCurlRad : 0f,
+            float.IsFinite(raw.McpSplayRad) ? raw.McpSplayRad : 0f,
+            float.IsFinite(raw.PipCurlRad) ? raw.PipCurlRad : 0f,
+            float.IsFinite(raw.DipCurlRad) ? raw.DipCurlRad : 0f);
+    }
+
+    private static float SanitizeUnit(float value)
+    {
+        return float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
+    }
+
     private enum TargetMatchKind
     {
         None = 0,
@@ -1228,17 +1947,58 @@ public sealed unsafe class PoseHookService : IDisposable
 
     private readonly record struct SkeletonCacheKey(nint SkeletonAddress, int BoneCount);
 
+    private readonly record struct ArmRigCache(
+        int ClavicleIdx,
+        int UpperArmIdx,
+        int ForearmIdx,
+        int HandIdx,
+        float UpperArmLength,
+        float ForearmLength,
+        Quaternion UpperCanonToRest,
+        Quaternion ForearmCanonToRest,
+        Quaternion HandCanonToRest);
+
+    private readonly record struct FingerRigCache(int BoneAIdx, int BoneBIdx, int BoneCIdx);
+
+    private readonly record struct HandRigCache(
+        bool IsLeft,
+        int HandIdx,
+        int ThumbAIdx,
+        int ThumbBIdx,
+        FingerRigCache Index,
+        FingerRigCache Middle,
+        FingerRigCache Ring,
+        FingerRigCache Pinky,
+        bool HasPalmBasis,
+        Vector3 RestPalmOut,
+        Vector3 RestPalmBack,
+        Vector3 RestPalmThumb,
+        Vector3 RestThumbDir);
+
+    private sealed record HandArmRigCache(
+        int HaraIdx,
+        int SpineCIdx,
+        int HeadIdx,
+        ArmRigCache LeftArm,
+        ArmRigCache RightArm,
+        HandRigCache LeftHand,
+        HandRigCache RightHand);
+
     private sealed record SkeletonCacheEntry(
         int BoneCount,
         string[] BoneNames,
         Dictionary<string, int> BoneIndexByName,
         short[] ParentIndices,
         short[] RootIndices,
-        Quaternion[] RestModelRotations);
+        Quaternion[] RefLocalRotations,
+        Quaternion[] RestModelRotations,
+        Vector3[] RestModelPositions,
+        HandArmRigCache HandArmRig);
 
     private sealed record ActivePoseSnapshot(
         BoneDelta[] LocalDeltas,
         Quaternion HeadRotationModelSpace,
         Quaternion LeftEyeRotationModelSpace,
-        Quaternion RightEyeRotationModelSpace);
+        Quaternion RightEyeRotationModelSpace,
+        HandPoseOutput HandPose);
 }

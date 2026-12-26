@@ -22,6 +22,13 @@ public sealed record ResolvedModelPaths(
     string FaceBlendshapesPath);
 
 /// <summary>
+/// Resolved local paths to the two verified MediaPipe Hand Landmarker ONNX models.
+/// </summary>
+public sealed record ResolvedHandModelPaths(
+    string HandDetectorPath,
+    string HandLandmarksPath);
+
+/// <summary>
 /// Thread-safe progress snapshot for ONNX model downloads and verification.
 /// </summary>
 public readonly record struct ModelDownloadProgress(
@@ -41,7 +48,7 @@ public readonly record struct ModelDownloadProgress(
 
 /// <summary>
 /// Downloads, caches (<c>&lt;ConfigDir&gt;/models/</c>), and SHA-256 verifies the 3 Apache-2.0
-/// MediaPipe Face Landmarker ONNX models asynchronously.
+/// MediaPipe Face Landmarker ONNX models and optional 2 Hand Landmarker ONNX models asynchronously.
 /// </summary>
 public sealed class ModelAssetManager : IDisposable
 {
@@ -51,6 +58,12 @@ public sealed class ModelAssetManager : IDisposable
     public const string FaceDetectorFileName = "face_detector.onnx";
     public const string FaceLandmarksFileName = "face_landmarks.onnx";
     public const string FaceBlendshapesFileName = "face_blendshapes.onnx";
+
+    public const string HandReleaseBaseUrl = "https://github.com/r3av/XivFaceCap/releases/download/models-v2-hands";
+    public const string HandManifestFileName = "hand-models-manifest.json";
+    public const string HandManifestUrl = HandReleaseBaseUrl + "/" + HandManifestFileName;
+    public const string HandDetectorFileName = "hand_detector.onnx";
+    public const string HandLandmarksFileName = "hand_landmarks.onnx";
 
     /// <summary>
     /// Default pinned model descriptors from the verified <c>models-v2</c> release manifest.
@@ -78,9 +91,12 @@ public sealed class ModelAssetManager : IDisposable
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private readonly SemaphoreSlim _downloadLock = new(1, 1);
+    private readonly SemaphoreSlim _handDownloadLock = new(1, 1);
     private readonly object _progressLock = new();
+    private readonly object _handProgressLock = new();
 
     private ModelDownloadProgress _progress;
+    private ModelDownloadProgress _handProgress;
     private bool _disposed;
 
     public ModelAssetManager(string configDirectory, HttpClient? httpClient = null)
@@ -102,7 +118,7 @@ public sealed class ModelAssetManager : IDisposable
             {
                 Timeout = TimeSpan.FromMinutes(3),
             };
-            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("XivFaceCap/2.0");
+            _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("XivFaceCap/2.1");
             _ownsHttpClient = true;
         }
 
@@ -113,6 +129,16 @@ public sealed class ModelAssetManager : IDisposable
             CurrentFileName: string.Empty,
             BytesDownloaded: 0,
             TotalBytes: DefaultModels.Sum(m => m.ExpectedBytes),
+            StatusMessage: "Idle",
+            ErrorMessage: null);
+
+        _handProgress = new ModelDownloadProgress(
+            IsDownloading: false,
+            CompletedFiles: 0,
+            TotalFiles: 2,
+            CurrentFileName: string.Empty,
+            BytesDownloaded: 0,
+            TotalBytes: 0,
             StatusMessage: "Idle",
             ErrorMessage: null);
     }
@@ -126,6 +152,17 @@ public sealed class ModelAssetManager : IDisposable
             lock (_progressLock)
             {
                 return _progress;
+            }
+        }
+    }
+
+    public ModelDownloadProgress HandProgress
+    {
+        get
+        {
+            lock (_handProgressLock)
+            {
+                return _handProgress;
             }
         }
     }
@@ -297,6 +334,164 @@ public sealed class ModelAssetManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// Fast non-blocking check whether both hand ONNX model files exist locally with non-zero size.
+    /// </summary>
+    public bool AreHandModelsPresentLocally()
+    {
+        return FileExistsNonEmpty(Path.Combine(_modelsDirectory, HandDetectorFileName))
+            && FileExistsNonEmpty(Path.Combine(_modelsDirectory, HandLandmarksFileName));
+    }
+
+    /// <summary>
+    /// Returns the local paths if both hand ONNX models are present on disk.
+    /// </summary>
+    public bool TryGetLocalHandPaths(out ResolvedHandModelPaths? paths)
+    {
+        if (!AreHandModelsPresentLocally())
+        {
+            paths = null;
+            return false;
+        }
+
+        paths = BuildResolvedHandPaths();
+        return true;
+    }
+
+    /// <summary>
+    /// Ensures both hand ONNX models are downloaded into <c>&lt;ConfigDir&gt;/models/</c> from the
+    /// <c>models-v2-hands</c> release and strictly verified against non-empty byte size and SHA-256 checksums.
+    /// </summary>
+    public async Task<ResolvedHandModelPaths> EnsureHandModelsReadyAsync(
+        IProgress<ModelDownloadProgress>? onProgress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        await _handDownloadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Directory.CreateDirectory(_modelsDirectory);
+
+            var manifestPath = Path.Combine(_modelsDirectory, HandManifestFileName);
+            IReadOnlyList<ModelAssetDescriptor>? descriptors = File.Exists(manifestPath)
+                ? TryParseHandManifestFile(manifestPath)
+                : null;
+
+            // Fast path: verify cached files against validated manifest hashes before touching the network.
+            if (descriptors is not null
+                && await VerifyAllCachedAsync(descriptors, cancellationToken).ConfigureAwait(false))
+            {
+                var cachedTotalBytes = descriptors.Sum(m => m.ExpectedBytes);
+                UpdateHandProgress(
+                    new ModelDownloadProgress(
+                        IsDownloading: false,
+                        CompletedFiles: descriptors.Count,
+                        TotalFiles: descriptors.Count,
+                        CurrentFileName: string.Empty,
+                        BytesDownloaded: cachedTotalBytes,
+                        TotalBytes: cachedTotalBytes,
+                        StatusMessage: "Hand models ready.",
+                        ErrorMessage: null),
+                    onProgress);
+                return BuildResolvedHandPaths();
+            }
+
+            // Fetch remote hand manifest (required when not cached or invalid) so exact SHA-256 hashes are enforced.
+            var remoteManifest = await TryFetchRemoteHandManifestAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+            if (remoteManifest is not null)
+            {
+                descriptors = remoteManifest;
+            }
+
+            if (descriptors is null)
+            {
+                throw new InvalidDataException(
+                    $"Could not retrieve a valid SHA-256 hand model manifest from {HandManifestUrl}.");
+            }
+
+            var grandTotalBytes = descriptors.Sum(m => m.ExpectedBytes);
+            long cumulativeBytes = 0;
+
+            for (var i = 0; i < descriptors.Count; i++)
+            {
+                var model = descriptors[i];
+                var targetPath = Path.Combine(_modelsDirectory, model.FileName);
+
+                if (await VerifyFileHashAsync(targetPath, model.ExpectedBytes, model.ExpectedSha256, cancellationToken).ConfigureAwait(false))
+                {
+                    cumulativeBytes += model.ExpectedBytes;
+                    UpdateHandProgress(
+                        new ModelDownloadProgress(
+                            IsDownloading: true,
+                            CompletedFiles: i + 1,
+                            TotalFiles: descriptors.Count,
+                            CurrentFileName: model.FileName,
+                            BytesDownloaded: cumulativeBytes,
+                            TotalBytes: grandTotalBytes,
+                            StatusMessage: $"Verified {model.FileName}",
+                            ErrorMessage: null),
+                        onProgress);
+                    continue;
+                }
+
+                await DownloadAndVerifyModelAsync(
+                    model,
+                    targetPath,
+                    i,
+                    descriptors.Count,
+                    cumulativeBytes,
+                    grandTotalBytes,
+                    p => UpdateHandProgress(p, onProgress),
+                    cancellationToken).ConfigureAwait(false);
+
+                cumulativeBytes += model.ExpectedBytes;
+            }
+
+            UpdateHandProgress(
+                new ModelDownloadProgress(
+                    IsDownloading: false,
+                    CompletedFiles: descriptors.Count,
+                    TotalFiles: descriptors.Count,
+                    CurrentFileName: string.Empty,
+                    BytesDownloaded: grandTotalBytes,
+                    TotalBytes: grandTotalBytes,
+                    StatusMessage: "Hand ONNX models verified and ready.",
+                    ErrorMessage: null),
+                onProgress);
+
+            return BuildResolvedHandPaths();
+        }
+        catch (OperationCanceledException)
+        {
+            UpdateHandProgress(
+                HandProgress with
+                {
+                    IsDownloading = false,
+                    StatusMessage = "Hand model download canceled.",
+                    ErrorMessage = null,
+                },
+                onProgress);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            UpdateHandProgress(
+                HandProgress with
+                {
+                    IsDownloading = false,
+                    StatusMessage = "Hand model download failed.",
+                    ErrorMessage = ex.Message,
+                },
+                onProgress);
+            throw;
+        }
+        finally
+        {
+            _handDownloadLock.Release();
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -306,6 +501,7 @@ public sealed class ModelAssetManager : IDisposable
 
         _disposed = true;
         _downloadLock.Dispose();
+        _handDownloadLock.Dispose();
         if (_ownsHttpClient)
         {
             _httpClient.Dispose();
@@ -320,7 +516,19 @@ public sealed class ModelAssetManager : IDisposable
             Path.Combine(_modelsDirectory, FaceBlendshapesFileName));
     }
 
-    private async Task DownloadAndVerifyModelAsync(
+    private ResolvedHandModelPaths BuildResolvedHandPaths()
+    {
+        return new ResolvedHandModelPaths(
+            Path.Combine(_modelsDirectory, HandDetectorFileName),
+            Path.Combine(_modelsDirectory, HandLandmarksFileName));
+    }
+
+    private static bool FileExistsNonEmpty(string path)
+    {
+        return File.Exists(path) && new FileInfo(path).Length > 0;
+    }
+
+    private Task DownloadAndVerifyModelAsync(
         ModelAssetDescriptor model,
         string targetPath,
         int fileIndex,
@@ -330,7 +538,28 @@ public sealed class ModelAssetManager : IDisposable
         IProgress<ModelDownloadProgress>? onProgress,
         CancellationToken cancellationToken)
     {
-        UpdateProgress(
+        return DownloadAndVerifyModelAsync(
+            model,
+            targetPath,
+            fileIndex,
+            totalFiles,
+            bytesBeforeFile,
+            grandTotalBytes,
+            p => UpdateProgress(p, onProgress),
+            cancellationToken);
+    }
+
+    private async Task DownloadAndVerifyModelAsync(
+        ModelAssetDescriptor model,
+        string targetPath,
+        int fileIndex,
+        int totalFiles,
+        long bytesBeforeFile,
+        long grandTotalBytes,
+        Action<ModelDownloadProgress> reportProgress,
+        CancellationToken cancellationToken)
+    {
+        reportProgress(
             new ModelDownloadProgress(
                 IsDownloading: true,
                 CompletedFiles: fileIndex,
@@ -339,8 +568,7 @@ public sealed class ModelAssetManager : IDisposable
                 BytesDownloaded: bytesBeforeFile,
                 TotalBytes: grandTotalBytes,
                 StatusMessage: $"Downloading {model.FileName}...",
-                ErrorMessage: null),
-            onProgress);
+                ErrorMessage: null));
 
         var tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
         try
@@ -374,7 +602,7 @@ public sealed class ModelAssetManager : IDisposable
                     hasher.AppendData(buffer, 0, read);
                     fileBytesRead += read;
 
-                    UpdateProgress(
+                    reportProgress(
                         new ModelDownloadProgress(
                             IsDownloading: true,
                             CompletedFiles: fileIndex,
@@ -383,8 +611,7 @@ public sealed class ModelAssetManager : IDisposable
                             BytesDownloaded: bytesBeforeFile + fileBytesRead,
                             TotalBytes: effectiveGrandTotal,
                             StatusMessage: $"Downloading {model.FileName} ({fileBytesRead / 1024} KB)...",
-                            ErrorMessage: null),
-                        onProgress);
+                            ErrorMessage: null));
                 }
             }
 
@@ -562,11 +789,127 @@ public sealed class ModelAssetManager : IDisposable
         }
     }
 
+    private async Task<IReadOnlyList<ModelAssetDescriptor>?> TryFetchRemoteHandManifestAsync(
+        string manifestCachePath,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var response = await _httpClient.GetAsync(HandManifestUrl, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var parsed = TryParseHandManifestJson(json);
+            if (parsed is not null)
+            {
+                await File.WriteAllTextAsync(manifestCachePath, json, cancellationToken).ConfigureAwait(false);
+            }
+
+            return parsed;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<ModelAssetDescriptor>? TryParseHandManifestFile(string path)
+    {
+        try
+        {
+            return TryParseHandManifestJson(File.ReadAllText(path));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<ModelAssetDescriptor>? TryParseHandManifestJson(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("models", out var modelsElem) || modelsElem.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            var map = new Dictionary<string, ModelAssetDescriptor>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in modelsElem.EnumerateArray())
+            {
+                var filename = item.TryGetProperty("filename", out var fn) ? fn.GetString() : null;
+                var sha256 = item.TryGetProperty("sha256", out var sh) ? sh.GetString() : null;
+                var bytes = item.TryGetProperty("bytes", out var by) && by.TryGetInt64(out var b) ? b : 0L;
+                var url = item.TryGetProperty("downloadUrl", out var dl) ? dl.GetString() : null;
+
+                // Strictly reject entries without positive byte length or valid 64-hex SHA-256.
+                if (string.IsNullOrWhiteSpace(filename) || bytes <= 0 || !IsValidSha256Hex(sha256))
+                {
+                    continue;
+                }
+
+                map[filename] = new ModelAssetDescriptor(
+                    filename,
+                    string.IsNullOrWhiteSpace(url) ? $"{HandReleaseBaseUrl}/{filename}" : url,
+                    bytes,
+                    sha256!);
+            }
+
+            if (map.TryGetValue(HandDetectorFileName, out var detector)
+                && map.TryGetValue(HandLandmarksFileName, out var landmarks))
+            {
+                return [detector, landmarks];
+            }
+
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsValidSha256Hex(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Length != 64)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            var isHex = (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'f')
+                || (c >= 'A' && c <= 'F');
+            if (!isHex)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private void UpdateProgress(ModelDownloadProgress progress, IProgress<ModelDownloadProgress>? onProgress)
     {
         lock (_progressLock)
         {
             _progress = progress;
+        }
+
+        onProgress?.Report(progress);
+    }
+
+    private void UpdateHandProgress(ModelDownloadProgress progress, IProgress<ModelDownloadProgress>? onProgress)
+    {
+        lock (_handProgressLock)
+        {
+            _handProgress = progress;
         }
 
         onProgress?.Report(progress);

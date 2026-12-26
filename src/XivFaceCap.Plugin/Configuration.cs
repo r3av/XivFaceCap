@@ -24,7 +24,7 @@ public sealed class HotkeyBinding
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public const int CurrentVersion = 7;
+    public const int CurrentVersion = 8;
 
     public int Version { get; set; } = CurrentVersion;
 
@@ -42,6 +42,19 @@ public sealed class Configuration : IPluginConfiguration
     public bool WebcamDisableLowLightCompensation { get; set; } = true;
 
     public int WebcamIntraOpThreads { get; set; } = 3;
+
+    public int WebcamHandThreads { get; set; } = 2;
+
+    // Hand tracking settings (native MediaPipe Hand Landmarker ONNX or VMC OSC).
+    public bool EnableHands { get; set; }
+
+    public bool EnableWristRotation { get; set; } = true;
+
+    public bool EnableArmFollow { get; set; } = true;
+
+    public float HandsGain { get; set; } = 1.0f;
+
+    public float HandSmoothing { get; set; } = 0.5f;
 
     // Optional external tracker UDP ports.
     public int IFacialMocapPort { get; set; } = 49983;
@@ -140,6 +153,16 @@ public sealed class Configuration : IPluginConfiguration
                 WebcamIntraOpThreads = 3;
             }
 
+            if (Version < 8)
+            {
+                EnableHands = false;
+                EnableWristRotation = true;
+                EnableArmFollow = true;
+                HandsGain = 1.0f;
+                HandSmoothing = 0.5f;
+                WebcamHandThreads = 2;
+            }
+
             Version = CurrentVersion;
             dirty = true;
         }
@@ -165,6 +188,24 @@ public sealed class Configuration : IPluginConfiguration
         if (WebcamIntraOpThreads is < 1 or > 8)
         {
             WebcamIntraOpThreads = Math.Clamp(WebcamIntraOpThreads, 1, 8);
+            dirty = true;
+        }
+
+        if (WebcamHandThreads is < 1 or > 2)
+        {
+            WebcamHandThreads = Math.Clamp(WebcamHandThreads, 1, 2);
+            dirty = true;
+        }
+
+        if (!float.IsFinite(HandsGain) || HandsGain is < 0.0f or > 1.5f)
+        {
+            HandsGain = float.IsFinite(HandsGain) ? Math.Clamp(HandsGain, 0.0f, 1.5f) : 1.0f;
+            dirty = true;
+        }
+
+        if (!float.IsFinite(HandSmoothing) || HandSmoothing is < 0.0f or > 1.0f)
+        {
+            HandSmoothing = float.IsFinite(HandSmoothing) ? Math.Clamp(HandSmoothing, 0.0f, 1.0f) : 0.5f;
             dirty = true;
         }
 

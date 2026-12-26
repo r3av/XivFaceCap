@@ -51,6 +51,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private readonly NeutralCalibrator _calibrator = new();
     private readonly FaceSignalFilter _signalFilter = new();
     private readonly FaceRigSolver _faceRigSolver = new();
+    private readonly HandRigSolver _handRigSolver = new();
 
     private readonly float[] _fadeWeights = new float[BlendShapeNames.Count];
     private readonly float[] _calibratedWeights = new float[BlendShapeNames.Count];
@@ -108,6 +109,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
     public void ResetFilters()
     {
         _signalFilter.Reset();
+        _handRigSolver.Reset();
         ResetPacketCache();
         Array.Clear(_prevCalibratedWeights);
         Array.Clear(_prevFilteredWeights);
@@ -418,6 +420,12 @@ public sealed class TrackingPipeline : ITrackingPipeline
             ? _faceRigSolver.SolveFromBlendShapes(_filteredWeights, _settings, actorHeadScale)
             : Array.Empty<BoneDelta>();
 
+        HandPoseOutput handPose = _handRigSolver.Process(
+            latestFrame?.Hands,
+            _settings,
+            safeDelta,
+            isTrackingLost);
+
         return new TrackingPipelineResult(
             RawFrame: rawFrame,
             ConditionedFrame: conditionedFrame,
@@ -435,7 +443,8 @@ public sealed class TrackingPipeline : ITrackingPipeline
             SmoothingOut: smoothingOut,
             HeadFollowIn: headFollowIn,
             HeadFollowOut: headFollowOut,
-            HeadYawDegrees: headYawDegrees);
+            HeadYawDegrees: headYawDegrees,
+            HandPose: handPose);
     }
 
     public static (float PitchDegrees, float YawDegrees, float RollDegrees) ExtractPitchYawRollDegrees(Quaternion q)

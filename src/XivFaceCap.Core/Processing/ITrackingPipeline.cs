@@ -23,7 +23,8 @@ public sealed record TrackingPipelineResult(
     float SmoothingOut,
     float HeadFollowIn,
     float HeadFollowOut,
-    float HeadYawDegrees);
+    float HeadYawDegrees,
+    HandPoseOutput? HandPose = null);
 
 /// <summary>
 /// Processes raw tracking frames into conditioned weights and local pose deltas.

@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Numerics;
 using XivFaceCap.Core.Model;
+using XivFaceCap.Core.Processing;
 
 namespace XivFaceCap.Core.Providers;
 
@@ -28,6 +29,10 @@ public sealed class VmcOscProvider : IFaceTrackingSource
     private Quaternion _headRotation = Quaternion.Identity;
     private Quaternion _leftEyeRotation = Quaternion.Identity;
     private Quaternion _rightEyeRotation = Quaternion.Identity;
+    private VmcHandSideData? _stagedLeftHand;
+    private VmcHandSideData? _stagedRightHand;
+    private long _lastLeftHandUtcTicks;
+    private long _lastRightHandUtcTicks;
 
     private UdpClient? _udpClient;
     private CancellationTokenSource? _cts;
@@ -182,13 +187,15 @@ public sealed class VmcOscProvider : IFaceTrackingSource
                     case BlendApplyAddress:
                         if (message.Arguments.Count == 0)
                         {
+                            HandTrackingSnapshot? hands = BuildHandSnapshotIfRecent(timestampUtcTicks);
                             var frame = FaceTrackingFrame.Create(
                                 _stagedWeights,
                                 _headRotation,
                                 _leftEyeRotation,
                                 _rightEyeRotation,
                                 timestampUtcTicks,
-                                TrackingSourceKind.VmcOsc);
+                                TrackingSourceKind.VmcOsc,
+                                hands);
                             Mailbox.Publish(frame);
                             publishedCount++;
                         }
@@ -196,7 +203,7 @@ public sealed class VmcOscProvider : IFaceTrackingSource
                         break;
 
                     case BonePositionAddress:
-                        ApplyBonePosition(message.Arguments);
+                        ApplyBonePosition(message.Arguments, timestampUtcTicks);
                         break;
                 }
             }
@@ -234,7 +241,7 @@ public sealed class VmcOscProvider : IFaceTrackingSource
         }
     }
 
-    private void ApplyBonePosition(IReadOnlyList<OscArgument> arguments)
+    private void ApplyBonePosition(IReadOnlyList<OscArgument> arguments, long timestampUtcTicks)
     {
         if (arguments.Count < 8)
         {
@@ -248,7 +255,9 @@ public sealed class VmcOscProvider : IFaceTrackingSource
         }
 
         string boneName = boneArg.StringValue;
-        if (boneName is not ("Head" or "LeftEye" or "RightEye"))
+        bool isHeadOrEye = boneName is ("Head" or "LeftEye" or "RightEye");
+        bool isHandOrArm = !isHeadOrEye && IsSupportedHandOrArmBone(boneName);
+        if (!isHeadOrEye && !isHandOrArm)
         {
             return;
         }
@@ -278,20 +287,102 @@ public sealed class VmcOscProvider : IFaceTrackingSource
         }
 
         Quaternion normalized = Quaternion.Normalize(rotation);
-        switch (boneName)
+        if (isHeadOrEye)
         {
-            case "Head":
-                _headRotation = normalized;
-                break;
+            switch (boneName)
+            {
+                case "Head":
+                    _headRotation = normalized;
+                    break;
 
-            case "LeftEye":
-                _leftEyeRotation = normalized;
-                break;
+                case "LeftEye":
+                    _leftEyeRotation = normalized;
+                    break;
 
-            case "RightEye":
-                _rightEyeRotation = normalized;
-                break;
+                case "RightEye":
+                    _rightEyeRotation = normalized;
+                    break;
+            }
+
+            return;
         }
+
+        Quaternion ffxivRot = HandRigSolver.UnityToFfxiv(normalized);
+        if (boneName.StartsWith("Left", StringComparison.Ordinal))
+        {
+            _stagedLeftHand = ApplySideBone(_stagedLeftHand ?? new VmcHandSideData(), boneName[4..], ffxivRot);
+            _lastLeftHandUtcTicks = timestampUtcTicks;
+        }
+        else if (boneName.StartsWith("Right", StringComparison.Ordinal))
+        {
+            _stagedRightHand = ApplySideBone(_stagedRightHand ?? new VmcHandSideData(), boneName[5..], ffxivRot);
+            _lastRightHandUtcTicks = timestampUtcTicks;
+        }
+    }
+
+    private HandTrackingSnapshot? BuildHandSnapshotIfRecent(long nowUtcTicks)
+    {
+        bool leftRecent = _stagedLeftHand is { HasAnyBone: true } && IsRecentPacket(_lastLeftHandUtcTicks, nowUtcTicks);
+        bool rightRecent = _stagedRightHand is { HasAnyBone: true } && IsRecentPacket(_lastRightHandUtcTicks, nowUtcTicks);
+        if (!leftRecent && !rightRecent)
+        {
+            return null;
+        }
+
+        long latestTicks = Math.Max(
+            leftRecent ? _lastLeftHandUtcTicks : 0L,
+            rightRecent ? _lastRightHandUtcTicks : 0L);
+
+        return new HandTrackingSnapshot(
+            LeftHand: null,
+            RightHand: null,
+            VmcLeftHand: leftRecent ? _stagedLeftHand : null,
+            VmcRightHand: rightRecent ? _stagedRightHand : null,
+            FaceAnchor: FaceAnchorMetadata.Invalid,
+            TimestampUtcTicks: latestTicks);
+    }
+
+    private static bool IsSupportedHandOrArmBone(string boneName)
+    {
+        return boneName is
+            "LeftUpperArm" or "LeftLowerArm" or "LeftHand"
+            or "LeftThumbProximal" or "LeftThumbIntermediate" or "LeftThumbDistal"
+            or "LeftIndexProximal" or "LeftIndexIntermediate" or "LeftIndexDistal"
+            or "LeftMiddleProximal" or "LeftMiddleIntermediate" or "LeftMiddleDistal"
+            or "LeftRingProximal" or "LeftRingIntermediate" or "LeftRingDistal"
+            or "LeftLittleProximal" or "LeftLittleIntermediate" or "LeftLittleDistal"
+            or "RightUpperArm" or "RightLowerArm" or "RightHand"
+            or "RightThumbProximal" or "RightThumbIntermediate" or "RightThumbDistal"
+            or "RightIndexProximal" or "RightIndexIntermediate" or "RightIndexDistal"
+            or "RightMiddleProximal" or "RightMiddleIntermediate" or "RightMiddleDistal"
+            or "RightRingProximal" or "RightRingIntermediate" or "RightRingDistal"
+            or "RightLittleProximal" or "RightLittleIntermediate" or "RightLittleDistal";
+    }
+
+    private static VmcHandSideData ApplySideBone(VmcHandSideData current, string suffix, Quaternion rotation)
+    {
+        return suffix switch
+        {
+            "UpperArm" => current with { UpperArm = rotation },
+            "LowerArm" => current with { LowerArm = rotation },
+            "Hand" => current with { Hand = rotation },
+            "ThumbProximal" => current with { ThumbProximal = rotation },
+            "ThumbIntermediate" => current with { ThumbIntermediate = rotation },
+            "ThumbDistal" => current with { ThumbDistal = rotation },
+            "IndexProximal" => current with { IndexProximal = rotation },
+            "IndexIntermediate" => current with { IndexIntermediate = rotation },
+            "IndexDistal" => current with { IndexDistal = rotation },
+            "MiddleProximal" => current with { MiddleProximal = rotation },
+            "MiddleIntermediate" => current with { MiddleIntermediate = rotation },
+            "MiddleDistal" => current with { MiddleDistal = rotation },
+            "RingProximal" => current with { RingProximal = rotation },
+            "RingIntermediate" => current with { RingIntermediate = rotation },
+            "RingDistal" => current with { RingDistal = rotation },
+            "LittleProximal" => current with { LittleProximal = rotation },
+            "LittleIntermediate" => current with { LittleIntermediate = rotation },
+            "LittleDistal" => current with { LittleDistal = rotation },
+            _ => current,
+        };
     }
 
     private async Task StopInternalAsync()
