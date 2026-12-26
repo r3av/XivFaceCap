@@ -4,9 +4,10 @@
 Downloads Google's official Apache-2.0 `holistic_landmarker.task` bundle (verifying its pinned
 SHA-256 checksum), extracts `pose_detector.tflite`, `pose_landmarks_detector.tflite`, and
 `hand_roi_refinement.tflite` (preserving our existing 256x256 FaceMesh V2 and models-v2-hands
-untouched), converts all three to ONNX via `tf2onnx` (opset 15, native NHWC layout), validates
-each ONNX graph and runs an ONNX Runtime CPU smoke test verifying expected output tensor sizes,
-and emits `holistic-models-manifest.json` with exact byte sizes, SHA-256 hashes, and tensor metadata.
+untouched), folds any TFLite sparse `DENSIFY` ops via TFLite's CPU reference interpreter,
+converts all three to ONNX via `tf2onnx` (opset 15, native NHWC layout), verifies ONNX graph
+integrity, checks TFLite-vs-ORT numerical parity, and emits `holistic-models-manifest.json`
+with exact byte sizes, SHA-256 hashes, parity errors, and tensor metadata.
 
 Requirements:
     pip install tf2onnx onnx onnxruntime tensorflow-cpu flatbuffers numpy pillow
@@ -23,14 +24,14 @@ import json
 import math
 import os
 import shutil
-import subprocess
-import sys
 import tempfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
 
 TASK_URL = (
     "https://storage.googleapis.com/mediapipe-models/holistic_landmarker/"
@@ -45,6 +46,7 @@ RELEASE_BASE_URL = (
     f"https://github.com/r3av/XivFaceCap/releases/download/{RELEASE_TAG}"
 )
 DEFAULT_OPSET = 15
+PARITY_MAX_ABS_TOL = 2e-2
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,8 @@ class ModelSpec:
     tflite_name: str
     onnx_name: str
     description: str
+    parity_low: float
+    parity_high: float
 
 
 MODEL_SPECS = [
@@ -59,16 +63,22 @@ MODEL_SPECS = [
         tflite_name="pose_detector.tflite",
         onnx_name="pose_detector.onnx",
         description="MediaPipe BlazePose detector 224x224 SSD (2254 anchors, NHWC float32 [-1, 1]).",
+        parity_low=-1.0,
+        parity_high=1.0,
     ),
     ModelSpec(
         tflite_name="pose_landmarks_detector.tflite",
         onnx_name="pose_landmarks.onnx",
         description="MediaPipe 39-point (33 body + 6 aux) pose landmarker + world landmarks + heatmap (256x256 NHWC float32 [0, 1]).",
+        parity_low=0.0,
+        parity_high=1.0,
     ),
     ModelSpec(
         tflite_name="hand_roi_refinement.tflite",
         onnx_name="hand_roi_refinement.onnx",
         description="MediaPipe Holistic hand ROI refinement/recrop model (256x256 NHWC float32 [0, 1]).",
+        parity_low=0.0,
+        parity_high=1.0,
     ),
 ]
 
@@ -102,23 +112,194 @@ def extract_tflites(task_path: Path, extract_dir: Path) -> None:
             zf.extract(spec.tflite_name, extract_dir)
 
 
+def _find_densify_ops(tflite_path: Path) -> list[tuple[int, int]]:
+    from tf2onnx import tflite_utils
+
+    tflite_graphs, opcodes_map, _, _ = tflite_utils.read_tflite_model(str(tflite_path))
+    main_graph = tflite_graphs[-1]
+    densify_ops: list[tuple[int, int]] = []
+    for i in range(main_graph.OperatorsLength()):
+        op = main_graph.Operators(i)
+        if opcodes_map.get(op.OpcodeIndex()) == "DENSIFY":
+            densify_ops.append((op.Inputs(0), op.Outputs(0)))
+    return densify_ops
+
+
+def _evaluate_densify_outputs(
+    tflite_path: Path, densify_ops: list[tuple[int, int]]
+) -> dict[int, Any]:
+    import numpy as np
+    import tensorflow as tf
+
+    resolver_type = getattr(
+        tf.lite.experimental.OpResolverType,
+        "BUILTIN_WITHOUT_DEFAULT_DELEGATES",
+        tf.lite.experimental.OpResolverType.BUILTIN_REF,
+    )
+    interpreter = tf.lite.Interpreter(
+        model_path=str(tflite_path),
+        experimental_op_resolver_type=resolver_type,
+        experimental_preserve_all_tensors=True,
+    )
+    interpreter.allocate_tensors()
+    for inp in interpreter.get_input_details():
+        interpreter.set_tensor(inp["index"], np.zeros(inp["shape"], dtype=inp["dtype"]))
+    interpreter.invoke()
+
+    dense_by_out_idx: dict[int, Any] = {}
+    for _, out_idx in densify_ops:
+        dense_by_out_idx[out_idx] = interpreter.get_tensor(out_idx).copy()
+
+    if not any(np.any(arr != 0) for arr in dense_by_out_idx.values()):
+        raise RuntimeError(
+            f"All {len(dense_by_out_idx)} DENSIFY outputs in {tflite_path.name} evaluated to zeros."
+        )
+    print(
+        f"Evaluated {len(dense_by_out_idx)} DENSIFY ops in {tflite_path.name} via TFLite CPU interpreter."
+    )
+    return dense_by_out_idx
+
+
 def convert_tflite_to_onnx(tflite_path: Path, onnx_path: Path, opset: int) -> None:
-    cmd = [
-        sys.executable,
-        "-m",
-        "tf2onnx.convert",
-        "--tflite",
-        str(tflite_path),
-        "--output",
-        str(onnx_path),
-        "--opset",
-        str(opset),
-    ]
-    env = os.environ.copy()
-    env["PYTHONHASHSEED"] = "0"
-    env.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+    import numpy as np
+    import onnx
+    from onnx import helper, numpy_helper
+    import tensorflow as tf
+    from tf2onnx import convert as tf2onnx_convert
+    from tf2onnx import tflite_utils
+
     print(f"Converting {tflite_path.name} -> {onnx_path.name} (opset {opset})")
-    subprocess.run(cmd, check=True, env=env)
+    densify_ops = _find_densify_ops(tflite_path)
+    if not densify_ops:
+        tf2onnx_convert.from_tflite(
+            str(tflite_path), opset=opset, output_path=str(onnx_path)
+        )
+        return
+
+    dense_by_out_idx = _evaluate_densify_outputs(tflite_path, densify_ops)
+    orig_parse_tflite_graph = tflite_utils.parse_tflite_graph
+    orig_make_ndarray = tflite_utils.tensor_util.MakeNdarray
+
+    def _safe_make_ndarray(tensor_proto: Any) -> Any:
+        try:
+            return orig_make_ndarray(tensor_proto)
+        except ValueError:
+            shape = [int(d.size) for d in tensor_proto.tensor_shape.dim]
+            dtype = tf.as_dtype(tensor_proto.dtype).as_numpy_dtype
+            return np.zeros(shape, dtype=dtype)
+
+    def _densifying_parse_tflite_graph(
+        tflite_g: Any,
+        opcodes_map: Any,
+        model: Any,
+        prefix: str = "",
+        tensor_shapes_from_interpreter: Any = None,
+    ) -> Any:
+        tflite_utils.tensor_util.MakeNdarray = _safe_make_ndarray
+        try:
+            (
+                onnx_nodes,
+                op_cnt,
+                attr_cnt,
+                output_shapes,
+                dtypes,
+                inputs,
+                outputs,
+                graph_name,
+            ) = orig_parse_tflite_graph(
+                tflite_g,
+                opcodes_map,
+                model,
+                prefix,
+                tensor_shapes_from_interpreter,
+            )
+        finally:
+            tflite_utils.tensor_util.MakeNdarray = orig_make_ndarray
+
+        if prefix:
+            return (
+                onnx_nodes,
+                op_cnt,
+                attr_cnt,
+                output_shapes,
+                dtypes,
+                inputs,
+                outputs,
+                graph_name,
+            )
+
+        dense_by_out_name: dict[str, Any] = {}
+        for out_idx, arr in dense_by_out_idx.items():
+            out_name = tflite_g.Tensors(out_idx).Name().decode()
+            dense_by_out_name[out_name] = arr
+
+        densify_input_names: set[str] = set()
+        rewritten_nodes = []
+        replaced = 0
+
+        for node in onnx_nodes:
+            if node.op_type == "TFL_DENSIFY":
+                out_name = node.output[0]
+                if out_name not in dense_by_out_name:
+                    raise RuntimeError(
+                        f"Missing precomputed dense buffer for TFL_DENSIFY output '{out_name}'."
+                    )
+                if node.input:
+                    densify_input_names.add(node.input[0])
+                dense_arr = dense_by_out_name[out_name]
+                expected_dtype = helper.tensor_dtype_to_np_dtype(dtypes[out_name])
+                if dense_arr.dtype != expected_dtype:
+                    dense_arr = dense_arr.astype(expected_dtype)
+                onnx_tensor = numpy_helper.from_array(dense_arr, name=out_name)
+                rewritten_nodes.append(
+                    helper.make_node(
+                        "Const", [], outputs=[out_name], name=out_name, value=onnx_tensor
+                    )
+                )
+                replaced += 1
+            else:
+                rewritten_nodes.append(node)
+
+        consumed_inputs: set[str] = set()
+        for node in rewritten_nodes:
+            for inp_name in node.input:
+                consumed_inputs.add(inp_name)
+
+        final_nodes = [
+            node
+            for node in rewritten_nodes
+            if not (
+                node.op_type == "Const"
+                and node.output
+                and node.output[0] in densify_input_names
+                and node.output[0] not in consumed_inputs
+            )
+        ]
+
+        if "TFL_DENSIFY" in op_cnt:
+            op_cnt["TFL_DENSIFY"] = 0
+        print(
+            f"Folded {replaced} TFL_DENSIFY node(s) into dense Const tensors for {tflite_path.name}."
+        )
+        return (
+            final_nodes,
+            op_cnt,
+            attr_cnt,
+            output_shapes,
+            dtypes,
+            inputs,
+            outputs,
+            graph_name,
+        )
+
+    tflite_utils.parse_tflite_graph = _densifying_parse_tflite_graph
+    try:
+        tf2onnx_convert.from_tflite(
+            str(tflite_path), opset=opset, output_path=str(onnx_path)
+        )
+    finally:
+        tflite_utils.parse_tflite_graph = orig_parse_tflite_graph
+        tflite_utils.tensor_util.MakeNdarray = orig_make_ndarray
 
 
 def inspect_onnx(onnx_path: Path) -> dict[str, Any]:
@@ -157,6 +338,72 @@ def inspect_onnx(onnx_path: Path) -> dict[str, Any]:
 
 def _element_count(shape: tuple[int, ...] | list[int]) -> int:
     return math.prod(int(d) for d in shape)
+
+
+def verify_tflite_onnx_parity(
+    tflite_path: Path, onnx_path: Path, low: float, high: float, threads: int
+) -> float:
+    import numpy as np
+    import onnxruntime as ort
+    import tensorflow as tf
+
+    interpreter = tf.lite.Interpreter(model_path=str(tflite_path))
+    interpreter.allocate_tensors()
+    tfl_inputs = interpreter.get_input_details()
+    tfl_outputs = interpreter.get_output_details()
+
+    rng = np.random.default_rng(42)
+    sample_shape = tuple(int(d) for d in tfl_inputs[0]["shape"])
+    sample_in = rng.uniform(low, high, size=sample_shape).astype(tfl_inputs[0]["dtype"])
+
+    interpreter.set_tensor(tfl_inputs[0]["index"], sample_in)
+    interpreter.invoke()
+    tfl_by_size: dict[int, Any] = {}
+    for out_detail in tfl_outputs:
+        arr = interpreter.get_tensor(out_detail["index"]).astype(np.float32)
+        size = _element_count(arr.shape)
+        if size in tfl_by_size:
+            raise RuntimeError(
+                f"Duplicate output element count {size} in {tflite_path.name}; cannot match parity outputs."
+            )
+        tfl_by_size[size] = arr
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = threads
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(
+        str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"]
+    )
+    ort_in_name = sess.get_inputs()[0].name
+    ort_outs = sess.run(None, {ort_in_name: sample_in})
+
+    if len(ort_outs) != len(tfl_by_size):
+        raise RuntimeError(
+            f"Output count mismatch for {onnx_path.name}: tflite={len(tfl_by_size)}, onnx={len(ort_outs)}"
+        )
+
+    max_abs_diff = 0.0
+    for ort_arr in ort_outs:
+        ort_f32 = np.asarray(ort_arr, dtype=np.float32)
+        if not np.all(np.isfinite(ort_f32)):
+            raise RuntimeError(f"Non-finite ORT parity output in {onnx_path.name}")
+        size = _element_count(ort_f32.shape)
+        if size not in tfl_by_size:
+            raise RuntimeError(
+                f"Unexpected ORT output size {size} (shape {list(ort_f32.shape)}) in {onnx_path.name}"
+            )
+        tfl_f32 = tfl_by_size[size]
+        diff = float(np.max(np.abs(tfl_f32.reshape(-1) - ort_f32.reshape(-1))))
+        if diff > max_abs_diff:
+            max_abs_diff = diff
+
+    print(f"Parity check {onnx_path.name}: max_abs_diff={max_abs_diff:.6g}")
+    if max_abs_diff >= PARITY_MAX_ABS_TOL:
+        raise RuntimeError(
+            f"TFLite-vs-ORT parity check failed for {onnx_path.name}: "
+            f"max_abs_diff={max_abs_diff:.6g} >= {PARITY_MAX_ABS_TOL}"
+        )
+    return max_abs_diff
 
 
 def smoke_test_ort(output_dir: Path, threads: int) -> dict[str, Any]:
@@ -295,6 +542,13 @@ def main() -> int:
             onnx_path = args.output_dir / spec.onnx_name
             convert_tflite_to_onnx(tflite_path, onnx_path, args.opset)
             meta = inspect_onnx(onnx_path)
+            parity_max_abs_diff = verify_tflite_onnx_parity(
+                tflite_path,
+                onnx_path,
+                spec.parity_low,
+                spec.parity_high,
+                args.threads,
+            )
             models_manifest.append(
                 {
                     "filename": spec.onnx_name,
@@ -303,6 +557,7 @@ def main() -> int:
                     "bytes": onnx_path.stat().st_size,
                     "sha256": sha256_file(onnx_path),
                     "downloadUrl": f"{RELEASE_BASE_URL}/{spec.onnx_name}",
+                    "parityMaxAbsDiff": round(parity_max_abs_diff, 8),
                     **meta,
                 }
             )
