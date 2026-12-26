@@ -448,16 +448,18 @@ public static class MediaPipeHandMath
     }
 
     /// <summary>
-    /// Decodes MediaPipe's already-sigmoided handedness score (<c>Identity_2</c>) into subject anatomical side
-    /// and confidence. On raw unmirrored webcam frames (<paramref name="inputIsMirrored"/> = <c>false</c>),
-    /// scores <c>&gt;= 0.5</c> correspond to subject Left hand.
+    /// Decodes MediaPipe's already-sigmoided handedness score (<c>Identity_2[0]</c>) into subject anatomical side
+    /// and confidence. Per MediaPipe <c>TensorsToClassificationCalculator</c> binary classification,
+    /// index <c>0</c> (<c>p</c>) is <c>Right</c> on unmirrored frames and index <c>1</c> (<c>1 - p</c>) is <c>Left</c>;
+    /// on raw unmirrored webcam frames (<paramref name="inputIsMirrored"/> = <c>false</c>),
+    /// scores <c>&lt; 0.5</c> correspond to subject Left hand and <c>&gt;= 0.5</c> to subject Right hand.
     /// </summary>
     public static (bool IsSubjectLeft, float Confidence) DecodeHandedness(
         float rawHandednessOutput,
         bool inputIsMirrored = false)
     {
         float p = float.IsFinite(rawHandednessOutput) ? Math.Clamp(rawHandednessOutput, 0f, 1f) : 0.5f;
-        bool isLeft = inputIsMirrored ? p < 0.5f : p >= 0.5f;
+        bool isLeft = inputIsMirrored ? p >= 0.5f : p < 0.5f;
         float confidence = MathF.Max(p, 1f - p);
         return (isLeft, confidence);
     }
@@ -540,6 +542,204 @@ public static class MediaPipeHandMath
     /// </summary>
     public static float ComputeRoiIoU(in HandRoi a, in HandRoi b)
     {
+        float inter = ComputeRoiIntersectionArea(in a, in b);
+        if (inter <= 0f)
+        {
+            return 0f;
+        }
+
+        float areaA = MathF.Max(0f, a.Width) * MathF.Max(0f, a.Height);
+        float areaB = MathF.Max(0f, b.Width) * MathF.Max(0f, b.Height);
+        float union = areaA + areaB - inter;
+        return union > 1e-6f ? inter / union : 0f;
+    }
+
+    /// <summary>
+    /// Computes intersection area divided by the smaller ROI area to catch nested palm/landmark ROIs
+    /// on the same hand where plain IoU falls below threshold.
+    /// </summary>
+    public static float ComputeRoiIntersectionOverMinArea(in HandRoi a, in HandRoi b)
+    {
+        float areaA = MathF.Max(0f, a.Width) * MathF.Max(0f, a.Height);
+        float areaB = MathF.Max(0f, b.Width) * MathF.Max(0f, b.Height);
+        float minArea = MathF.Min(areaA, areaB);
+        if (minArea <= 1e-6f)
+        {
+            return 0f;
+        }
+
+        float inter = ComputeRoiIntersectionArea(in a, in b);
+        return inter > 0f ? inter / minArea : 0f;
+    }
+
+    /// <summary>
+    /// Computes the palm centroid (<c>{0, 5, 9, 13, 17}</c>) and MediaPipe baseline span
+    /// (<c>max(d(0,5), d(5,17), d(17,0))</c>) in full-frame pixel coordinates.
+    /// </summary>
+    public static bool ComputeHandPalmMetrics(
+        ReadOnlySpan<Vector3> imageLandmarks21,
+        out Vector2 palmCenter,
+        out float baselineSpan)
+    {
+        palmCenter = Vector2.Zero;
+        baselineSpan = 0f;
+        if (imageLandmarks21.Length < HandLandmarkCount)
+        {
+            return false;
+        }
+
+        Vector3 w = imageLandmarks21[0];
+        Vector3 i = imageLandmarks21[5];
+        Vector3 m = imageLandmarks21[9];
+        Vector3 r = imageLandmarks21[13];
+        Vector3 p = imageLandmarks21[17];
+
+        if (!float.IsFinite(w.X) || !float.IsFinite(w.Y)
+            || !float.IsFinite(i.X) || !float.IsFinite(i.Y)
+            || !float.IsFinite(m.X) || !float.IsFinite(m.Y)
+            || !float.IsFinite(r.X) || !float.IsFinite(r.Y)
+            || !float.IsFinite(p.X) || !float.IsFinite(p.Y))
+        {
+            return false;
+        }
+
+        Vector2 w2 = new(w.X, w.Y);
+        Vector2 i2 = new(i.X, i.Y);
+        Vector2 m2 = new(m.X, m.Y);
+        Vector2 r2 = new(r.X, r.Y);
+        Vector2 p2 = new(p.X, p.Y);
+
+        palmCenter = (w2 + i2 + m2 + r2 + p2) * 0.2f;
+        baselineSpan = MathF.Max(
+            Vector2.Distance(w2, i2),
+            MathF.Max(Vector2.Distance(i2, p2), Vector2.Distance(p2, w2)));
+        return float.IsFinite(baselineSpan) && baselineSpan > 0f;
+    }
+
+    /// <summary>
+    /// Determines whether a newly detected palm duplicates an already-active tracking slot,
+    /// handling scale mismatches between 2.6x palm ROIs and 2.0x landmark ROIs.
+    /// </summary>
+    public static bool IsPalmDetectionDuplicateOfSlot(
+        in PalmDetection detection,
+        in HandRoi candidateRoi,
+        in HandRoi existingRoi,
+        bool existingHasPalmMetrics,
+        Vector2 existingPalmCenter,
+        float existingBaselineSpan)
+    {
+        if (ComputeRoiIoU(in existingRoi, in candidateRoi) > 0.20f)
+        {
+            return true;
+        }
+
+        if (ComputeRoiIntersectionOverMinArea(in existingRoi, in candidateRoi) > 0.45f)
+        {
+            return true;
+        }
+
+        if (existingHasPalmMetrics
+            && float.IsFinite(existingPalmCenter.X)
+            && float.IsFinite(existingPalmCenter.Y))
+        {
+            Vector2 detPalmCenter = float.IsFinite(detection.WristCenter.X)
+                && float.IsFinite(detection.WristCenter.Y)
+                && float.IsFinite(detection.MiddleMcp.X)
+                && float.IsFinite(detection.MiddleMcp.Y)
+                ? 0.5f * (detection.WristCenter + detection.MiddleMcp)
+                : new Vector2(detection.CenterX, detection.CenterY);
+
+            float scaleRef = MathF.Max(
+                MathF.Max(existingBaselineSpan, MathF.Max(detection.Width, detection.Height)),
+                24f);
+            if (Vector2.Distance(detPalmCenter, existingPalmCenter) < 1.15f * scaleRef)
+            {
+                return true;
+            }
+        }
+        else
+        {
+            float scaleRef = MathF.Max(MathF.Min(existingRoi.Width, candidateRoi.Width), 24f);
+            if (Vector2.Distance(
+                new Vector2(existingRoi.CenterX, existingRoi.CenterY),
+                new Vector2(candidateRoi.CenterX, candidateRoi.CenterY)) < 0.45f * scaleRef)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Detects converged duplicate hand slots using MediaPipe <c>HandLandmarksDeduplicationCalculator</c>
+    /// landmark matching plus tight AABB overlap and palm-centroid proximity checks.
+    /// </summary>
+    public static bool AreLandmarksDuplicateHand(
+        ReadOnlySpan<Vector3> landmarksA,
+        ReadOnlySpan<Vector3> landmarksB,
+        bool sameHandedness)
+    {
+        if (!ComputeHandPalmMetrics(landmarksA, out Vector2 palmCenterA, out float baselineA)
+            || !ComputeHandPalmMetrics(landmarksB, out Vector2 palmCenterB, out float baselineB))
+        {
+            return false;
+        }
+
+        float maxBaseline = MathF.Max(MathF.Max(baselineA, baselineB), 16f);
+        float distThreshold = maxBaseline * 0.2f;
+
+        int matchedCount = 0;
+        float minAx = float.MaxValue, maxAx = float.MinValue, minAy = float.MaxValue, maxAy = float.MinValue;
+        float minBx = float.MaxValue, maxBx = float.MinValue, minBy = float.MaxValue, maxBy = float.MinValue;
+
+        for (int i = 0; i < HandLandmarkCount; i++)
+        {
+            Vector3 a = landmarksA[i];
+            Vector3 b = landmarksB[i];
+            if (!float.IsFinite(a.X) || !float.IsFinite(a.Y) || !float.IsFinite(b.X) || !float.IsFinite(b.Y))
+            {
+                return false;
+            }
+
+            if (a.X < minAx) minAx = a.X;
+            if (a.X > maxAx) maxAx = a.X;
+            if (a.Y < minAy) minAy = a.Y;
+            if (a.Y > maxAy) maxAy = a.Y;
+
+            if (b.X < minBx) minBx = b.X;
+            if (b.X > maxBx) maxBx = b.X;
+            if (b.Y < minBy) minBy = b.Y;
+            if (b.Y > maxBy) maxBy = b.Y;
+
+            if (Vector2.Distance(new Vector2(a.X, a.Y), new Vector2(b.X, b.Y)) < distThreshold)
+            {
+                matchedCount++;
+            }
+        }
+
+        float ix1 = MathF.Max(minAx, minBx);
+        float iy1 = MathF.Max(minAy, minBy);
+        float ix2 = MathF.Min(maxAx, maxBx);
+        float iy2 = MathF.Min(maxAy, maxBy);
+        float inter = MathF.Max(0f, ix2 - ix1) * MathF.Max(0f, iy2 - iy1);
+        float areaA = MathF.Max(0f, maxAx - minAx) * MathF.Max(0f, maxAy - minAy);
+        float areaB = MathF.Max(0f, maxBx - minBx) * MathF.Max(0f, maxBy - minBy);
+        float union = areaA + areaB - inter;
+        float minArea = MathF.Min(areaA, areaB);
+
+        float iou = union > 1e-6f ? inter / union : 0f;
+        float ioMin = minArea > 1e-6f ? inter / minArea : 0f;
+        float palmDist = Vector2.Distance(palmCenterA, palmCenterB);
+
+        return (matchedCount >= 10 && iou > 0.2f)
+            || matchedCount >= 12
+            || (iou > 0.55f && palmDist < 0.55f * maxBaseline)
+            || (sameHandedness && ioMin > 0.50f && palmDist < 0.85f * maxBaseline);
+    }
+
+    private static float ComputeRoiIntersectionArea(in HandRoi a, in HandRoi b)
+    {
         float ax1 = a.CenterX - (a.Width * 0.5f);
         float ay1 = a.CenterY - (a.Height * 0.5f);
         float ax2 = a.CenterX + (a.Width * 0.5f);
@@ -557,16 +757,7 @@ public static class MediaPipeHandMath
 
         float iw = MathF.Max(0f, ix2 - ix1);
         float ih = MathF.Max(0f, iy2 - iy1);
-        float inter = iw * ih;
-        if (inter <= 0f)
-        {
-            return 0f;
-        }
-
-        float areaA = MathF.Max(0f, a.Width) * MathF.Max(0f, a.Height);
-        float areaB = MathF.Max(0f, b.Width) * MathF.Max(0f, b.Height);
-        float union = areaA + areaB - inter;
-        return union > 1e-6f ? inter / union : 0f;
+        return iw * ih;
     }
 
     /// <summary>
@@ -617,6 +808,16 @@ public static class MediaPipeHandMath
         if (a.IsSubjectLeft != b.IsSubjectLeft)
         {
             return a.IsSubjectLeft ? (a.Frame, b.Frame) : (b.Frame, a.Frame);
+        }
+
+        // Defensive duplicate guard: never mirror a duplicate single hand onto the opposite side.
+        if (float.IsFinite(a.Frame.WristImageNorm.X)
+            && float.IsFinite(a.Frame.WristImageNorm.Y)
+            && float.IsFinite(b.Frame.WristImageNorm.X)
+            && float.IsFinite(b.Frame.WristImageNorm.Y)
+            && Vector2.Distance(a.Frame.WristImageNorm, b.Frame.WristImageNorm) < 0.06f)
+        {
+            return a.IsSubjectLeft ? (a.Frame, null) : (null, a.Frame);
         }
 
         // Both claimed the same side: in an unmirrored camera frame facing the subject,

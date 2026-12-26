@@ -197,26 +197,31 @@ public sealed class MediaPipeHandMathTests
         Assert.Equal(1f, MediaPipeHandMath.DecodeHandPresence(1.4f), 5);
         Assert.Equal(0f, MediaPipeHandMath.DecodeHandPresence(-0.2f), 5);
 
-        // Raw unmirrored frames: >= 0.5 corresponds to subject anatomical Left.
+        // Raw unmirrored frames: index 0 (p) = Right, index 1 (1 - p) = Left
+        // so < 0.5 corresponds to subject anatomical Left and >= 0.5 to subject Right.
         (bool isLeftHigh, float confHigh) = MediaPipeHandMath.DecodeHandedness(0.9f, inputIsMirrored: false);
-        Assert.True(isLeftHigh);
+        Assert.False(isLeftHigh);
         Assert.Equal(0.9f, confHigh, 4);
 
         (bool isLeftMid, float confMid) = MediaPipeHandMath.DecodeHandedness(0.5f, inputIsMirrored: false);
-        Assert.True(isLeftMid);
+        Assert.False(isLeftMid);
         Assert.Equal(0.5f, confMid, 4);
 
         (bool isLeftLow, float confLow) = MediaPipeHandMath.DecodeHandedness(0.15f, inputIsMirrored: false);
-        Assert.False(isLeftLow);
+        Assert.True(isLeftLow);
         Assert.Equal(0.85f, confLow, 4);
 
         // Mirrored input inverts side label while preserving confidence.
-        (bool isLeftMirrored, float confMirrored) = MediaPipeHandMath.DecodeHandedness(0.9f, inputIsMirrored: true);
-        Assert.False(isLeftMirrored);
-        Assert.Equal(0.9f, confMirrored, 4);
+        (bool isLeftMirroredHigh, float confMirroredHigh) = MediaPipeHandMath.DecodeHandedness(0.9f, inputIsMirrored: true);
+        Assert.True(isLeftMirroredHigh);
+        Assert.Equal(0.9f, confMirroredHigh, 4);
+
+        (bool isLeftMirroredLow, float confMirroredLow) = MediaPipeHandMath.DecodeHandedness(0.15f, inputIsMirrored: true);
+        Assert.False(isLeftMirroredLow);
+        Assert.Equal(0.85f, confMirroredLow, 4);
 
         (bool isLeftNaN, float confNaN) = MediaPipeHandMath.DecodeHandedness(float.NaN, inputIsMirrored: false);
-        Assert.True(isLeftNaN);
+        Assert.False(isLeftNaN);
         Assert.Equal(0.5f, confNaN, 4);
     }
 
@@ -278,8 +283,10 @@ public sealed class MediaPipeHandMathTests
 
         Assert.True(SingleHandFrame.TryCreate(new Vector3[21], new Vector2(0.7f, 0.5f), 0.4f, 0.9f, out SingleHandFrame? f1));
         Assert.True(SingleHandFrame.TryCreate(new Vector3[21], new Vector2(0.3f, 0.5f), 0.4f, 0.85f, out SingleHandFrame? f2));
+        Assert.True(SingleHandFrame.TryCreate(new Vector3[21], new Vector2(0.71f, 0.505f), 0.4f, 0.80f, out SingleHandFrame? fDup));
         Assert.NotNull(f1);
         Assert.NotNull(f2);
+        Assert.NotNull(fDup);
 
         // Single candidate.
         (SingleHandFrame? onlyL, SingleHandFrame? onlyR) = MediaPipeHandMath.AssignHandsToLeftRight([new(f1, true, 0.9f, 400f)]);
@@ -294,13 +301,116 @@ public sealed class MediaPipeHandMathTests
         Assert.Same(f1, distL);
         Assert.Same(f2, distR);
 
-        // Same-side tie breaker: in unmirrored view, larger CenterX (viewer right) is subject Left.
+        // Same-side tie breaker (spatially separated hands): in unmirrored view, larger CenterX (viewer right) is subject Left.
         (SingleHandFrame? tieL, SingleHandFrame? tieR) = MediaPipeHandMath.AssignHandsToLeftRight([
             new(f2, true, 0.7f, 150f),
             new(f1, true, 0.75f, 500f),
         ]);
         Assert.Same(f1, tieL);
         Assert.Same(f2, tieR);
+
+        // Defensive duplicate guard: two same-side candidates on the same wrist collapse to a single slot.
+        (SingleHandFrame? dupL, SingleHandFrame? dupR) = MediaPipeHandMath.AssignHandsToLeftRight([
+            new(fDup, true, 0.80f, 454f),
+            new(f1, true, 0.90f, 448f),
+        ]);
+        Assert.Same(f1, dupL);
+        Assert.Null(dupR);
+    }
+
+    [Fact]
+    public void IsPalmDetectionDuplicateOfSlot_CatchesSizeMismatchedRoisAndNearbyPalms()
+    {
+        // Concentric 2.0x landmark ROI (120px) inside 2.6x palm ROI (260px) => plain IoU = 120^2 / 260^2 ~= 0.213 (< 0.30).
+        var existingRoi = new HandRoi(320f, 240f, 120f, 120f, 0f);
+        var candidateRoi = new HandRoi(320f, 240f, 260f, 260f, 0f);
+        Assert.True(MediaPipeHandMath.ComputeRoiIoU(in existingRoi, in candidateRoi) < 0.30f);
+
+        var samePalm = new PalmDetection(
+            CenterX: 320f,
+            CenterY: 260f,
+            Width: 100f,
+            Height: 100f,
+            Score: 0.9f,
+            WristCenter: new Vector2(320f, 290f),
+            IndexMcp: new Vector2(295f, 230f),
+            MiddleMcp: new Vector2(320f, 225f),
+            RingMcp: new Vector2(345f, 230f),
+            PinkyMcp: new Vector2(360f, 245f),
+            ThumbCmc: new Vector2(285f, 270f),
+            ThumbMcp: new Vector2(275f, 250f));
+
+        Assert.True(MediaPipeHandMath.IsPalmDetectionDuplicateOfSlot(
+            in samePalm,
+            in candidateRoi,
+            in existingRoi,
+            existingHasPalmMetrics: true,
+            existingPalmCenter: new Vector2(320f, 250f),
+            existingBaselineSpan: 75f));
+
+        // Second distinct hand shifted 250px away must NOT be suppressed.
+        var farRoi = new HandRoi(570f, 240f, 260f, 260f, 0f);
+        var farPalm = samePalm with
+        {
+            CenterX = 570f,
+            WristCenter = new Vector2(570f, 290f),
+            MiddleMcp = new Vector2(570f, 225f),
+        };
+
+        Assert.False(MediaPipeHandMath.IsPalmDetectionDuplicateOfSlot(
+            in farPalm,
+            in farRoi,
+            in existingRoi,
+            existingHasPalmMetrics: true,
+            existingPalmCenter: new Vector2(320f, 250f),
+            existingBaselineSpan: 75f));
+    }
+
+    [Fact]
+    public void AreLandmarksDuplicateHand_SuppressesConvergedDuplicateSlotsButKeepsDistinctHands()
+    {
+        Vector3[] handA = BuildSyntheticImageHand(new Vector2(300f, 260f), xScale: 1f);
+        Vector3[] handAJittered = BuildSyntheticImageHand(new Vector2(304f, 258f), xScale: 1f);
+        Assert.True(MediaPipeHandMath.AreLandmarksDuplicateHand(handA, handAJittered, sameHandedness: true));
+        Assert.True(MediaPipeHandMath.AreLandmarksDuplicateHand(handA, handAJittered, sameHandedness: false));
+
+        // Spatially separated second hand.
+        Vector3[] handFar = BuildSyntheticImageHand(new Vector2(520f, 260f), xScale: -1f);
+        Assert.False(MediaPipeHandMath.AreLandmarksDuplicateHand(handA, handFar, sameHandedness: false));
+
+        // Two close opposite-handed hands (e.g. clapping/praying) with offset wrists and mirrored fingers.
+        Vector3[] handCloseOpposite = BuildSyntheticImageHand(new Vector2(375f, 260f), xScale: -1f);
+        Assert.False(MediaPipeHandMath.AreLandmarksDuplicateHand(handA, handCloseOpposite, sameHandedness: false));
+    }
+
+    private static Vector3[] BuildSyntheticImageHand(Vector2 wrist, float xScale)
+    {
+        var lm = new Vector3[MediaPipeHandMath.HandLandmarkCount];
+        lm[0] = new Vector3(wrist.X, wrist.Y, 0f);
+
+        // Thumb
+        lm[1] = new Vector3(wrist.X + (xScale * -18f), wrist.Y - 15f, 0f);
+        lm[2] = new Vector3(wrist.X + (xScale * -32f), wrist.Y - 32f, 0f);
+        lm[3] = new Vector3(wrist.X + (xScale * -40f), wrist.Y - 48f, 0f);
+        lm[4] = new Vector3(wrist.X + (xScale * -46f), wrist.Y - 62f, 0f);
+
+        // Index, middle, ring, pinky MCP->PIP->DIP->TIP
+        float[] xOffsets = [-22f, -4f, 14f, 30f];
+        float[] heights = [90f, 100f, 92f, 76f];
+        int[] bases = [5, 9, 13, 17];
+        for (int f = 0; f < 4; f++)
+        {
+            int b = bases[f];
+            float mx = wrist.X + (xScale * xOffsets[f]);
+            float my = wrist.Y - 52f;
+            float h = heights[f];
+            lm[b + 0] = new Vector3(mx, my, 0f);
+            lm[b + 1] = new Vector3(mx, my - (h * 0.40f), 0f);
+            lm[b + 2] = new Vector3(mx, my - (h * 0.72f), 0f);
+            lm[b + 3] = new Vector3(mx, my - h, 0f);
+        }
+
+        return lm;
     }
 
     private static void SetSyntheticPalm(

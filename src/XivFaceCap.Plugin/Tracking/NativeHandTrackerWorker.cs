@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using XivFaceCap.Core.Model;
@@ -27,7 +28,6 @@ public sealed class NativeHandTrackerWorker : IDisposable
     private const int RedetectIntervalFrames = 5;
     private const float DetectionScoreThreshold = 0.5f;
     private const float HandPresenceThreshold = 0.5f;
-    private const float SlotDedupeIouThreshold = 0.3f;
     private const int LostFramesBeforeDrop = 2;
     private const double TelemetryEmaAlpha = 0.15;
 
@@ -268,8 +268,18 @@ public sealed class NativeHandTrackerWorker : IDisposable
         var slotActive = new bool[MediaPipeHandMath.MaxTrackedHands];
         var slotRois = new HandRoi[MediaPipeHandMath.MaxTrackedHands];
         var slotLostFrames = new int[MediaPipeHandMath.MaxTrackedHands];
+        var slotHasPalmMetrics = new bool[MediaPipeHandMath.MaxTrackedHands];
+        var slotPalmCenters = new Vector2[MediaPipeHandMath.MaxTrackedHands];
+        var slotBaselineSpans = new float[MediaPipeHandMath.MaxTrackedHands];
+        var slotImageLandmarks = new[]
+        {
+            new Vector3[MediaPipeHandMath.HandLandmarkCount],
+            new Vector3[MediaPipeHandMath.HandLandmarkCount],
+        };
+        var slotEvaluatedValid = new bool[MediaPipeHandMath.MaxTrackedHands];
+        var slotPresences = new float[MediaPipeHandMath.MaxTrackedHands];
+        var slotCandidatesBySlot = new HandSlotCandidate?[MediaPipeHandMath.MaxTrackedHands];
         var palmDetections = new PalmDetection[4];
-        var imageLandmarks = new Vector3[MediaPipeHandMath.HandLandmarkCount];
         var worldLandmarks = new Vector3[MediaPipeHandMath.HandLandmarkCount];
         var slotCandidates = new List<HandSlotCandidate>(MediaPipeHandMath.MaxTrackedHands);
         int frameCounter = 0;
@@ -283,7 +293,7 @@ public sealed class NativeHandTrackerWorker : IDisposable
                 if (Volatile.Read(ref _enabled) == 0)
                 {
                     DisposeSessions(ref detectorSession, ref landmarksSession);
-                    ResetSlots(slotActive, slotLostFrames);
+                    ResetSlots(slotActive, slotLostFrames, slotHasPalmMetrics);
                     frameCounter = 0;
                     prevInferTick = 0;
                     ClearPublishedState();
@@ -308,7 +318,7 @@ public sealed class NativeHandTrackerWorker : IDisposable
                         continue;
                     }
 
-                    ResetSlots(slotActive, slotLostFrames);
+                    ResetSlots(slotActive, slotLostFrames, slotHasPalmMetrics);
                     frameCounter = 0;
                     prevInferTick = 0;
                 }
@@ -353,8 +363,14 @@ public sealed class NativeHandTrackerWorker : IDisposable
                         slotActive,
                         slotRois,
                         slotLostFrames,
+                        slotHasPalmMetrics,
+                        slotPalmCenters,
+                        slotBaselineSpans,
+                        slotImageLandmarks,
+                        slotEvaluatedValid,
+                        slotPresences,
+                        slotCandidatesBySlot,
                         palmDetections,
-                        imageLandmarks,
                         worldLandmarks,
                         slotCandidates,
                         ref frameCounter);
@@ -377,7 +393,7 @@ public sealed class NativeHandTrackerWorker : IDisposable
                 {
                     Volatile.Write(ref _lastError, $"Hand inference error: {ex.Message}");
                     Volatile.Write(ref _statusMessage, "Hand inference error");
-                    ResetSlots(slotActive, slotLostFrames);
+                    ResetSlots(slotActive, slotLostFrames, slotHasPalmMetrics);
                 }
                 finally
                 {
@@ -485,8 +501,14 @@ public sealed class NativeHandTrackerWorker : IDisposable
         bool[] slotActive,
         HandRoi[] slotRois,
         int[] slotLostFrames,
+        bool[] slotHasPalmMetrics,
+        Vector2[] slotPalmCenters,
+        float[] slotBaselineSpans,
+        Vector3[][] slotImageLandmarks,
+        bool[] slotEvaluatedValid,
+        float[] slotPresences,
+        HandSlotCandidate?[] slotCandidatesBySlot,
         PalmDetection[] palmDetections,
-        Vector3[] imageLandmarks,
         Vector3[] worldLandmarks,
         List<HandSlotCandidate> candidates,
         ref int frameCounter)
@@ -523,11 +545,18 @@ public sealed class NativeHandTrackerWorker : IDisposable
 
             for (int d = 0; d < detCount; d++)
             {
-                HandRoi candidateRoi = MediaPipeHandMath.ComputeRoiFromPalmDetection(in palmDetections[d]);
+                ref readonly PalmDetection det = ref palmDetections[d];
+                HandRoi candidateRoi = MediaPipeHandMath.ComputeRoiFromPalmDetection(in det);
                 bool duplicatesExisting = false;
                 for (int s = 0; s < MediaPipeHandMath.MaxTrackedHands; s++)
                 {
-                    if (slotActive[s] && MediaPipeHandMath.ComputeRoiIoU(in slotRois[s], in candidateRoi) > SlotDedupeIouThreshold)
+                    if (slotActive[s] && MediaPipeHandMath.IsPalmDetectionDuplicateOfSlot(
+                        in det,
+                        in candidateRoi,
+                        in slotRois[s],
+                        slotHasPalmMetrics[s],
+                        slotPalmCenters[s],
+                        slotBaselineSpans[s]))
                     {
                         duplicatesExisting = true;
                         break;
@@ -546,6 +575,14 @@ public sealed class NativeHandTrackerWorker : IDisposable
                         slotActive[s] = true;
                         slotRois[s] = candidateRoi;
                         slotLostFrames[s] = 0;
+                        slotHasPalmMetrics[s] = true;
+                        slotPalmCenters[s] = float.IsFinite(det.WristCenter.X)
+                            && float.IsFinite(det.WristCenter.Y)
+                            && float.IsFinite(det.MiddleMcp.X)
+                            && float.IsFinite(det.MiddleMcp.Y)
+                            ? 0.5f * (det.WristCenter + det.MiddleMcp)
+                            : new Vector2(det.CenterX, det.CenterY);
+                        slotBaselineSpans[s] = MathF.Max(det.Width, det.Height);
                         break;
                     }
                 }
@@ -553,6 +590,9 @@ public sealed class NativeHandTrackerWorker : IDisposable
         }
 
         frameCounter++;
+        Array.Clear(slotEvaluatedValid);
+        Array.Clear(slotPresences);
+        Array.Clear(slotCandidatesBySlot);
         candidates.Clear();
 
         float focalLength = faceAnchor.IsValid && float.IsFinite(faceAnchor.FocalLengthPixels) && faceAnchor.FocalLengthPixels > 1f
@@ -584,6 +624,7 @@ public sealed class NativeHandTrackerWorker : IDisposable
                 if (slotLostFrames[s] >= LostFramesBeforeDrop)
                 {
                     slotActive[s] = false;
+                    slotHasPalmMetrics[s] = false;
                 }
 
                 continue;
@@ -591,9 +632,14 @@ public sealed class NativeHandTrackerWorker : IDisposable
 
             slotLostFrames[s] = 0;
 
+            Vector3[] imageLandmarks = slotImageLandmarks[s];
             MediaPipeHandMath.UnprojectHandLandmarks(rawImage, in roi, imageLandmarks);
             MediaPipeHandMath.UnprojectWorldLandmarks(rawWorld, in roi, worldLandmarks);
             slotRois[s] = MediaPipeHandMath.ComputeRoiFromHandLandmarks(imageLandmarks);
+            slotHasPalmMetrics[s] = MediaPipeHandMath.ComputeHandPalmMetrics(
+                imageLandmarks,
+                out slotPalmCenters[s],
+                out slotBaselineSpans[s]);
 
             (bool isSubjectLeft, float handednessConf) = rawHandedness.Length > 0
                 ? MediaPipeHandMath.DecodeHandedness(rawHandedness[0], inputIsMirrored: false)
@@ -605,12 +651,44 @@ public sealed class NativeHandTrackerWorker : IDisposable
             if (SingleHandFrame.TryCreate(worldLandmarks, wristNorm, depthMeters, presence, out SingleHandFrame? handFrame)
                 && handFrame is not null)
             {
-                candidates.Add(new HandSlotCandidate(handFrame, isSubjectLeft, handednessConf, imageLandmarks[9].X));
+                slotEvaluatedValid[s] = true;
+                slotPresences[s] = presence;
+                slotCandidatesBySlot[s] = new HandSlotCandidate(handFrame, isSubjectLeft, handednessConf, imageLandmarks[9].X);
+            }
+        }
+
+        // Post-landmark slot deduplication matching MediaPipe HandLandmarksDeduplicationCalculator.
+        if (slotEvaluatedValid[0]
+            && slotEvaluatedValid[1]
+            && slotCandidatesBySlot[0] is { } cand0
+            && slotCandidatesBySlot[1] is { } cand1)
+        {
+            int keep = slotPresences[1] > slotPresences[0] ? 1 : 0;
+            int other = 1 - keep;
+            bool sameHandedness = cand0.IsSubjectLeft == cand1.IsSubjectLeft;
+            if (MediaPipeHandMath.AreLandmarksDuplicateHand(
+                slotImageLandmarks[keep],
+                slotImageLandmarks[other],
+                sameHandedness))
+            {
+                slotEvaluatedValid[other] = false;
+                slotActive[other] = false;
+                slotHasPalmMetrics[other] = false;
+                slotLostFrames[other] = 0;
+                slotCandidatesBySlot[other] = null;
+            }
+        }
+
+        for (int s = 0; s < MediaPipeHandMath.MaxTrackedHands; s++)
+        {
+            if (slotEvaluatedValid[s] && slotCandidatesBySlot[s] is { } candidate)
+            {
+                candidates.Add(candidate);
             }
         }
 
         (SingleHandFrame? left, SingleHandFrame? right) = MediaPipeHandMath.AssignHandsToLeftRight(
-            candidates.Count > 0 ? candidates.ToArray() : []);
+            CollectionsMarshal.AsSpan(candidates));
 
         int count = (left is not null ? 1 : 0) + (right is not null ? 1 : 0);
         Volatile.Write(ref _trackedHandCount, count);
@@ -646,10 +724,11 @@ public sealed class NativeHandTrackerWorker : IDisposable
         Volatile.Write(ref _handInferenceMsBits, 0L);
     }
 
-    private static void ResetSlots(bool[] slotActive, int[] slotLostFrames)
+    private static void ResetSlots(bool[] slotActive, int[] slotLostFrames, bool[] slotHasPalmMetrics)
     {
         Array.Clear(slotActive);
         Array.Clear(slotLostFrames);
+        Array.Clear(slotHasPalmMetrics);
     }
 
     private static void DisposeSessions(ref InferenceSession? detector, ref InferenceSession? landmarks)

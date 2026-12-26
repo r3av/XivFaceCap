@@ -912,6 +912,9 @@ public sealed class MainWindow : Window, IDisposable
             _callbacks.SaveConfiguration();
         }
 
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("Mirrors face and hands like a reflection (your left eye/hand drives the character's right eye/hand on the left side of the screen). Uncheck for 1:1 anatomical matching (your left = character's left).");
+
         if (isCalibrating && pipelineResult is not null)
         {
             ImGui.ProgressBar(pipelineResult.CalibrationProgress, new Vector2(-1f, 0f), "Hold a relaxed neutral expression...");
