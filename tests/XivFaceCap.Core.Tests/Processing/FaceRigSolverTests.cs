@@ -556,4 +556,45 @@ public sealed class FaceRigSolverTests
             isPersonallyCalibrated: false);
         Assert.True(GetAxisAngleDeg(neutralGap, "j_f_ago", 2) < -0.5f);
     }
+
+    [Fact]
+    public void SolveFromBlendShapes_BilabialMouthClose_DampsJawOpen()
+    {
+        var solver = new FaceRigSolver();
+        solver.SetProfile(BuildSyntheticProfile());
+
+        var openWeights = new float[BlendShapeNames.Count];
+        openWeights[(int)BlendShapeId.JawOpen] = 0.6f;
+
+        var sealedWeights = new float[BlendShapeNames.Count];
+        sealedWeights[(int)BlendShapeId.JawOpen] = 0.6f;
+        sealedWeights[(int)BlendShapeId.MouthClose] = 0.9f;
+
+        IReadOnlyList<BoneDelta> open = solver.SolveFromBlendShapes(openWeights, MacroSettings.Default, 1.0f);
+        IReadOnlyList<BoneDelta> sealedMouth = solver.SolveFromBlendShapes(sealedWeights, MacroSettings.Default, 1.0f);
+
+        float openAngle = MathF.Abs(GetAxisAngleDeg(open, "j_f_ago", 2));
+        float sealedAngle = MathF.Abs(GetAxisAngleDeg(sealedMouth, "j_f_ago", 2));
+        Assert.True(openAngle > 5f, $"Expected open jaw rotation, got {openAngle}");
+        Assert.True(sealedAngle < openAngle * 0.55f, $"Expected bilabial mouthClose to damp jaw: open={openAngle}, sealed={sealedAngle}");
+    }
+
+    [Fact]
+    public void FaceSignalFilter_SpeechJawChannel_RespondsFasterThanBrowChannel()
+    {
+        var filter = new FaceSignalFilter();
+        var zero = new float[BlendShapeNames.Count];
+        var step = new float[BlendShapeNames.Count];
+        step[(int)BlendShapeId.JawOpen] = 0.8f;
+        step[(int)BlendShapeId.BrowInnerUp] = 0.8f;
+        var outWeights = new float[BlendShapeNames.Count];
+
+        // Seed at zero, then apply one 60 FPS step at moderate smoothing.
+        filter.Filter(zero, Quaternion.Identity, Quaternion.Identity, Quaternion.Identity, 0.6f, 1f / 60f, outWeights, out _, out _, out _);
+        filter.Filter(step, Quaternion.Identity, Quaternion.Identity, Quaternion.Identity, 0.6f, 1f / 60f, outWeights, out _, out _, out _);
+
+        Assert.True(
+            outWeights[(int)BlendShapeId.JawOpen] > outWeights[(int)BlendShapeId.BrowInnerUp] + 0.05f,
+            $"Expected JawOpen ({outWeights[(int)BlendShapeId.JawOpen]:0.000}) to track faster than BrowInnerUp ({outWeights[(int)BlendShapeId.BrowInnerUp]:0.000})");
+    }
 }

@@ -378,7 +378,7 @@ public sealed class DebugTab
                 }
                 else
                 {
-                    solverMode = "Waiting for GLR-Small Landmarks (ARKit fallback ready)";
+                    solverMode = "MediaPipe ARKit-52 + GNM OpenXR Displacements (Native 60 FPS)";
                 }
 
                 ImGui.TextUnformatted(

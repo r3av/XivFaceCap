@@ -118,8 +118,11 @@ public sealed class FaceSignalFilter
 {
     private const float MaxMinCutoff = 6.0f;
     private const float MinMinCutoff = 0.5f;
+    private const float SpeechMinCutoffMultiplier = 2.0f;
+    private const float SpeechMinCutoffFloor = 1.8f;
     private const float MaxBeta = 1.5f;
     private const float MinBeta = 0.05f;
+    private const float SpeechBetaMultiplier = 2.5f;
     private const float DefaultDCutoff = 1.0f;
     private const float QuaternionEpsilonSquared = 1e-12f;
 
@@ -177,12 +180,23 @@ public sealed class FaceSignalFilter
 
         float minCutoff = MaxMinCutoff * MathF.Pow(MinMinCutoff / MaxMinCutoff, safeSmoothing);
         float beta = MaxBeta * MathF.Pow(MinBeta / MaxBeta, safeSmoothing);
+        float speechMinCutoff = MathF.Max(minCutoff * SpeechMinCutoffMultiplier, SpeechMinCutoffFloor);
+        float speechBeta = beta * SpeechBetaMultiplier;
 
         for (int i = 0; i < BlendShapeNames.Count; i++)
         {
             OneEuroFilter filter = _weightFilters[i];
-            filter.MinCutoff = minCutoff;
-            filter.Beta = beta;
+            if (IsFastSpeechOrBlinkChannel(i))
+            {
+                filter.MinCutoff = speechMinCutoff;
+                filter.Beta = speechBeta;
+            }
+            else
+            {
+                filter.MinCutoff = minCutoff;
+                filter.Beta = beta;
+            }
+
             filter.DCutoff = DefaultDCutoff;
 
             float input = float.IsFinite(inputWeights[i]) ? Math.Clamp(inputWeights[i], 0f, 1f) : 0f;
@@ -193,6 +207,43 @@ public sealed class FaceSignalFilter
         outHead = _headFilter.Filter(head, minCutoff, beta, DefaultDCutoff, deltaSeconds);
         outEyeL = _leftEyeFilter.Filter(eyeL, minCutoff, beta, DefaultDCutoff, deltaSeconds);
         outEyeR = _rightEyeFilter.Filter(eyeR, minCutoff, beta, DefaultDCutoff, deltaSeconds);
+    }
+
+    private static bool IsFastSpeechOrBlinkChannel(int index)
+    {
+        return (BlendShapeId)index switch
+        {
+            BlendShapeId.EyeBlinkLeft
+            or BlendShapeId.EyeBlinkRight
+            or BlendShapeId.JawForward
+            or BlendShapeId.JawLeft
+            or BlendShapeId.JawOpen
+            or BlendShapeId.JawRight
+            or BlendShapeId.MouthClose
+            or BlendShapeId.MouthDimpleLeft
+            or BlendShapeId.MouthDimpleRight
+            or BlendShapeId.MouthFrownLeft
+            or BlendShapeId.MouthFrownRight
+            or BlendShapeId.MouthFunnel
+            or BlendShapeId.MouthLeft
+            or BlendShapeId.MouthLowerDownLeft
+            or BlendShapeId.MouthLowerDownRight
+            or BlendShapeId.MouthPressLeft
+            or BlendShapeId.MouthPressRight
+            or BlendShapeId.MouthPucker
+            or BlendShapeId.MouthRight
+            or BlendShapeId.MouthRollLower
+            or BlendShapeId.MouthRollUpper
+            or BlendShapeId.MouthShrugLower
+            or BlendShapeId.MouthShrugUpper
+            or BlendShapeId.MouthSmileLeft
+            or BlendShapeId.MouthSmileRight
+            or BlendShapeId.MouthStretchLeft
+            or BlendShapeId.MouthStretchRight
+            or BlendShapeId.MouthUpperUpLeft
+            or BlendShapeId.MouthUpperUpRight => true,
+            _ => false,
+        };
     }
 
     public void Reset()

@@ -1221,13 +1221,13 @@ public sealed class MainWindow : Window
         ImGui.Spacing();
         ImGui.TextUnformatted("Local Webcam Tracker");
         ImGui.SameLine();
-        UiHelpers.StatusPill("GNM GLR-Small + MediaPipe Pose & Hands", StatusColors.Info);
+        UiHelpers.StatusPill("MediaPipe Face + Pose + Hands (60 FPS)", StatusColors.Info);
 
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
         ImGui.TextWrapped(
-            "One strong input path: your browser runs Google GNM GLR-Small (WebGPU with WASM CPU fallback) " +
-            "plus optional Google MediaPipe Pose & Hands, streaming face, body, and finger tracking strictly over 127.0.0.1 loopback.");
+            "One unified 60 FPS stack: your browser runs Google MediaPipe Face in a dedicated worker " +
+            "and Pose & Hands in a parallel worker, streaming compact binary packets strictly over 127.0.0.1 loopback.");
         ImGui.PopStyleColor();
 
         ImGui.Spacing();
@@ -1282,10 +1282,10 @@ public sealed class MainWindow : Window
 
         ImGui.TextUnformatted("Tips");
         ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
-        ImGui.BulletText("Camera preview defaults to OFF for privacy — tracking continues while hidden.");
-        ImGui.BulletText("Use \"Pop Out Window\" in the tracker tab to keep capture unthrottled while FFXIV is focused.");
-        ImGui.BulletText("The ~33 MB GLR-Small model downloads once from Hugging Face and caches inside your browser.");
-        ImGui.BulletText("Chromium-based browsers (Chrome, Edge, Brave) support WebGPU for best FPS.");
+        ImGui.BulletText("Camera preview defaults to OFF for privacy — tracking runs at full 60 FPS while hidden.");
+        ImGui.BulletText("A silent background keepalive keeps Chrome/Edge at 60 FPS even when behind fullscreen FFXIV.");
+        ImGui.BulletText("MediaPipe models (~3.7 MB Face, ~5.5 MB Pose, ~7.5 MB Hands) download once and cache locally.");
+        ImGui.BulletText("Chromium browsers (Chrome, Edge, Brave) use direct camera-track workers for lowest latency.");
         ImGui.PopStyleColor();
 
         ImGui.Spacing();

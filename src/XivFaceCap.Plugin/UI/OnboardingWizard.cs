@@ -131,11 +131,11 @@ public sealed class OnboardingWizard
 
     private void DrawConnectWebcamStep()
     {
-        ImGui.TextUnformatted("Local Webcam Tracking (Google GNM GLR-Small)");
+        ImGui.TextUnformatted("Local Webcam Tracking (MediaPipe 60 FPS)");
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, StatusColors.Muted);
         ImGui.TextWrapped(
-            "XivFaceCap tracks 729 facial landmarks and per-point confidence locally in your browser using Google GNM GLR-Small (WebGPU with WASM CPU fallback). " +
+            "XivFaceCap tracks your face, upper body, and hands locally in your browser at native 60 FPS using Google MediaPipe in parallel Web Workers. " +
             "Everything stays on 127.0.0.1 loopback and the camera preview defaults to OFF for privacy.");
         ImGui.PopStyleColor();
         ImGui.Spacing();

@@ -410,10 +410,13 @@ public sealed class FaceRigSolver
             AddExtreme(_squintR, squintR * eyesGain);
         }
 
-        // 2. Jaw from JawOpen (+ subtle lateral/forward translation within game bounds).
+        // 2. Jaw from JawOpen (+ bilabial mouthClose seal damping and subtle lateral/forward translation within game bounds).
         if (jawGain > 1e-5f)
         {
-            float jawOpen = Math.Clamp(conditionedWeights[(int)BlendShapeId.JawOpen] * jawGain, 0f, 1f);
+            float rawJawOpen = Math.Clamp(conditionedWeights[(int)BlendShapeId.JawOpen], 0f, 1f);
+            float mouthClose = Math.Clamp(conditionedWeights[(int)BlendShapeId.MouthClose], 0f, 1f);
+            float effectiveJawOpen = rawJawOpen * (1f - (0.65f * mouthClose));
+            float jawOpen = Math.Clamp(effectiveJawOpen * jawGain, 0f, 1f);
             AddExtreme(_jaw, jawOpen);
 
             if (_jawBoneIndex >= 0)

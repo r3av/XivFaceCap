@@ -49,10 +49,6 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private const float QuaternionEpsilonSquared = 1e-12f;
     private const float MaxGazeAngleRadians = 35f * (MathF.PI / 180f);
     private const float MaxAccumulatedPacketDeltaSeconds = 0.25f;
-    private const float MinPacketIntervalSeconds = 1f / 120f;
-    private const float MaxPacketIntervalSeconds = 1f / 15f;
-    private const float DefaultPacketIntervalSeconds = 1f / 30f;
-    private const float PacketIntervalEmaAlpha = 0.2f;
 
     private readonly NeutralCalibrator _calibrator = new();
     private readonly FaceSignalFilter _signalFilter = new();
@@ -65,8 +61,6 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private readonly float[] _calibratedWeights = new float[BlendShapeNames.Count];
     private readonly float[] _filteredWeights = new float[BlendShapeNames.Count];
     private readonly float[] _cachedFilteredWeights = new float[BlendShapeNames.Count];
-    private readonly float[] _interpFromWeights = new float[BlendShapeNames.Count];
-    private readonly float[] _lastDisplayedWeights = new float[BlendShapeNames.Count];
     private readonly float[] _prevCalibratedWeights = new float[BlendShapeNames.Count];
     private readonly float[] _prevFilteredWeights = new float[BlendShapeNames.Count];
     private readonly float[] _channelMultipliers = new float[BlendShapeNames.Count];
@@ -74,8 +68,6 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private readonly Vector3[] _rawDisplacements = new Vector3[CanonicalFaceData.VertexCount];
     private readonly Vector3[] _filteredDisplacements = new Vector3[CanonicalFaceData.VertexCount];
     private readonly Vector3[] _cachedFilteredDisplacements = new Vector3[CanonicalFaceData.VertexCount];
-    private readonly Vector3[] _interpFromDisplacements = new Vector3[CanonicalFaceData.VertexCount];
-    private readonly Vector3[] _lastDisplayedDisplacements = new Vector3[CanonicalFaceData.VertexCount];
     private readonly Vector3[] _mirroredDisplacements = new Vector3[CanonicalFaceData.VertexCount];
     private readonly float[] _mirroredSigmas = new float[CanonicalFaceData.VertexCount];
 
@@ -87,15 +79,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private Quaternion _cachedFilteredHead = Quaternion.Identity;
     private Quaternion _cachedFilteredEyeL = Quaternion.Identity;
     private Quaternion _cachedFilteredEyeR = Quaternion.Identity;
-    private Quaternion _interpFromHead = Quaternion.Identity;
-    private Quaternion _interpFromEyeL = Quaternion.Identity;
-    private Quaternion _interpFromEyeR = Quaternion.Identity;
-    private Quaternion _lastDisplayedHead = Quaternion.Identity;
-    private Quaternion _lastDisplayedEyeL = Quaternion.Identity;
-    private Quaternion _lastDisplayedEyeR = Quaternion.Identity;
     private FaceMeasurements _cachedFilteredMeasures = FaceMeasurements.Neutral;
-    private FaceMeasurements _interpFromMeasures = FaceMeasurements.Neutral;
-    private FaceMeasurements _lastDisplayedMeasures = FaceMeasurements.Neutral;
     private bool _cachedHasAlignedLandmarks;
     private float _cachedSmoothingIn;
     private float _cachedSmoothingOut;
@@ -103,11 +87,6 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private float _cachedNeutralDeadzone = float.NaN;
     private bool _cachedHasBaselineLandmarks;
     private float _pendingPacketDeltaSeconds;
-    private float _estimatedPacketIntervalSeconds = DefaultPacketIntervalSeconds;
-    private bool _hasPacketInterval;
-    private float _interpElapsedSeconds;
-    private bool _hasInterpStart;
-    private bool _lastDisplayedMatchesTarget = true;
     private float _fadeElapsedSeconds;
     private bool _hasPrevFrame;
 
@@ -135,14 +114,14 @@ public sealed class TrackingPipeline : ITrackingPipeline
     {
         _calibrator.Begin(durationSeconds);
         _bodyHandSolver.BeginCalibration();
-        ResetCacheAndInterpolation();
+        ResetPacketCache();
     }
 
     public void ResetCalibration()
     {
         _calibrator.Reset();
         _bodyHandSolver.ResetCalibration();
-        ResetCacheAndInterpolation();
+        ResetPacketCache();
     }
 
     public void ResetFilters()
@@ -151,21 +130,16 @@ public sealed class TrackingPipeline : ITrackingPipeline
         _landmarkFilter.Reset();
         _bodyHandSolver.ResetFilters();
         _lastEstimatedRawHead = Quaternion.Identity;
-        ResetCacheAndInterpolation();
+        ResetPacketCache();
         Array.Clear(_prevCalibratedWeights);
         Array.Clear(_prevFilteredWeights);
         _hasPrevFrame = false;
     }
 
-    private void ResetCacheAndInterpolation()
+    private void ResetPacketCache()
     {
         _lastFilteredFrame = null;
         _pendingPacketDeltaSeconds = 0f;
-        _hasInterpStart = false;
-        _hasPacketInterval = false;
-        _estimatedPacketIntervalSeconds = DefaultPacketIntervalSeconds;
-        _interpElapsedSeconds = 0f;
-        _lastDisplayedMatchesTarget = true;
     }
 
     public TrackingPipelineResult Process(
@@ -276,7 +250,6 @@ public sealed class TrackingPipeline : ITrackingPipeline
         if (canReuseFilteredPacket)
         {
             _pendingPacketDeltaSeconds = MathF.Min(_pendingPacketDeltaSeconds + safeDelta, MaxAccumulatedPacketDeltaSeconds);
-            _interpElapsedSeconds += safeDelta;
             rawHeadForAlign = _cachedRawHeadForAlign;
             hasAlignedLandmarks = _cachedHasAlignedLandmarks;
             smoothingIn = _cachedSmoothingIn;
@@ -306,60 +279,16 @@ public sealed class TrackingPipeline : ITrackingPipeline
         else
         {
             bool wasCalibrating = _calibrator.IsCalibrating;
-            bool hadCachedLandmarksBefore = _cachedHasAlignedLandmarks;
             if (isTrackingLost)
             {
                 _lastFilteredFrame = null;
                 _pendingPacketDeltaSeconds = 0f;
-                _hasInterpStart = false;
-                _hasPacketInterval = false;
-                _lastDisplayedMatchesTarget = true;
                 filterDelta = safeDelta;
             }
             else
             {
                 filterDelta = MathF.Min(safeDelta + _pendingPacketDeltaSeconds, MaxAccumulatedPacketDeltaSeconds);
                 _pendingPacketDeltaSeconds = 0f;
-            }
-
-            bool canStartNewInterpolation = !isTrackingLost
-                && !wasCalibrating
-                && !_calibrator.IsCalibrating
-                && _hasInterpStart
-                && _settings.Smoothing > 0f;
-            if (canStartNewInterpolation)
-            {
-                if (_lastDisplayedMatchesTarget)
-                {
-                    Array.Copy(_cachedFilteredWeights, _interpFromWeights, BlendShapeNames.Count);
-                    _interpFromHead = _cachedFilteredHead;
-                    _interpFromEyeL = _cachedFilteredEyeL;
-                    _interpFromEyeR = _cachedFilteredEyeR;
-                    _interpFromMeasures = _cachedFilteredMeasures;
-                    if (hadCachedLandmarksBefore)
-                    {
-                        Array.Copy(_cachedFilteredDisplacements, _interpFromDisplacements, CanonicalFaceData.VertexCount);
-                    }
-                }
-                else
-                {
-                    Array.Copy(_lastDisplayedWeights, _interpFromWeights, BlendShapeNames.Count);
-                    _interpFromHead = _lastDisplayedHead;
-                    _interpFromEyeL = _lastDisplayedEyeL;
-                    _interpFromEyeR = _lastDisplayedEyeR;
-                    _interpFromMeasures = _lastDisplayedMeasures;
-                    if (hadCachedLandmarksBefore)
-                    {
-                        Array.Copy(_lastDisplayedDisplacements, _interpFromDisplacements, CanonicalFaceData.VertexCount);
-                    }
-                }
-
-                float measuredInterval = Math.Clamp(filterDelta, MinPacketIntervalSeconds, MaxPacketIntervalSeconds);
-                _estimatedPacketIntervalSeconds = _hasPacketInterval
-                    ? (_estimatedPacketIntervalSeconds * (1f - PacketIntervalEmaAlpha)) + (measuredInterval * PacketIntervalEmaAlpha)
-                    : measuredInterval;
-                _hasPacketInterval = true;
-                _interpElapsedSeconds = safeDelta;
             }
 
             // 1b. Resolve raw head rotation (explicit from provider, or weighted LM-PnP from GNM GLR landmarks)
@@ -528,85 +457,11 @@ public sealed class TrackingPipeline : ITrackingPipeline
                 if (hasAlignedLandmarks)
                 {
                     Array.Copy(_filteredDisplacements, _cachedFilteredDisplacements, CanonicalFaceData.VertexCount);
-                    if (!hadCachedLandmarksBefore)
-                    {
-                        Array.Copy(_cachedFilteredDisplacements, _interpFromDisplacements, CanonicalFaceData.VertexCount);
-                    }
-                }
-
-                if (_settings.Smoothing <= 0f)
-                {
-                    _hasInterpStart = false;
-                    _lastDisplayedMatchesTarget = true;
-                }
-                else if (!_hasInterpStart)
-                {
-                    Array.Copy(_cachedFilteredWeights, _interpFromWeights, BlendShapeNames.Count);
-                    _interpFromHead = _cachedFilteredHead;
-                    _interpFromEyeL = _cachedFilteredEyeL;
-                    _interpFromEyeR = _cachedFilteredEyeR;
-                    _interpFromMeasures = _cachedFilteredMeasures;
-                    if (hasAlignedLandmarks)
-                    {
-                        Array.Copy(_cachedFilteredDisplacements, _interpFromDisplacements, CanonicalFaceData.VertexCount);
-                    }
-
-                    _hasInterpStart = true;
-                    _interpElapsedSeconds = _estimatedPacketIntervalSeconds;
-                    _lastDisplayedMatchesTarget = true;
                 }
             }
             else
             {
                 _lastFilteredFrame = null;
-                _hasInterpStart = false;
-                _hasPacketInterval = false;
-                _lastDisplayedMatchesTarget = true;
-            }
-        }
-
-        // 3c. Render-rate inter-packet interpolation so 30-40 Hz webcam packets animate smoothly at 60-144 FPS.
-        if (!isTrackingLost && _hasInterpStart && _settings.Smoothing > 0f)
-        {
-            float interval = Math.Clamp(_estimatedPacketIntervalSeconds, MinPacketIntervalSeconds, MaxPacketIntervalSeconds);
-            float interpT = Math.Clamp(_interpElapsedSeconds / interval, 0f, 1f);
-            if (interpT < 0.9999f)
-            {
-                for (int i = 0; i < BlendShapeNames.Count; i++)
-                {
-                    float w = Lerp(_interpFromWeights[i], _cachedFilteredWeights[i], interpT);
-                    _filteredWeights[i] = w;
-                    _lastDisplayedWeights[i] = w;
-                }
-
-                filteredHead = SlerpShortest(_interpFromHead, _cachedFilteredHead, interpT);
-                filteredEyeL = SlerpShortest(_interpFromEyeL, _cachedFilteredEyeL, interpT);
-                filteredEyeR = SlerpShortest(_interpFromEyeR, _cachedFilteredEyeR, interpT);
-                _lastDisplayedHead = filteredHead;
-                _lastDisplayedEyeL = filteredEyeL;
-                _lastDisplayedEyeR = filteredEyeR;
-
-                filteredMeasures = LerpMeasurements(_interpFromMeasures, _cachedFilteredMeasures, interpT);
-                _lastDisplayedMeasures = filteredMeasures;
-
-                if (hasAlignedLandmarks)
-                {
-                    Array.Copy(_cachedFilteredDisplacements, _filteredDisplacements, CanonicalFaceData.VertexCount);
-                    ReadOnlySpan<int> tracked = CanonicalFaceData.TrackedLandmarkIndices;
-                    for (int i = 0; i < tracked.Length; i++)
-                    {
-                        int vid = tracked[i];
-                        Vector3 v = Vector3.Lerp(_interpFromDisplacements[vid], _cachedFilteredDisplacements[vid], interpT);
-                        _filteredDisplacements[vid] = v;
-                        _lastDisplayedDisplacements[vid] = v;
-                    }
-                }
-
-                _lastDisplayedMatchesTarget = false;
-            }
-            else
-            {
-                _lastDisplayedMatchesTarget = true;
             }
         }
 
@@ -1097,26 +952,6 @@ public sealed class TrackingPipeline : ITrackingPipeline
             ? new Quaternion(-b.X, -b.Y, -b.Z, -b.W)
             : b;
         return Quaternion.Normalize(Quaternion.Slerp(a, target, t));
-    }
-
-    private static FaceMeasurements LerpMeasurements(in FaceMeasurements a, in FaceMeasurements b, float t)
-    {
-        return new FaceMeasurements(
-            EyeOpenLeft: Lerp(a.EyeOpenLeft, b.EyeOpenLeft, t),
-            EyeOpenRight: Lerp(a.EyeOpenRight, b.EyeOpenRight, t),
-            LowerLidLeft: Lerp(a.LowerLidLeft, b.LowerLidLeft, t),
-            LowerLidRight: Lerp(a.LowerLidRight, b.LowerLidRight, t),
-            JawOpen: Lerp(a.JawOpen, b.JawOpen, t),
-            LipsApart: Lerp(a.LipsApart, b.LipsApart, t),
-            UpperLipUp: Lerp(a.UpperLipUp, b.UpperLipUp, t),
-            LowerLipDown: Lerp(a.LowerLipDown, b.LowerLipDown, t),
-            MouthSide: Lerp(a.MouthSide, b.MouthSide, t),
-            CornerUpLeft: Lerp(a.CornerUpLeft, b.CornerUpLeft, t),
-            CornerUpRight: Lerp(a.CornerUpRight, b.CornerUpRight, t),
-            CornerOutLeft: Lerp(a.CornerOutLeft, b.CornerOutLeft, t),
-            CornerOutRight: Lerp(a.CornerOutRight, b.CornerOutRight, t),
-            BrowInnerLeft: Lerp(a.BrowInnerLeft, b.BrowInnerLeft, t),
-            BrowInnerRight: Lerp(a.BrowInnerRight, b.BrowInnerRight, t));
     }
 
     private static bool IsNearIdentity(Quaternion q)

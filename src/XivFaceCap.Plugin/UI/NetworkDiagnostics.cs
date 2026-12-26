@@ -159,7 +159,7 @@ public sealed class NetworkDiagnostics
         return status.State switch
         {
             TrackingConnectionState.Connected =>
-                $"GNM GLR-Small webcam tracker connected via loopback ({url}). Runs locally in your browser with camera preview OFF by default.",
+                $"MediaPipe webcam tracker connected via loopback ({url}). Runs locally in your browser at native 60 FPS with camera preview OFF by default.",
             TrackingConnectionState.Faulted =>
                 $"Could not bind loopback address {url}. Check whether another app is using port {activePort} or choose a different local port.",
             TrackingConnectionState.Stopped =>

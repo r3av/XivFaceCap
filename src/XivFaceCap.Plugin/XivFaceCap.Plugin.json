@@ -2,8 +2,8 @@
   "Author": "r3av",
   "Name": "XivFaceCap",
   "InternalName": "XivFaceCap.Plugin",
-  "Punchline": "One-click 729-point Google GNM webcam face capture for GPose.",
-  "Description": "Tracks 729 facial landmarks and uncertainty sigmas locally in your browser using Google GNM GLR-Small (WebGPU with WASM fallback), solves head pose and iris gaze via weighted LM-PnP, applies GNM wink and selective jaw smoothing, and drives Dawntrail GPose facial rigs using Posegraph's geometric solver.",
+  "Punchline": "Native 60 FPS MediaPipe face, upper-body, and hand capture for GPose.",
+  "Description": "Runs Google MediaPipe Face, Pose, and Hand Landmarkers locally in parallel browser Web Workers at native 60 FPS, streaming compact binary packets over 127.0.0.1 loopback to drive Dawntrail GPose facial, torso, arm, and finger rigs with Posegraph's geometric solver and GNM OpenXR displacements.",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
   "Tags": [

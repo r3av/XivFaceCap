@@ -33,11 +33,23 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
     public const int BinaryV2PoseSectionBytes = BodyPoseFrame.LandmarkCount * 4 * sizeof(float);
     public const int BinaryV2HandSectionBytes = HandLandmarksFrame.LandmarkCount * 3 * sizeof(float);
     public const int BinaryV2MaxFrameBytes = BinaryV2HeaderBytes + BinaryV2FaceSectionBytes + BinaryV2PoseSectionBytes + (BinaryV2HandSectionBytes * 2);
+    public const int ProtocolVersionV3 = 3;
+    public const int BinaryV3HeaderBytes = 24;
+    public const ushort BinaryV3FlagHasFace = 0x01;
+    public const ushort BinaryV3FlagHasPose = 0x02;
+    public const ushort BinaryV3FlagHasLeftHand = 0x04;
+    public const ushort BinaryV3FlagHasRightHand = 0x08;
+    public const ushort BinaryV3FlagHasEyes = 0x10;
+    public const ushort BinaryV3ValidFlagsMask = BinaryV3FlagHasFace | BinaryV3FlagHasPose | BinaryV3FlagHasLeftHand | BinaryV3FlagHasRightHand | BinaryV3FlagHasEyes;
+    public const int BinaryV3FaceSectionBytes = (BlendShapeNames.Count + 4) * sizeof(float);
+    public const int BinaryV3EyesSectionBytes = 8 * sizeof(float);
+    public const int BinaryV3MaxFrameBytes = BinaryV3HeaderBytes + BinaryV3FaceSectionBytes + BinaryV3EyesSectionBytes + BinaryV2PoseSectionBytes + (BinaryV2HandSectionBytes * 2);
 
     private const string WebSocketMagicGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private const string HealthJson = "{\"status\":\"ok\",\"protocolVersion\":1,\"wsPath\":\"/ws\"}";
     private static readonly byte[] BinaryMagic = "XFC1"u8.ToArray();
     private static readonly byte[] BinaryV2Magic = "XFC2"u8.ToArray();
+    private static readonly byte[] BinaryV3Magic = "XFC3"u8.ToArray();
     private static readonly float[] ZeroWeights = new float[BlendShapeNames.Count];
     private static readonly byte[] StatusConnectedBytes = "{\"v\":1,\"type\":\"status\",\"connected\":true}"u8.ToArray();
     private static readonly ReadOnlyMemory<byte> HeaderTerminator = "\r\n\r\n"u8.ToArray();
@@ -377,6 +389,11 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
     public static bool TryParseBinaryFrame(ReadOnlySpan<byte> payload, long fallbackTimestampUtcTicks, out FaceTrackingFrame? frame)
     {
         frame = null;
+        if (payload.Length >= 4 && payload[..4].SequenceEqual(BinaryV3Magic))
+        {
+            return TryParseBinaryFrameV3(payload, fallbackTimestampUtcTicks, out frame);
+        }
+
         if (payload.Length >= 4 && payload[..4].SequenceEqual(BinaryV2Magic))
         {
             return TryParseBinaryFrameV2(payload, fallbackTimestampUtcTicks, out frame);
@@ -625,6 +642,193 @@ public sealed class WebSocketTrackerServer : IFaceTrackingSource
         }
 
         return HandLandmarksFrame.TryCreate(pts, out hand);
+    }
+
+    private static bool TryParseBinaryFrameV3(ReadOnlySpan<byte> payload, long fallbackTimestampUtcTicks, out FaceTrackingFrame? frame)
+    {
+        frame = null;
+        if (payload.Length < BinaryV3HeaderBytes || payload.Length > MaxWebSocketFrameBytes)
+        {
+            return false;
+        }
+
+        ushort version = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(4, 2));
+        ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(6, 2));
+        if (version != ProtocolVersionV3 || flags == 0 || (flags & ~BinaryV3ValidFlagsMask) != 0)
+        {
+            return false;
+        }
+
+        long unixMs = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(8, 8));
+        long timestampUtcTicks = unixMs > 0 && unixMs <= MaxUnixMilliseconds
+            ? DateTimeOffset.FromUnixTimeMilliseconds(unixMs).UtcTicks
+            : fallbackTimestampUtcTicks;
+
+        float imageWidth = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(16, 4));
+        float imageHeight = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(20, 4));
+        if (!float.IsFinite(imageWidth) || imageWidth < 0f || !float.IsFinite(imageHeight) || imageHeight < 0f)
+        {
+            return false;
+        }
+
+        bool hasFace = (flags & BinaryV3FlagHasFace) != 0;
+        bool hasEyes = (flags & BinaryV3FlagHasEyes) != 0;
+        bool hasPose = (flags & BinaryV3FlagHasPose) != 0;
+        bool hasLeftHand = (flags & BinaryV3FlagHasLeftHand) != 0;
+        bool hasRightHand = (flags & BinaryV3FlagHasRightHand) != 0;
+
+        int expectedLength = BinaryV3HeaderBytes
+            + (hasFace ? BinaryV3FaceSectionBytes : 0)
+            + (hasEyes ? BinaryV3EyesSectionBytes : 0)
+            + (hasPose ? BinaryV2PoseSectionBytes : 0)
+            + (hasLeftHand ? BinaryV2HandSectionBytes : 0)
+            + (hasRightHand ? BinaryV2HandSectionBytes : 0);
+
+        if (payload.Length != expectedLength)
+        {
+            return false;
+        }
+
+        int offset = BinaryV3HeaderBytes;
+        float[] weights = ZeroWeights;
+        Quaternion headRotation = Quaternion.Identity;
+        if (hasFace)
+        {
+            weights = new float[BlendShapeNames.Count];
+            for (int i = 0; i < BlendShapeNames.Count; i++)
+            {
+                float w = BinaryPrimitives.ReadSingleLittleEndian(payload.Slice(offset + (i * 4), 4));
+                if (!float.IsFinite(w))
+                {
+                    return false;
+                }
+
+                weights[i] = Math.Clamp(w, 0f, 1f);
+            }
+
+            if (!TryReadUnitQuaternion(payload.Slice(offset + (BlendShapeNames.Count * 4), 16), out headRotation))
+            {
+                return false;
+            }
+
+            offset += BinaryV3FaceSectionBytes;
+        }
+
+        Quaternion leftEyeRotation = Quaternion.Identity;
+        Quaternion rightEyeRotation = Quaternion.Identity;
+        if (hasEyes)
+        {
+            if (!TryReadUnitQuaternion(payload.Slice(offset, 16), out leftEyeRotation) ||
+                !TryReadUnitQuaternion(payload.Slice(offset + 16, 16), out rightEyeRotation))
+            {
+                return false;
+            }
+
+            offset += BinaryV3EyesSectionBytes;
+        }
+
+        BodyPoseFrame? bodyPose = null;
+        if (hasPose)
+        {
+            if (!TryReadPoseSection(payload.Slice(offset, BinaryV2PoseSectionBytes), out bodyPose))
+            {
+                return false;
+            }
+
+            offset += BinaryV2PoseSectionBytes;
+        }
+
+        HandLandmarksFrame? leftHand = null;
+        if (hasLeftHand)
+        {
+            if (!TryReadHandSection(payload.Slice(offset, BinaryV2HandSectionBytes), out leftHand))
+            {
+                return false;
+            }
+
+            offset += BinaryV2HandSectionBytes;
+        }
+
+        HandLandmarksFrame? rightHand = null;
+        if (hasRightHand)
+        {
+            if (!TryReadHandSection(payload.Slice(offset, BinaryV2HandSectionBytes), out rightHand))
+            {
+                return false;
+            }
+        }
+
+        frame = FaceTrackingFrame.Create(
+            weights,
+            headRotation,
+            leftEyeRotation,
+            rightEyeRotation,
+            timestampUtcTicks,
+            TrackingSourceKind.BrowserWebcam,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            hasExplicitHeadRotation: hasFace,
+            bodyPose: bodyPose,
+            leftHand: leftHand,
+            rightHand: rightHand);
+        return true;
+    }
+
+    private static bool TryReadUnitQuaternion(ReadOnlySpan<byte> section, out Quaternion quaternion)
+    {
+        quaternion = Quaternion.Identity;
+        float x = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(0, 4));
+        float y = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(4, 4));
+        float z = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(8, 4));
+        float w = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(12, 4));
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z) || !float.IsFinite(w))
+        {
+            return false;
+        }
+
+        float lenSq = (x * x) + (y * y) + (z * z) + (w * w);
+        if (!float.IsFinite(lenSq) || lenSq < 1e-8f)
+        {
+            return false;
+        }
+
+        float invLen = 1f / MathF.Sqrt(lenSq);
+        x *= invLen;
+        y *= invLen;
+        z *= invLen;
+        w *= invLen;
+        if (w < 0f)
+        {
+            x = -x;
+            y = -y;
+            z = -z;
+            w = -w;
+        }
+
+        quaternion = new Quaternion(x, y, z, w);
+        return true;
+    }
+
+    private static bool TryReadPoseSection(ReadOnlySpan<byte> section, out BodyPoseFrame? bodyPose)
+    {
+        bodyPose = null;
+        Span<PoseLandmark3D> posePts = stackalloc PoseLandmark3D[BodyPoseFrame.LandmarkCount];
+        for (int i = 0; i < BodyPoseFrame.LandmarkCount; i++)
+        {
+            int off = i * 16;
+            float x = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(off, 4));
+            float y = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(off + 4, 4));
+            float z = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(off + 8, 4));
+            float vis = BinaryPrimitives.ReadSingleLittleEndian(section.Slice(off + 12, 4));
+            if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z) || !float.IsFinite(vis))
+            {
+                return false;
+            }
+
+            posePts[i] = new PoseLandmark3D(new Vector3(x, y, z), Math.Clamp(vis, 0f, 1f));
+        }
+
+        return BodyPoseFrame.TryCreate(posePts, out bodyPose);
     }
 
     private static bool TryReadBlendShapes(ref Utf8JsonReader reader, float[] weights)
