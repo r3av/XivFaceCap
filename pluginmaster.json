@@ -1,0 +1,34 @@
+[
+  {
+    "Author": "r3av",
+    "Name": "XivFaceCap",
+    "InternalName": "XivFaceCap.Plugin",
+    "AssemblyVersion": "2.2.0.0",
+    "Description": "Captures your face natively in-process at true hardware 60 FPS using Windows MediaFoundation (with Manual Exposure and Low-Light Compensation OFF controls) and ONNX Runtime MediaPipe models, or from iFacialMocap / VMC OSC. Drives Dawntrail GPose + Brio actors and a live borderless chroma-key OBS Stream Rig window via Havok .pap Posegraph rigs and GNM OpenXR displacements.",
+    "ApplicableVersion": "any",
+    "RepoUrl": "https://github.com/r3av/XivFaceCap",
+    "Tags": [
+      "gpose",
+      "face",
+      "vtuber",
+      "gnm",
+      "webcam",
+      "obs",
+      "tracking"
+    ],
+    "DalamudApiLevel": 15,
+    "LoadRequiredState": 0,
+    "LoadSync": false,
+    "CanUnloadAsync": false,
+    "LoadPriority": 0,
+    "Punchline": "In-process 60 FPS native webcam & iPhone face capture with Posegraph rigs and an OBS Stream Rig.",
+    "AcceptsFeedback": true,
+    "IsHide": false,
+    "IsTestingExclusive": false,
+    "DownloadCount": 0,
+    "LastUpdate": 1798276039,
+    "DownloadLinkInstall": "https://github.com/r3av/XivFaceCap/releases/download/latest/latest.zip",
+    "DownloadLinkUpdate": "https://github.com/r3av/XivFaceCap/releases/download/latest/latest.zip",
+    "DownloadLinkTesting": "https://github.com/r3av/XivFaceCap/releases/download/latest/latest.zip"
+  }
+]
