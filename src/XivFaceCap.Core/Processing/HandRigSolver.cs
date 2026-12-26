@@ -4,9 +4,10 @@ using XivFaceCap.Core.Model;
 namespace XivFaceCap.Core.Processing;
 
 /// <summary>
-/// Pure .NET 10 BCL solver converting MediaPipe 21-point 3D world hand landmarks and VMC OSC
-/// local bone quaternions into smoothed, mirrored, presence-ramped finger curl/splay targets,
-/// wrist orientations, head-relative 3D wrist offsets, and analytic 2-bone arm IK solutions.
+/// Pure .NET 10 BCL solver converting MediaPipe Holistic Pose (33-pt 3D world landmarks),
+/// MediaPipe 21-point 3D world hand landmarks, and VMC OSC local bone quaternions into smoothed,
+/// mirrored, smoothly eased finger curl/splay targets, wrist orientations, optional spine lean,
+/// pose-driven direct arms, and analytic 2-bone arm IK fallback solutions.
 /// </summary>
 public sealed class HandRigSolver
 {
@@ -24,6 +25,16 @@ public sealed class HandRigSolver
     private const float ForearmTwistMaxRad = 85f * DegToRad;
     private const float ForearmTwistShare = 0.50f;
     public const float WristMaxDeviationRad = 75f * DegToRad;
+
+    private const float SpinePitchMinRad = -15f * DegToRad;
+    private const float SpinePitchMaxRad = 20f * DegToRad;
+    private const float SpineYawMaxRad = 20f * DegToRad;
+    private const float SpineRollMaxRad = 15f * DegToRad;
+
+    private const float MinPoseShoulderElbowVisibility = 0.45f;
+    private const float MinPoseWristVisibility = 0.40f;
+    private const float HipPitchVisStart = 0.35f;
+    private const float HipPitchVisFull = 0.70f;
 
     private const float McpCurlMinRad = -12f * DegToRad;
     private const float McpCurlMaxRad = 95f * DegToRad;
@@ -45,9 +56,13 @@ public sealed class HandRigSolver
     private const float WristOffsetMaxZ = 0.48f;
     private const float DefaultSeatedHeadDepthMeters = 0.55f;
 
-    private const float RampUpSeconds = 0.15f;
-    private const float GraceHoldSeconds = 0.25f;
-    private const float RampDownSeconds = 0.35f;
+    public const float RampUpSeconds = 0.25f;
+    public const float GraceHoldSeconds = 0.55f;
+    private const float FingerRelaxGraceSeconds = 0.30f;
+    private const float FingerRelaxEaseSeconds = 0.65f;
+    private const float HoldFingerRelaxSeconds = 0.80f;
+    private const float ReacquireTriggerMissingSeconds = 0.08f;
+    private const float ReacquireBlendSeconds = 0.25f;
 
     private const float MaxMinCutoff = 6.0f;
     private const float MinMinCutoff = 0.6f;
@@ -62,8 +77,13 @@ public sealed class HandRigSolver
     private const float PacketIntervalEmaAlpha = 0.2f;
 
     private static readonly Vector3 RestThumbDirInPalm = Vector3.Normalize(new Vector3(0.72f, -0.48f, 0.50f));
+    private static readonly ArmIkTarget RelaxedLeftArmDirect = BuildRelaxedArmTarget(isLeft: true, useDirectArmRotations: true);
+    private static readonly ArmIkTarget RelaxedRightArmDirect = BuildRelaxedArmTarget(isLeft: false, useDirectArmRotations: true);
+    private static readonly ArmIkTarget RelaxedLeftArmIk = BuildRelaxedArmTarget(isLeft: true, useDirectArmRotations: false);
+    private static readonly ArmIkTarget RelaxedRightArmIk = BuildRelaxedArmTarget(isLeft: false, useDirectArmRotations: false);
 
     // Presence ramp state
+    private readonly PresenceChannel _spinePresence = new();
     private readonly PresenceChannel _leftHandPresence = new();
     private readonly PresenceChannel _rightHandPresence = new();
     private readonly PresenceChannel _leftArmPresence = new();
@@ -71,11 +91,23 @@ public sealed class HandRigSolver
     private readonly PresenceChannel _leftWristPresence = new();
     private readonly PresenceChannel _rightWristPresence = new();
 
-    // Per-side One Euro filters
+    // Per-side One Euro filters & drop/reacquire state
+    private readonly QuatFilter _spineFilter = new();
     private readonly HandFilter _leftHandFilter = new();
     private readonly HandFilter _rightHandFilter = new();
     private readonly ArmFilter _leftArmFilter = new();
     private readonly ArmFilter _rightArmFilter = new();
+
+    // Spine neutral calibration state
+    private bool _isCalibrating;
+    private bool _hasSpineCalibration;
+    private float _neutralSpinePitch;
+    private float _neutralSpineYaw;
+    private float _neutralSpineRoll;
+    private float _calibPitchSum;
+    private float _calibYawSum;
+    private float _calibRollSum;
+    private int _calibSampleCount;
 
     // Packet interpolation state
     private long _lastProcessedTimestampTicks;
@@ -89,8 +121,49 @@ public sealed class HandRigSolver
     private HandPoseOutput _interpFromUnmirrored = HandPoseOutput.Empty;
     private HandPoseOutput _lastDisplayedUnmirrored = HandPoseOutput.Empty;
 
+    public void BeginCalibration()
+    {
+        _isCalibrating = true;
+        _calibPitchSum = 0f;
+        _calibYawSum = 0f;
+        _calibRollSum = 0f;
+        _calibSampleCount = 0;
+    }
+
+    public void FinalizeCalibration()
+    {
+        _isCalibrating = false;
+        if (_calibSampleCount > 0)
+        {
+            float inv = 1f / _calibSampleCount;
+            _neutralSpinePitch = _calibPitchSum * inv;
+            _neutralSpineYaw = _calibYawSum * inv;
+            _neutralSpineRoll = _calibRollSum * inv;
+            _hasSpineCalibration = true;
+        }
+
+        _calibPitchSum = 0f;
+        _calibYawSum = 0f;
+        _calibRollSum = 0f;
+        _calibSampleCount = 0;
+    }
+
+    public void ResetCalibration()
+    {
+        _isCalibrating = false;
+        _hasSpineCalibration = false;
+        _neutralSpinePitch = 0f;
+        _neutralSpineYaw = 0f;
+        _neutralSpineRoll = 0f;
+        _calibPitchSum = 0f;
+        _calibYawSum = 0f;
+        _calibRollSum = 0f;
+        _calibSampleCount = 0;
+    }
+
     public void Reset()
     {
+        _spinePresence.Reset();
         _leftHandPresence.Reset();
         _rightHandPresence.Reset();
         _leftArmPresence.Reset();
@@ -98,6 +171,7 @@ public sealed class HandRigSolver
         _leftWristPresence.Reset();
         _rightWristPresence.Reset();
 
+        _spineFilter.Reset();
         _leftHandFilter.Reset();
         _rightHandFilter.Reset();
         _leftArmFilter.Reset();
@@ -119,7 +193,8 @@ public sealed class HandRigSolver
         HandTrackingSnapshot? hands,
         MacroSettings settings,
         float renderDeltaSeconds,
-        bool isFaceTrackingLost)
+        bool isFaceTrackingLost,
+        bool isCalibrating = false)
     {
         ArgumentNullException.ThrowIfNull(settings);
 
@@ -133,13 +208,23 @@ public sealed class HandRigSolver
             return HandPoseOutput.Empty;
         }
 
+        if (isCalibrating && !_isCalibrating)
+        {
+            BeginCalibration();
+        }
+        else if (!isCalibrating && _isCalibrating)
+        {
+            FinalizeCalibration();
+        }
+
         float safeRenderDelta = float.IsFinite(renderDeltaSeconds) && renderDeltaSeconds > 0f
             ? MathF.Min(renderDeltaSeconds, 0.25f)
             : 1f / 60f;
 
-        bool hasHandData = !isFaceTrackingLost && hands is not null && hands.HasAnyHand;
-        long packetTicks = hasHandData ? hands!.TimestampUtcTicks : 0L;
-        bool isNewPacket = hasHandData && (!_hasPacket || packetTicks != _lastProcessedTimestampTicks);
+        bool hasPoseData = settings.EnableHolisticPose && hands?.Pose is not null;
+        bool hasTrackingData = !isFaceTrackingLost && hands is not null && (hands.HasAnyHand || hasPoseData);
+        long packetTicks = hasTrackingData ? hands!.TimestampUtcTicks : 0L;
+        bool isNewPacket = hasTrackingData && (!_hasPacket || packetTicks != _lastProcessedTimestampTicks);
         bool freezeLost = isFaceTrackingLost && settings.TrackingLostMode == TrackingLostMode.Freeze;
 
         float filterDelta = safeRenderDelta;
@@ -172,7 +257,9 @@ public sealed class HandRigSolver
                 hands,
                 settings,
                 filterDelta,
-                isTrackingLost: false);
+                isFaceTrackingLost: false,
+                freezeLost: false,
+                isCalibrating: _isCalibrating);
 
             if (settings.HandSmoothing > 0f && previousTarget.HasAnyActive)
             {
@@ -188,13 +275,15 @@ public sealed class HandRigSolver
                 _lastDisplayedMatchesTarget = true;
             }
         }
-        else if (!hasHandData || isFaceTrackingLost)
+        else if (!hasTrackingData || isFaceTrackingLost)
         {
             _filteredUnmirrored = SolveAndFilterPacket(
                 hands: null,
                 settings,
                 safeRenderDelta,
-                isTrackingLost: freezeLost);
+                isFaceTrackingLost: isFaceTrackingLost,
+                freezeLost: freezeLost,
+                isCalibrating: false);
             _hasInterpStart = false;
             _lastDisplayedMatchesTarget = true;
         }
@@ -243,8 +332,18 @@ public sealed class HandRigSolver
             };
         }
 
+        if (!settings.EnableHolisticPose || !settings.EnableUpperBodyLean)
+        {
+            unmirrored = unmirrored with
+            {
+                SpineWeight = 0f,
+                SpineRotationDelta = Quaternion.Identity,
+            };
+        }
+
         bool anyActive =
-            unmirrored.LeftArm.ArmWeight > 1e-4f
+            unmirrored.SpineWeight > 1e-4f
+            || unmirrored.LeftArm.ArmWeight > 1e-4f
             || unmirrored.LeftArm.WristWeight > 1e-4f
             || unmirrored.RightArm.ArmWeight > 1e-4f
             || unmirrored.RightArm.WristWeight > 1e-4f
@@ -488,14 +587,18 @@ public sealed class HandRigSolver
             LeftArm: MirrorArm(input.RightArm),
             RightArm: MirrorArm(input.LeftArm),
             LeftHand: input.RightHand,
-            RightHand: input.LeftHand);
+            RightHand: input.LeftHand,
+            SpineWeight: input.SpineWeight,
+            SpineRotationDelta: TrackingPipeline.MirrorQuaternion(NormalizeOrIdentity(input.SpineRotationDelta)));
     }
 
     private HandPoseOutput SolveAndFilterPacket(
         HandTrackingSnapshot? hands,
         MacroSettings settings,
         float filterDelta,
-        bool isTrackingLost)
+        bool isFaceTrackingLost,
+        bool freezeLost,
+        bool isCalibrating)
     {
         float safeSmoothing = float.IsFinite(settings.HandSmoothing) ? Math.Clamp(settings.HandSmoothing, 0f, 1f) : 0f;
         float minCutoff = MaxMinCutoff * MathF.Pow(MinMinCutoff / MaxMinCutoff, safeSmoothing);
@@ -504,10 +607,33 @@ public sealed class HandRigSolver
 
         float depthMinCutoff = MathF.Max(minCutoff / DepthSmoothFactor, 0.25f);
         float depthBeta = beta / DepthSmoothFactor;
+        float dropFadeSeconds = Math.Clamp(settings.HandDropFadeSeconds, 0.3f, 3.0f);
 
+        PoseTrackingFrame? pose = settings.EnableHolisticPose ? hands?.Pose : null;
         FaceAnchorMetadata faceAnchor = hands?.FaceAnchor ?? FaceAnchorMetadata.Invalid;
 
+        // 1. Optional Upper-Body Spine Lean
+        bool spineVisible = false;
+        Quaternion rawSpine = Quaternion.Identity;
+        if (pose is not null && settings.EnableUpperBodyLean)
+        {
+            spineVisible = TrySolveSpine(pose.WorldLandmarks, settings.HandsGain, isCalibrating, out rawSpine);
+        }
+
+        float wSpine = _spinePresence.Step(
+            spineVisible,
+            filterDelta,
+            freezeLost,
+            GraceHoldSeconds,
+            dropFadeSeconds,
+            holdIndefinitely: false);
+        Quaternion filteredSpine = spineVisible
+            ? (bypassFilter ? _spineFilter.Bypass(rawSpine) : _spineFilter.Filter(rawSpine, minCutoff, beta, DefaultDCutoff, filterDelta))
+            : _spineFilter.LastOrIdentity;
+
+        // 2. Arms & Hands (Pose-guided direct arms with automatic fallback to 2-bone IK / VMC)
         (ArmIkTarget leftArm, HandPoseTarget leftHand) = SolveSide(
+            pose,
             hands?.LeftHand,
             hands?.VmcLeftHand,
             faceAnchor,
@@ -524,9 +650,12 @@ public sealed class HandRigSolver
             depthBeta,
             bypassFilter,
             filterDelta,
-            isTrackingLost);
+            dropFadeSeconds,
+            isFaceTrackingLost,
+            freezeLost);
 
         (ArmIkTarget rightArm, HandPoseTarget rightHand) = SolveSide(
+            pose,
             hands?.RightHand,
             hands?.VmcRightHand,
             faceAnchor,
@@ -543,20 +672,211 @@ public sealed class HandRigSolver
             depthBeta,
             bypassFilter,
             filterDelta,
-            isTrackingLost);
+            dropFadeSeconds,
+            isFaceTrackingLost,
+            freezeLost);
 
         bool hasAny =
-            leftArm.ArmWeight > 1e-4f
+            wSpine > 1e-4f
+            || leftArm.ArmWeight > 1e-4f
             || leftArm.WristWeight > 1e-4f
             || rightArm.ArmWeight > 1e-4f
             || rightArm.WristWeight > 1e-4f
             || leftHand.Weight > 1e-4f
             || rightHand.Weight > 1e-4f;
 
-        return new HandPoseOutput(hasAny, leftArm, rightArm, leftHand, rightHand);
+        return new HandPoseOutput(hasAny, leftArm, rightArm, leftHand, rightHand, wSpine, filteredSpine);
+    }
+
+    private bool TrySolveSpine(
+        ReadOnlySpan<PoseLandmark3D> lm,
+        float gain,
+        bool isCalibrating,
+        out Quaternion spineDelta)
+    {
+        spineDelta = Quaternion.Identity;
+        if (lm.Length < PoseTrackingFrame.LandmarkCount)
+        {
+            return false;
+        }
+
+        PoseLandmark3D shL = lm[11];
+        PoseLandmark3D shR = lm[12];
+        if (shL.Visibility < MinPoseShoulderElbowVisibility || shR.Visibility < MinPoseShoulderElbowVisibility)
+        {
+            return false;
+        }
+
+        Vector3 pL = MpToFfxiv(shL.Position);
+        Vector3 pR = MpToFfxiv(shR.Position);
+        if (!TryNormalize(pL - pR, out Vector3 shoulderVec))
+        {
+            return false;
+        }
+
+        float rawYaw = MathF.Atan2(-shoulderVec.Z, shoulderVec.X);
+        float horiz = MathF.Sqrt((shoulderVec.X * shoulderVec.X) + (shoulderVec.Z * shoulderVec.Z));
+        float rawRoll = MathF.Atan2(shoulderVec.Y, horiz);
+
+        float rawPitch = 0f;
+        PoseLandmark3D hipL = lm[23];
+        PoseLandmark3D hipR = lm[24];
+        float minHipVis = MathF.Min(hipL.Visibility, hipR.Visibility);
+        if (minHipVis > HipPitchVisStart)
+        {
+            float pitchBlend = Math.Clamp((minHipVis - HipPitchVisStart) / (HipPitchVisFull - HipPitchVisStart), 0f, 1f);
+            Vector3 shoulderMid = (pL + pR) * 0.5f;
+            Vector3 hipMid = (MpToFfxiv(hipL.Position) + MpToFfxiv(hipR.Position)) * 0.5f;
+            if (TryNormalize(shoulderMid - hipMid, out Vector3 upVec))
+            {
+                Vector3 upUnYawed = Vector3.Transform(upVec, Quaternion.CreateFromAxisAngle(Vector3.UnitY, -rawYaw));
+                rawPitch = MathF.Atan2(upUnYawed.Z, upUnYawed.Y) * pitchBlend;
+            }
+        }
+
+        if (isCalibrating)
+        {
+            _calibPitchSum += rawPitch;
+            _calibYawSum += rawYaw;
+            _calibRollSum += rawRoll;
+            _calibSampleCount++;
+        }
+
+        float pitchOffset = _hasSpineCalibration ? _neutralSpinePitch : 0f;
+        float yawOffset = _hasSpineCalibration ? _neutralSpineYaw : 0f;
+        float rollOffset = _hasSpineCalibration ? _neutralSpineRoll : 0f;
+        float bodyGain = Math.Clamp(gain, 0f, 1.5f);
+
+        float pitch = Math.Clamp((rawPitch - pitchOffset) * bodyGain, SpinePitchMinRad, SpinePitchMaxRad);
+        float yaw = Math.Clamp((rawYaw - yawOffset) * bodyGain, -SpineYawMaxRad, SpineYawMaxRad);
+        float roll = Math.Clamp((rawRoll - rollOffset) * bodyGain, -SpineRollMaxRad, SpineRollMaxRad);
+
+        spineDelta = EnsurePositiveW(SanitizeQuaternion(Quaternion.CreateFromYawPitchRoll(yaw, pitch, roll)));
+        return true;
+    }
+
+    private static bool TrySolvePoseArm(
+        PoseTrackingFrame pose,
+        SingleHandFrame? mpHand,
+        bool isLeft,
+        MacroSettings settings,
+        out Quaternion clavDelta,
+        out Quaternion upperRot,
+        out Quaternion forearmRot,
+        out bool wristVisible,
+        out Quaternion wristRot)
+    {
+        clavDelta = Quaternion.Identity;
+        upperRot = Quaternion.Identity;
+        forearmRot = Quaternion.Identity;
+        wristVisible = false;
+        wristRot = Quaternion.Identity;
+
+        ReadOnlySpan<PoseLandmark3D> lm = pose.WorldLandmarks;
+        if (lm.Length < PoseTrackingFrame.LandmarkCount)
+        {
+            return false;
+        }
+
+        int shIdx = isLeft ? 11 : 12;
+        int elIdx = isLeft ? 13 : 14;
+        int wrIdx = isLeft ? 15 : 16;
+
+        PoseLandmark3D sh = lm[shIdx];
+        PoseLandmark3D el = lm[elIdx];
+        PoseLandmark3D wr = lm[wrIdx];
+
+        if (sh.Visibility < MinPoseShoulderElbowVisibility || el.Visibility < MinPoseShoulderElbowVisibility)
+        {
+            return false;
+        }
+
+        Vector3 pSh = MpToFfxiv(sh.Position);
+        Vector3 pEl = MpToFfxiv(el.Position);
+        if (!TryNormalize(pEl - pSh, out Vector3 dirUpper))
+        {
+            return false;
+        }
+
+        float sideSign = isLeft ? 1f : -1f;
+        Vector3 canonDir = new(sideSign, 0f, 0f);
+        Quaternion swingOnly = FromToRotation(canonDir, dirUpper);
+        Vector3 fallbackUp = Vector3.Transform(Vector3.UnitY, swingOnly);
+
+        bool hasForearmDir = false;
+        Vector3 dirForearm = Vector3.Zero;
+        if (wr.Visibility >= MinPoseWristVisibility)
+        {
+            Vector3 pWr = MpToFfxiv(wr.Position);
+            hasForearmDir = TryNormalize(pWr - pEl, out dirForearm);
+        }
+
+        if (!hasForearmDir)
+        {
+            // Gentle natural elbow bend slightly forward & inward when wrist is occluded.
+            Vector3 gentleBend = dirUpper + new Vector3(-sideSign * 0.12f, -0.25f, 0.35f);
+            if (!TryNormalize(gentleBend, out dirForearm))
+            {
+                dirForearm = dirUpper;
+            }
+        }
+
+        Vector3 upperUp = fallbackUp;
+        Vector3 cross = Vector3.Cross(dirUpper, dirForearm);
+        float sinBend = cross.Length();
+        if (sinBend > 0.20f)
+        {
+            Vector3 poleUp = (isLeft ? -cross : cross) / sinBend;
+            if (Vector3.Dot(poleUp, fallbackUp) < 0f)
+            {
+                poleUp = Vector3.Lerp(fallbackUp, poleUp, 0.5f);
+            }
+
+            float blend = SmoothStep(0.20f, 0.55f, sinBend);
+            if (TryNormalize(Vector3.Lerp(fallbackUp, poleUp, blend), out Vector3 blendedUp))
+            {
+                upperUp = blendedUp;
+            }
+        }
+
+        upperRot = BuildLimbBasis(dirUpper, upperUp, isLeft);
+        upperRot = ClampAxialTwist(swingOnly, upperRot, dirUpper, HumeralTwistMaxRad);
+
+        float armGain = Math.Clamp(settings.HandsGain, 0f, 1.5f);
+        float clavRoll = sideSign * Math.Clamp(dirUpper.Y, 0f, 1f) * ClavicleRollMaxRad * armGain;
+        float clavYaw = -sideSign * Math.Clamp(dirUpper.Z, 0f, 1f) * ClavicleYawMaxRad * armGain;
+        clavDelta = EnsurePositiveW(SanitizeQuaternion(Quaternion.CreateFromYawPitchRoll(clavYaw, 0f, clavRoll)));
+
+        forearmRot = EnsurePositiveW(SanitizeQuaternion(FromToRotation(dirUpper, dirForearm) * upperRot));
+
+        if (settings.EnableWristRotation)
+        {
+            if (mpHand is not null && TryComputeMediaPipeHandFrame(mpHand.WorldLandmarks, isLeft, out Vector3 handOut, out Vector3 palmBack))
+            {
+                Vector3 baseForearmUp = Vector3.Transform(Vector3.UnitY, forearmRot);
+                float twist = SignedAngleAroundAxis(baseForearmUp, palmBack, dirForearm);
+                if (float.IsFinite(twist))
+                {
+                    float clampedTwist = Math.Clamp(twist, -ForearmTwistMaxRad, ForearmTwistMaxRad) * ForearmTwistShare;
+                    forearmRot = EnsurePositiveW(SanitizeQuaternion(Quaternion.CreateFromAxisAngle(dirForearm, clampedTwist) * forearmRot));
+                }
+
+                wristVisible = true;
+                wristRot = ClampRelativeAngle(forearmRot, BuildLimbBasis(handOut, palmBack, isLeft), WristMaxDeviationRad);
+            }
+            else
+            {
+                // Keep wrist relaxed straight along the live forearm when fine hand landmarks drop.
+                wristVisible = true;
+                wristRot = forearmRot;
+            }
+        }
+
+        return true;
     }
 
     private static (ArmIkTarget Arm, HandPoseTarget Hand) SolveSide(
+        PoseTrackingFrame? pose,
         SingleHandFrame? mpHand,
         VmcHandSideData? vmcHand,
         FaceAnchorMetadata faceAnchor,
@@ -573,10 +893,13 @@ public sealed class HandRigSolver
         float depthBeta,
         bool bypassFilter,
         float filterDelta,
-        bool isTrackingLost)
+        float dropFadeSeconds,
+        bool isFaceTrackingLost,
+        bool freezeLost)
     {
-        bool useVmc = mpHand is null && vmcHand is not null && vmcHand.HasAnyBone;
+        bool useVmc = mpHand is null && pose is null && vmcHand is not null && vmcHand.HasAnyBone;
 
+        bool poseArmActive = false;
         bool handVisible = false;
         bool wristVisible = false;
         bool armVisible = false;
@@ -589,19 +912,41 @@ public sealed class HandRigSolver
         Quaternion rawForearm = Quaternion.Identity;
         Quaternion rawWrist = Quaternion.Identity;
 
+        if (pose is not null && settings.EnableArmFollow)
+        {
+            poseArmActive = TrySolvePoseArm(
+                pose,
+                mpHand,
+                isLeft,
+                settings,
+                out rawClavicle,
+                out rawUpper,
+                out rawForearm,
+                out wristVisible,
+                out rawWrist);
+            if (poseArmActive)
+            {
+                armVisible = true;
+                useDirectArmRotations = true;
+            }
+        }
+
         if (mpHand is not null)
         {
             handVisible = TrySolveMediaPipeHandFingers(mpHand.WorldLandmarks, isLeft, settings.HandsGain, out rawHand);
-            if (settings.EnableWristRotation && TryComputeMediaPipeHandFrame(mpHand.WorldLandmarks, isLeft, out Vector3 handOut, out Vector3 palmBack))
+            if (!poseArmActive)
             {
-                wristVisible = true;
-                rawWrist = BuildLimbBasis(handOut, palmBack, isLeft);
-            }
+                if (settings.EnableWristRotation && TryComputeMediaPipeHandFrame(mpHand.WorldLandmarks, isLeft, out Vector3 handOut, out Vector3 palmBack))
+                {
+                    wristVisible = true;
+                    rawWrist = BuildLimbBasis(handOut, palmBack, isLeft);
+                }
 
-            if (settings.EnableArmFollow && TryComputeWristOffsetFromHead(mpHand, faceAnchor, out Vector3 offsetMeters))
-            {
-                armVisible = true;
-                rawWristOffset = offsetMeters;
+                if (settings.EnableArmFollow && TryComputeWristOffsetFromHead(mpHand, faceAnchor, out Vector3 offsetMeters))
+                {
+                    armVisible = true;
+                    rawWristOffset = offsetMeters;
+                }
             }
         }
         else if (useVmc && vmcHand is not null)
@@ -633,17 +978,32 @@ public sealed class HandRigSolver
             }
         }
 
-        float wHand = handPresence.Step(handVisible, filterDelta, isTrackingLost);
-        float wWrist = wristPresence.Step(wristVisible, filterDelta, isTrackingLost);
-        float wArm = armPresence.Step(armVisible, filterDelta, isTrackingLost);
+        // Capture previous missing/weight states before stepping channels (for smooth re-acquisition).
+        float prevArmMissing = armPresence.MissingSeconds;
+        float prevArmWeight = armPresence.Weight;
+        float prevHandMissing = handPresence.MissingSeconds;
+        float prevHandWeight = handPresence.Weight;
+        bool hadAnySideActive = armPresence.Progress > 1e-4f || wristPresence.Progress > 1e-4f || handPresence.Progress > 1e-4f;
 
-        HandPoseTarget filteredHand = handVisible
-            ? (bypassFilter
-                ? handFilter.Bypass(rawHand)
-                : handFilter.Filter(rawHand, minCutoff, beta, DefaultDCutoff, filterDelta))
-            : handFilter.Last;
-        filteredHand = filteredHand with { Weight = wHand };
+        bool fullDrop = !armVisible && !handVisible;
+        bool holdArmOnDrop = !isFaceTrackingLost
+            && fullDrop
+            && hadAnySideActive
+            && settings.HandDropMode is HandDropMode.HoldLastPose or HandDropMode.RelaxAtSides;
+        bool holdHandOnPoseOrDrop = !isFaceTrackingLost
+            && ((poseArmActive && !handVisible)
+                || (fullDrop && hadAnySideActive && settings.HandDropMode is HandDropMode.HoldLastPose or HandDropMode.RelaxAtSides));
 
+        float wArm = armPresence.Step(armVisible, filterDelta, freezeLost, GraceHoldSeconds, dropFadeSeconds, holdArmOnDrop);
+        float wWrist = wristPresence.Step(wristVisible, filterDelta, freezeLost, GraceHoldSeconds, dropFadeSeconds, holdArmOnDrop);
+        float wHand = handPresence.Step(handVisible, filterDelta, freezeLost, GraceHoldSeconds, dropFadeSeconds, holdHandOnPoseOrDrop);
+
+        if (poseArmActive && !handVisible && !isFaceTrackingLost)
+        {
+            wHand = MathF.Max(wHand, wArm);
+        }
+
+        // Arm filtering + smooth re-acquisition + drop behavior.
         Vector3 filteredOffset = armVisible && !useDirectArmRotations
             ? (bypassFilter
                 ? armFilter.Offset.Bypass(rawWristOffset)
@@ -679,7 +1039,150 @@ public sealed class HandRigSolver
             WristWeight: wWrist,
             WristModelRotation: filteredWrist);
 
-        return (armTarget, filteredHand);
+        if (armVisible)
+        {
+            if ((prevArmMissing >= ReacquireTriggerMissingSeconds || armFilter.WasRelaxing) && prevArmWeight > 0.05f)
+            {
+                armFilter.ReacquireFrom = armFilter.LastDisplayed;
+                armFilter.ReacquireElapsed = 0f;
+                armFilter.ReacquireActive = true;
+            }
+
+            armFilter.FullDropElapsed = 0f;
+            armFilter.WasRelaxing = false;
+            if (armFilter.ReacquireActive)
+            {
+                armFilter.ReacquireElapsed += filterDelta;
+                float u = Math.Clamp(armFilter.ReacquireElapsed / ReacquireBlendSeconds, 0f, 1f);
+                float blendT = SmoothStep(0f, 1f, u);
+                ArmIkTarget blended = InterpolateArm(armFilter.ReacquireFrom, armTarget, blendT);
+                armTarget = blended with { ArmWeight = wArm, WristWeight = wWrist, UseDirectArmRotations = effectiveDirect };
+                if (u >= 0.9999f)
+                {
+                    armFilter.ReacquireActive = false;
+                }
+            }
+        }
+        else if (!freezeLost && !isFaceTrackingLost && fullDrop && hadAnySideActive && settings.HandDropMode == HandDropMode.RelaxAtSides)
+        {
+            armFilter.ReacquireActive = false;
+            armFilter.FullDropElapsed += filterDelta;
+            float relaxArmT = SmoothStep(GraceHoldSeconds, GraceHoldSeconds + dropFadeSeconds, armFilter.FullDropElapsed);
+            ArmIkTarget relaxedTarget = effectiveDirect
+                ? (isLeft ? RelaxedLeftArmDirect : RelaxedRightArmDirect)
+                : (isLeft ? RelaxedLeftArmIk : RelaxedRightArmIk);
+            armTarget = InterpolateArm(armFilter.LastDisplayed, relaxedTarget, relaxArmT) with
+            {
+                ArmWeight = wArm,
+                WristWeight = wWrist,
+                UseDirectArmRotations = effectiveDirect,
+            };
+            armFilter.WasRelaxing = relaxArmT > 0.01f;
+        }
+        else
+        {
+            armFilter.ReacquireActive = false;
+            if (!freezeLost && fullDrop)
+            {
+                armFilter.FullDropElapsed += filterDelta;
+            }
+
+            armTarget = armFilter.LastDisplayed with { ArmWeight = wArm, WristWeight = wWrist, UseDirectArmRotations = effectiveDirect };
+        }
+
+        armFilter.LastDisplayed = armTarget;
+
+        // Hand filtering + smooth re-acquisition + natural relaxed finger fallbacks.
+        HandPoseTarget handTarget;
+        if (handVisible)
+        {
+            HandPoseTarget filteredHand = bypassFilter
+                ? handFilter.Bypass(rawHand)
+                : handFilter.Filter(rawHand, minCutoff, beta, DefaultDCutoff, filterDelta);
+            handTarget = filteredHand with { Weight = wHand };
+
+            if ((prevHandMissing >= ReacquireTriggerMissingSeconds || handFilter.WasRelaxing) && prevHandWeight > 0.05f)
+            {
+                handFilter.ReacquireFrom = handFilter.LastDisplayed;
+                handFilter.ReacquireElapsed = 0f;
+                handFilter.ReacquireActive = true;
+            }
+
+            handFilter.FingerRelaxElapsed = 0f;
+            handFilter.WasRelaxing = false;
+            if (handFilter.ReacquireActive)
+            {
+                handFilter.ReacquireElapsed += filterDelta;
+                float u = Math.Clamp(handFilter.ReacquireElapsed / ReacquireBlendSeconds, 0f, 1f);
+                float blendT = SmoothStep(0f, 1f, u);
+                handTarget = InterpolateHand(handFilter.ReacquireFrom, handTarget, blendT) with { Weight = wHand };
+                if (u >= 0.9999f)
+                {
+                    handFilter.ReacquireActive = false;
+                }
+            }
+        }
+        else
+        {
+            handFilter.ReacquireActive = false;
+            if (!freezeLost)
+            {
+                handFilter.FingerRelaxElapsed += filterDelta;
+            }
+
+            float relaxT = 0f;
+            if (!freezeLost && !isFaceTrackingLost)
+            {
+                if (poseArmActive)
+                {
+                    // Pose still drives the arm: smoothly relax fingers instead of snapping off.
+                    relaxT = prevHandWeight > 0.05f || handFilter.LastDisplayed.Weight > 0.05f
+                        ? SmoothStep(FingerRelaxGraceSeconds, FingerRelaxGraceSeconds + FingerRelaxEaseSeconds, handFilter.FingerRelaxElapsed)
+                        : 1f;
+                }
+                else if (hadAnySideActive && settings.HandDropMode == HandDropMode.HoldLastPose)
+                {
+                    relaxT = SmoothStep(GraceHoldSeconds, GraceHoldSeconds + HoldFingerRelaxSeconds, handFilter.FingerRelaxElapsed);
+                }
+                else if (hadAnySideActive && settings.HandDropMode is HandDropMode.RelaxAtSides or HandDropMode.SmoothReturn)
+                {
+                    relaxT = SmoothStep(GraceHoldSeconds, GraceHoldSeconds + dropFadeSeconds, handFilter.FingerRelaxElapsed);
+                }
+            }
+
+            HandPoseTarget baseHand = handFilter.Last.Weight > 1e-4f || prevHandWeight > 0.05f
+                ? handFilter.Last
+                : HandPoseTarget.RelaxedRest;
+            handTarget = relaxT > 0f
+                ? InterpolateHand(baseHand, HandPoseTarget.RelaxedRest, relaxT) with { Weight = wHand }
+                : baseHand with { Weight = wHand };
+            handFilter.WasRelaxing = relaxT > 0.01f;
+        }
+
+        handFilter.LastDisplayed = handTarget;
+        return (armTarget, handTarget);
+    }
+
+    private static ArmIkTarget BuildRelaxedArmTarget(bool isLeft, bool useDirectArmRotations)
+    {
+        float sideSign = isLeft ? 1f : -1f;
+        Vector3 dirUpper = Vector3.Normalize(new Vector3(sideSign * 0.24f, -0.96f, 0.14f));
+        Vector3 dirForearm = Vector3.Normalize(new Vector3(sideSign * 0.16f, -0.92f, 0.36f));
+        Vector3 palmBack = Vector3.Normalize(new Vector3(sideSign * 0.85f, 0.20f, 0.50f));
+
+        Quaternion upper = BuildLimbBasis(dirUpper, Vector3.UnitY, isLeft);
+        Quaternion forearm = EnsurePositiveW(SanitizeQuaternion(FromToRotation(dirUpper, dirForearm) * upper));
+        Quaternion wrist = BuildLimbBasis(dirForearm, palmBack, isLeft);
+
+        return new ArmIkTarget(
+            ArmWeight: 1f,
+            UseDirectArmRotations: useDirectArmRotations,
+            WristOffsetFromHeadMeters: new Vector3(sideSign * 0.24f, -0.58f, 0.14f),
+            ClavicleDelta: Quaternion.Identity,
+            UpperArmModelRotation: upper,
+            ForearmModelRotation: forearm,
+            WristWeight: 1f,
+            WristModelRotation: wrist);
     }
 
     private static bool TryComputeWristOffsetFromHead(
@@ -719,19 +1222,15 @@ public sealed class HandRigSolver
             headCam = new Vector3(0f, 0f, DefaultSeatedHeadDepthMeters);
         }
 
-        // Convert normalized image coords (0..1) into pixel offsets from image center.
         float wPx = faceAnchor.ImageWidth > 1 ? faceAnchor.ImageWidth : 640f;
         float hPx = faceAnchor.ImageHeight > 1 ? faceAnchor.ImageHeight : (wPx / aspect);
         float px = (hand.WristImageNorm.X - 0.5f) * wPx;
         float py = (hand.WristImageNorm.Y - 0.5f) * hPx;
 
-        // OpenGL camera coords (+X subject left / viewer right, +Y up, +Z toward camera).
-        // Image +Y is down, so flip Y sign when unprojecting.
         float xHand = (px * handDepth) / fx;
         float yHand = (-py * handDepth) / fx;
         float dx = xHand - headCam.X;
         float dy = yHand - headCam.Y;
-        // Hand closer to camera (smaller handDepth) => forward (+Z) offset in front of head.
         float dz = headCam.Z - handDepth;
 
         offsetMeters = new Vector3(
@@ -965,11 +1464,11 @@ public sealed class HandRigSolver
             ArmWeight: src.ArmWeight,
             UseDirectArmRotations: src.UseDirectArmRotations,
             WristOffsetFromHeadMeters: new Vector3(-src.WristOffsetFromHeadMeters.X, src.WristOffsetFromHeadMeters.Y, src.WristOffsetFromHeadMeters.Z),
-            ClavicleDelta: TrackingPipeline.MirrorQuaternion(src.ClavicleDelta),
-            UpperArmModelRotation: TrackingPipeline.MirrorQuaternion(src.UpperArmModelRotation),
-            ForearmModelRotation: TrackingPipeline.MirrorQuaternion(src.ForearmModelRotation),
+            ClavicleDelta: TrackingPipeline.MirrorQuaternion(NormalizeOrIdentity(src.ClavicleDelta)),
+            UpperArmModelRotation: TrackingPipeline.MirrorQuaternion(NormalizeOrIdentity(src.UpperArmModelRotation)),
+            ForearmModelRotation: TrackingPipeline.MirrorQuaternion(NormalizeOrIdentity(src.ForearmModelRotation)),
             WristWeight: src.WristWeight,
-            WristModelRotation: TrackingPipeline.MirrorQuaternion(src.WristModelRotation));
+            WristModelRotation: TrackingPipeline.MirrorQuaternion(NormalizeOrIdentity(src.WristModelRotation)));
     }
 
     private static HandPoseOutput InterpolateOutput(HandPoseOutput a, HandPoseOutput b, float t)
@@ -979,7 +1478,9 @@ public sealed class HandRigSolver
             InterpolateArm(a.LeftArm, b.LeftArm, t),
             InterpolateArm(a.RightArm, b.RightArm, t),
             InterpolateHand(a.LeftHand, b.LeftHand, t),
-            InterpolateHand(a.RightHand, b.RightHand, t));
+            InterpolateHand(a.RightHand, b.RightHand, t),
+            Lerp(a.SpineWeight, b.SpineWeight, t),
+            SlerpShortest(NormalizeOrIdentity(a.SpineRotationDelta), NormalizeOrIdentity(b.SpineRotationDelta), t));
     }
 
     private static ArmIkTarget InterpolateArm(ArmIkTarget a, ArmIkTarget b, float t)
@@ -988,11 +1489,11 @@ public sealed class HandRigSolver
             ArmWeight: Lerp(a.ArmWeight, b.ArmWeight, t),
             UseDirectArmRotations: b.UseDirectArmRotations,
             WristOffsetFromHeadMeters: Vector3.Lerp(a.WristOffsetFromHeadMeters, b.WristOffsetFromHeadMeters, t),
-            ClavicleDelta: SlerpShortest(a.ClavicleDelta, b.ClavicleDelta, t),
-            UpperArmModelRotation: SlerpShortest(a.UpperArmModelRotation, b.UpperArmModelRotation, t),
-            ForearmModelRotation: SlerpShortest(a.ForearmModelRotation, b.ForearmModelRotation, t),
+            ClavicleDelta: SlerpShortest(NormalizeOrIdentity(a.ClavicleDelta), NormalizeOrIdentity(b.ClavicleDelta), t),
+            UpperArmModelRotation: SlerpShortest(NormalizeOrIdentity(a.UpperArmModelRotation), NormalizeOrIdentity(b.UpperArmModelRotation), t),
+            ForearmModelRotation: SlerpShortest(NormalizeOrIdentity(a.ForearmModelRotation), NormalizeOrIdentity(b.ForearmModelRotation), t),
             WristWeight: Lerp(a.WristWeight, b.WristWeight, t),
-            WristModelRotation: SlerpShortest(a.WristModelRotation, b.WristModelRotation, t));
+            WristModelRotation: SlerpShortest(NormalizeOrIdentity(a.WristModelRotation), NormalizeOrIdentity(b.WristModelRotation), t));
     }
 
     private static HandPoseTarget InterpolateHand(HandPoseTarget a, HandPoseTarget b, float t)
@@ -1076,6 +1577,11 @@ public sealed class HandRigSolver
 
     private static float SmoothStep(float edge0, float edge1, float x)
     {
+        if (edge1 <= edge0)
+        {
+            return x >= edge1 ? 1f : 0f;
+        }
+
         float t = Math.Clamp((x - edge0) / (edge1 - edge0), 0f, 1f);
         return t * t * (3f - (2f * t));
     }
@@ -1161,6 +1667,11 @@ public sealed class HandRigSolver
         return EnsurePositiveW(SanitizeQuaternion(new Quaternion(x, y, z, w)));
     }
 
+    private static Quaternion NormalizeOrIdentity(Quaternion q)
+    {
+        return SanitizeQuaternion(q);
+    }
+
     private static Quaternion SanitizeQuaternion(Quaternion q)
     {
         if (!float.IsFinite(q.X) || !float.IsFinite(q.Y) || !float.IsFinite(q.Z) || !float.IsFinite(q.W))
@@ -1184,35 +1695,53 @@ public sealed class HandRigSolver
 
     private sealed class PresenceChannel
     {
-        private float _weight;
+        private float _progress;
         private float _missingSeconds;
 
-        public float Step(bool visible, float dt, bool isTrackingLost)
+        public float Progress => _progress;
+
+        public float MissingSeconds => _missingSeconds;
+
+        public float Weight => SmoothStep(0f, 1f, _progress);
+
+        public float Step(
+            bool visible,
+            float dt,
+            bool freezeLost,
+            float graceHoldSeconds,
+            float fadeSeconds,
+            bool holdIndefinitely)
         {
-            if (visible && !isTrackingLost)
+            if (visible && !freezeLost)
             {
                 _missingSeconds = 0f;
-                _weight = Math.Clamp(_weight + (dt / RampUpSeconds), 0f, 1f);
+                _progress = Math.Clamp(_progress + (dt / RampUpSeconds), 0f, 1f);
             }
-            else if (isTrackingLost)
+            else if (freezeLost)
             {
-                _missingSeconds = GraceHoldSeconds;
+                _missingSeconds = graceHoldSeconds;
+            }
+            else if (holdIndefinitely && _progress > 1e-4f)
+            {
+                _missingSeconds += dt;
             }
             else
             {
                 _missingSeconds += dt;
-                if (_missingSeconds > GraceHoldSeconds)
+                if (_missingSeconds > graceHoldSeconds)
                 {
-                    _weight = Math.Clamp(_weight - (dt / RampDownSeconds), 0f, 1f);
+                    float fadeDt = MathF.Min(dt, _missingSeconds - graceHoldSeconds);
+                    float safeFade = MathF.Max(fadeSeconds, 0.05f);
+                    _progress = Math.Clamp(_progress - (fadeDt / safeFade), 0f, 1f);
                 }
             }
 
-            return _weight;
+            return SmoothStep(0f, 1f, _progress);
         }
 
         public void Reset()
         {
-            _weight = 0f;
+            _progress = 0f;
             _missingSeconds = 0f;
         }
     }
@@ -1338,6 +1867,18 @@ public sealed class HandRigSolver
 
         public bool LastUseDirect { get; set; }
 
+        public ArmIkTarget LastDisplayed { get; set; } = ArmIkTarget.Empty;
+
+        public ArmIkTarget ReacquireFrom { get; set; } = ArmIkTarget.Empty;
+
+        public float ReacquireElapsed { get; set; }
+
+        public bool ReacquireActive { get; set; }
+
+        public float FullDropElapsed { get; set; }
+
+        public bool WasRelaxing { get; set; }
+
         public void Reset()
         {
             Offset.Reset();
@@ -1346,6 +1887,12 @@ public sealed class HandRigSolver
             Forearm.Reset();
             Wrist.Reset();
             LastUseDirect = false;
+            LastDisplayed = ArmIkTarget.Empty;
+            ReacquireFrom = ArmIkTarget.Empty;
+            ReacquireElapsed = 0f;
+            ReacquireActive = false;
+            FullDropElapsed = 0f;
+            WasRelaxing = false;
         }
     }
 
@@ -1399,6 +1946,18 @@ public sealed class HandRigSolver
         private readonly FingerFilter _pinky = new();
 
         public HandPoseTarget Last { get; private set; } = HandPoseTarget.Empty;
+
+        public HandPoseTarget LastDisplayed { get; set; } = HandPoseTarget.Empty;
+
+        public HandPoseTarget ReacquireFrom { get; set; } = HandPoseTarget.Empty;
+
+        public float ReacquireElapsed { get; set; }
+
+        public bool ReacquireActive { get; set; }
+
+        public float FingerRelaxElapsed { get; set; }
+
+        public bool WasRelaxing { get; set; }
 
         public HandPoseTarget Bypass(HandPoseTarget t)
         {
@@ -1457,6 +2016,12 @@ public sealed class HandRigSolver
             _ring.Reset();
             _pinky.Reset();
             Last = HandPoseTarget.Empty;
+            LastDisplayed = HandPoseTarget.Empty;
+            ReacquireFrom = HandPoseTarget.Empty;
+            ReacquireElapsed = 0f;
+            ReacquireActive = false;
+            FingerRelaxElapsed = 0f;
+            WasRelaxing = false;
         }
     }
 

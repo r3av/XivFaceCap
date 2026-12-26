@@ -134,8 +134,75 @@ public readonly record struct FaceAnchorMetadata(
 }
 
 /// <summary>
-/// Immutable snapshot of optional left/right hand tracking inputs from either the native
-/// MediaPipe Hand Landmarker worker or VMC OSC.
+/// Single 3D metric pose landmark with clamped visibility and presence scores in [0, 1].
+/// Coordinates follow MediaPipe full-image orientation (+X subject left / viewer right, +Y down, +Z away).
+/// </summary>
+public readonly record struct PoseLandmark3D(
+    Vector3 Position,
+    float Visibility,
+    float Presence);
+
+/// <summary>
+/// Immutable snapshot of 33 MediaPipe BlazePose 3D world landmarks (meters, hip-centered)
+/// plus pose presence confidence.
+/// </summary>
+public sealed class PoseTrackingFrame
+{
+    public const int LandmarkCount = 33;
+
+    private readonly PoseLandmark3D[] _worldLandmarks;
+
+    private PoseTrackingFrame(PoseLandmark3D[] worldLandmarks, float confidence)
+    {
+        _worldLandmarks = worldLandmarks;
+        Confidence = confidence;
+    }
+
+    public ReadOnlySpan<PoseLandmark3D> WorldLandmarks => _worldLandmarks;
+
+    /// <summary>
+    /// Pose presence confidence clamped to [0, 1].
+    /// </summary>
+    public float Confidence { get; }
+
+    public static bool TryCreate(
+        ReadOnlySpan<PoseLandmark3D> worldLandmarks,
+        float confidence,
+        out PoseTrackingFrame? frame)
+    {
+        frame = null;
+        if (worldLandmarks.Length != LandmarkCount)
+        {
+            return false;
+        }
+
+        var copy = new PoseLandmark3D[LandmarkCount];
+        for (int i = 0; i < LandmarkCount; i++)
+        {
+            PoseLandmark3D lm = worldLandmarks[i];
+            Vector3 p = lm.Position;
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z))
+            {
+                return false;
+            }
+
+            float vis = float.IsFinite(lm.Visibility) ? Math.Clamp(lm.Visibility, 0f, 1f) : 0f;
+            float pres = float.IsFinite(lm.Presence) ? Math.Clamp(lm.Presence, 0f, 1f) : 0f;
+            copy[i] = new PoseLandmark3D(p, vis, pres);
+        }
+
+        float safeConfidence = float.IsFinite(confidence)
+            ? Math.Clamp(confidence, 0f, 1f)
+            : 0f;
+
+        frame = new PoseTrackingFrame(copy, safeConfidence);
+        return true;
+    }
+}
+
+/// <summary>
+/// Immutable snapshot of optional left/right hand tracking inputs and optional Holistic pose
+/// from either the native MediaPipe worker or VMC OSC.
 /// </summary>
 public sealed record HandTrackingSnapshot(
     SingleHandFrame? LeftHand,
@@ -143,11 +210,16 @@ public sealed record HandTrackingSnapshot(
     VmcHandSideData? VmcLeftHand,
     VmcHandSideData? VmcRightHand,
     FaceAnchorMetadata FaceAnchor,
-    long TimestampUtcTicks)
+    long TimestampUtcTicks,
+    PoseTrackingFrame? Pose = null)
 {
     public bool HasAnyHand =>
         LeftHand is not null
         || RightHand is not null
         || (VmcLeftHand?.HasAnyBone ?? false)
         || (VmcRightHand?.HasAnyBone ?? false);
+
+    public bool HasPose => Pose is not null;
+
+    public bool HasAnyTracking => HasAnyHand || HasPose;
 }

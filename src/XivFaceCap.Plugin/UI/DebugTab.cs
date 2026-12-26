@@ -308,6 +308,17 @@ public sealed class DebugTab
             return;
         }
 
+        if (handPose.SpineWeight > 1e-4f)
+        {
+            (float spP, float spY, float spR) = TrackingPipeline.ExtractPitchYawRollDegrees(handPose.SpineRotationDelta);
+            UiHelpers.ColoredText(
+                StatusColors.Info,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Spine Lean: W={handPose.SpineWeight:0.00} | P={spP:+0.0;-0.0;0.0}° Y={spY:+0.0;-0.0;0.0}° R={spR:+0.0;-0.0;0.0}°"));
+            ImGui.Spacing();
+        }
+
         DrawHandSideDiagnostics("Left", handPose.LeftArm, handPose.LeftHand);
         ImGui.Spacing();
         DrawHandSideDiagnostics("Right", handPose.RightArm, handPose.RightHand);
@@ -315,7 +326,7 @@ public sealed class DebugTab
 
     private static void DrawHandSideDiagnostics(string label, ArmIkTarget arm, HandPoseTarget hand)
     {
-        string mode = arm.UseDirectArmRotations ? "VMC Direct" : "2-Bone IK";
+        string mode = arm.UseDirectArmRotations ? "Pose/VMC Direct" : "2-Bone IK";
         Vector3 offsetCm = arm.WristOffsetFromHeadMeters * 100f;
         const float radToDeg = 180f / MathF.PI;
 

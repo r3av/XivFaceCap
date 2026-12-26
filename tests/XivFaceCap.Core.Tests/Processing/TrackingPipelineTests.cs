@@ -576,21 +576,80 @@ public sealed class TrackingPipelineTests
             HandSmoothing = 0f,
             TrackingLostMode = TrackingLostMode.FadeToNeutral,
             TrackingLostTimeoutMs = 500,
+            HandDropFadeSeconds = 0.5f,
         };
         var enabledPipe = new TrackingPipeline(settings: enabledSettings);
-        TrackingPipelineResult enabledRes = enabledPipe.Process(frame, t0, t0, 0.2f, 1.0f);
+        TrackingPipelineResult enabledRes = enabledPipe.Process(frame, t0, t0, 0.25f, 1.0f);
         Assert.NotNull(enabledRes.HandPose);
         Assert.True(enabledRes.HandPose.HasAnyActive);
         Assert.True(enabledRes.HandPose.LeftHand.Weight > 0.9f);
 
         // Timed-out packet with FadeToNeutral must fade hands down even though frame.Hands is still non-null.
         long tLost = t0 + TimeSpan.FromMilliseconds(700).Ticks;
-        enabledPipe.Process(frame, t0, tLost, 0.25f, 1.0f);
-        enabledPipe.Process(frame, t0, tLost + TimeSpan.FromMilliseconds(250).Ticks, 0.25f, 1.0f);
-        TrackingPipelineResult fadedRes = enabledPipe.Process(frame, t0, tLost + TimeSpan.FromMilliseconds(500).Ticks, 0.25f, 1.0f);
+        TrackingPipelineResult fadedRes = enabledRes;
+        for (int i = 0; i < 6; i++)
+        {
+            fadedRes = enabledPipe.Process(frame, t0, tLost + (i * TimeSpan.FromMilliseconds(220).Ticks), 0.22f, 1.0f);
+        }
+
         Assert.True(fadedRes.IsTrackingLost);
         Assert.NotNull(fadedRes.HandPose);
         Assert.Equal(0f, fadedRes.HandPose.LeftHand.Weight, 4);
         Assert.False(fadedRes.HandPose.HasAnyActive);
+    }
+
+    [Fact]
+    public void Process_PoseOnlySnapshotAndCalibration_ForwardsSpineLean()
+    {
+        static PoseTrackingFrame MakePose(float rollRad)
+        {
+            var lm = new PoseLandmark3D[PoseTrackingFrame.LandmarkCount];
+            for (int i = 0; i < lm.Length; i++)
+            {
+                lm[i] = new PoseLandmark3D(Vector3.Zero, 0.95f, 0.95f);
+            }
+
+            Quaternion q = Quaternion.CreateFromYawPitchRoll(0f, 0f, rollRad);
+            Vector3 shL = Vector3.Transform(new Vector3(0.2f, 0.5f, 0f), q);
+            Vector3 shR = Vector3.Transform(new Vector3(-0.2f, 0.5f, 0f), q);
+            lm[11] = new PoseLandmark3D(new Vector3(shL.X, -shL.Y, -shL.Z), 0.95f, 0.95f);
+            lm[12] = new PoseLandmark3D(new Vector3(shR.X, -shR.Y, -shR.Z), 0.95f, 0.95f);
+            lm[13] = new PoseLandmark3D(new Vector3(shL.X + 0.1f, -shL.Y + 0.25f, 0f), 0.95f, 0.95f);
+            lm[15] = new PoseLandmark3D(new Vector3(shL.X + 0.1f, -shL.Y + 0.50f, -0.1f), 0.95f, 0.95f);
+            Assert.True(PoseTrackingFrame.TryCreate(lm, 0.95f, out PoseTrackingFrame? pose));
+            return pose!;
+        }
+
+        MacroSettings settings = MacroSettings.Default with
+        {
+            EnableHands = true,
+            EnableHolisticPose = true,
+            EnableUpperBodyLean = true,
+            HandSmoothing = 0f,
+        };
+        var pipe = new TrackingPipeline(settings: settings);
+        long t0 = TimeSpan.TicksPerSecond * 20;
+
+        FaceTrackingFrame MakeFrame(long t, float rollRad) => FaceTrackingFrame.Create(
+            new float[BlendShapeNames.Count],
+            Quaternion.Identity,
+            Quaternion.Identity,
+            Quaternion.Identity,
+            t,
+            TrackingSourceKind.NativeWebcam,
+            new HandTrackingSnapshot(null, null, null, null, FaceAnchorMetadata.Invalid, t, MakePose(rollRad)));
+
+        pipe.BeginCalibration(durationSeconds: 0.2);
+        pipe.Process(MakeFrame(t0, 0.12f), t0, t0, 0.1f, 1.0f);
+        pipe.Process(MakeFrame(t0 + 1_500_000, 0.12f), t0 + 1_500_000, t0 + 1_500_000, 0.15f, 1.0f);
+
+        // Pose-only snapshot (no hands) drives arms and calibrated spine cleanly.
+        TrackingPipelineResult res = pipe.Process(MakeFrame(t0 + 3_000_000, 0.12f), t0 + 3_000_000, t0 + 3_000_000, 0.1f, 1.0f);
+        Assert.NotNull(res.HandPose);
+        Assert.True(res.HandPose.HasAnyActive);
+        Assert.True(res.HandPose.LeftArm.UseDirectArmRotations);
+        Assert.True(res.HandPose.SpineWeight > 0.9f);
+        (_, _, float rollDeg) = TrackingPipeline.ExtractPitchYawRollDegrees(res.HandPose.SpineRotationDelta);
+        Assert.InRange(rollDeg, -1.0f, 1.0f);
     }
 }

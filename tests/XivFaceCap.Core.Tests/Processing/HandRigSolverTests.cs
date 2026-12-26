@@ -225,28 +225,42 @@ public sealed class HandRigSolverTests
     public void Process_PresenceRampInGraceHoldAndFadeOut_BehavesSmoothly()
     {
         var solver = new HandRigSolver();
-        MacroSettings settings = MacroSettings.Default with { EnableHands = true, HandSmoothing = 0f };
+        MacroSettings settings = MacroSettings.Default with
+        {
+            EnableHands = true,
+            HandSmoothing = 0f,
+            HandDropMode = HandDropMode.SmoothReturn,
+            HandDropFadeSeconds = 1.0f,
+        };
         long t = TimeSpan.TicksPerSecond;
         HandTrackingSnapshot snap = BuildMediaPipeSnapshot(openHand: true, new Vector2(0.7f, 0.5f), 0.4f, t);
 
-        // RampUpSeconds = 0.15s: step 0.075s -> ~0.5 weight, another 0.08s -> 1.0 weight.
-        HandPoseOutput half = solver.Process(snap, settings, 0.075f, isFaceTrackingLost: false);
-        Assert.InRange(half.LeftHand.Weight, 0.45f, 0.55f);
+        // RampUpSeconds = 0.25s with SmoothStep: at 0.125s -> progress 0.5 -> SmoothStep(0.5)=0.5.
+        HandPoseOutput half = solver.Process(snap, settings, 0.125f, isFaceTrackingLost: false);
+        Assert.Equal(0.5f, half.LeftHand.Weight, 2);
 
-        t += TimeSpan.FromMilliseconds(80).Ticks;
+        t += TimeSpan.FromMilliseconds(125).Ticks;
         snap = snap with { TimestampUtcTicks = t };
-        HandPoseOutput full = solver.Process(snap, settings, 0.08f, isFaceTrackingLost: false);
+        HandPoseOutput full = solver.Process(snap, settings, 0.125f, isFaceTrackingLost: false);
         Assert.Equal(1f, full.LeftHand.Weight, 3);
 
-        // GraceHoldSeconds = 0.25s: missing hand holds at 1.0.
-        HandPoseOutput held = solver.Process(null, settings, 0.20f, isFaceTrackingLost: false);
+        // GraceHoldSeconds = 0.55s: missing hand holds at 1.0.
+        HandPoseOutput held = solver.Process(null, settings, 0.25f, isFaceTrackingLost: false);
+        held = solver.Process(null, settings, 0.25f, isFaceTrackingLost: false);
         Assert.Equal(1f, held.LeftHand.Weight, 3);
 
-        // Beyond grace hold: ramps down over RampDownSeconds = 0.35s.
-        HandPoseOutput fading = solver.Process(null, settings, 0.225f, isFaceTrackingLost: false);
-        Assert.InRange(fading.LeftHand.Weight, 0.35f, 0.65f);
+        // Cross grace (0.55s) by 0.20s into 1.0s fade -> progress=0.80 -> SmoothStep(0.80)=0.896 (slow smooth departure).
+        HandPoseOutput earlyFade = solver.Process(null, settings, 0.25f, isFaceTrackingLost: false);
+        Assert.InRange(earlyFade.LeftHand.Weight, 0.85f, 0.94f);
 
-        HandPoseOutput gone = solver.Process(null, settings, 0.30f, isFaceTrackingLost: false);
+        // Step another 0.30s -> progress=0.50 -> SmoothStep(0.50)=0.50.
+        HandPoseOutput midFade = solver.Process(null, settings, 0.25f, isFaceTrackingLost: false);
+        midFade = solver.Process(null, settings, 0.05f, isFaceTrackingLost: false);
+        Assert.Equal(0.50f, midFade.LeftHand.Weight, 2);
+
+        // Complete fade.
+        HandPoseOutput gone = solver.Process(null, settings, 0.25f, isFaceTrackingLost: false);
+        gone = solver.Process(null, settings, 0.25f, isFaceTrackingLost: false);
         Assert.Equal(0f, gone.LeftHand.Weight, 4);
         Assert.False(gone.HasAnyActive);
     }
@@ -271,27 +285,36 @@ public sealed class HandRigSolverTests
         Assert.Equal(1f, frozen.LeftHand.Weight, 3);
         Assert.Equal(1f, frozen.LeftArm.ArmWeight, 3);
 
-        // FadeToNeutral MUST ignore stale snapshot reference when isFaceTrackingLost is true and fade to 0.
+        // FadeToNeutral MUST ignore stale snapshot reference when isFaceTrackingLost is true and fade to 0
+        // (even if HandDropMode is HoldLastPose).
         var fadeSolver = new HandRigSolver();
         MacroSettings fadeSettings = MacroSettings.Default with
         {
             EnableHands = true,
             HandSmoothing = 0f,
             TrackingLostMode = TrackingLostMode.FadeToNeutral,
+            HandDropMode = HandDropMode.HoldLastPose,
+            HandDropFadeSeconds = 0.6f,
         };
         HandPoseOutput activeFade = StepUntilRamped(fadeSolver, staleSnap, fadeSettings);
         Assert.Equal(1f, activeFade.LeftHand.Weight, 3);
 
-        // Exceed GraceHold (0.25s) + partial RampDown (0.35s).
-        HandPoseOutput fading = fadeSolver.Process(staleSnap, fadeSettings, 0.20f, isFaceTrackingLost: true);
-        fading = fadeSolver.Process(staleSnap, fadeSettings, 0.20f, isFaceTrackingLost: true);
-        Assert.True(fading.LeftHand.Weight < 0.7f && fading.LeftHand.Weight > 0.05f, $"Expected partial fade, got {fading.LeftHand.Weight}");
+        HandPoseOutput fading = HandPoseOutput.Empty;
+        for (int i = 0; i < 4; i++)
+        {
+            fading = fadeSolver.Process(staleSnap, fadeSettings, 0.2125f, isFaceTrackingLost: true);
+        }
 
-        HandPoseOutput faded = fadeSolver.Process(staleSnap, fadeSettings, 0.25f, isFaceTrackingLost: true);
-        faded = fadeSolver.Process(staleSnap, fadeSettings, 0.25f, isFaceTrackingLost: true);
-        Assert.Equal(0f, faded.LeftHand.Weight, 4);
-        Assert.Equal(0f, faded.LeftArm.ArmWeight, 4);
-        Assert.False(faded.HasAnyActive);
+        Assert.InRange(fading.LeftHand.Weight, 0.2f, 0.8f);
+
+        for (int i = 0; i < 4; i++)
+        {
+            fading = fadeSolver.Process(staleSnap, fadeSettings, 0.20f, isFaceTrackingLost: true);
+        }
+
+        Assert.Equal(0f, fading.LeftHand.Weight, 4);
+        Assert.Equal(0f, fading.LeftArm.ArmWeight, 4);
+        Assert.False(fading.HasAnyActive);
     }
 
     [Fact]
@@ -323,16 +346,216 @@ public sealed class HandRigSolverTests
         Assert.True(MathF.Abs(Quaternion.Dot(expectedWrist, mirrored.RightArm.WristModelRotation)) > 0.9999f);
     }
 
+    [Fact]
+    public void Process_HolisticPoseDrivesDirectArmsAndKeepsArmLiveWhenFingersDrop()
+    {
+        var solver = new HandRigSolver();
+        MacroSettings settings = MacroSettings.Default with
+        {
+            EnableHands = true,
+            EnableHolisticPose = true,
+            EnableArmFollow = true,
+            EnableWristRotation = true,
+            HandSmoothing = 0f,
+        };
+
+        long t = TimeSpan.TicksPerSecond;
+        PoseTrackingFrame pose = BuildPoseFrame(leftArmRaised: true, spineRollRad: 0f, spineYawRad: 0f, spinePitchRad: 0f);
+        HandTrackingSnapshot withHand = BuildMediaPipeSnapshot(openHand: false, new Vector2(0.75f, 0.4f), 0.4f, t) with { Pose = pose };
+
+        HandPoseOutput tracked = StepUntilRamped(solver, withHand, settings);
+        Assert.True(tracked.LeftArm.UseDirectArmRotations);
+        Assert.Equal(1f, tracked.LeftArm.ArmWeight, 3);
+        Assert.Equal(1f, tracked.LeftArm.WristWeight, 3);
+        Assert.Equal(1f, tracked.LeftHand.Weight, 3);
+        Assert.True(tracked.LeftHand.Index.McpCurlRad > 0.8f);
+
+        // Drop fine hand landmarks while Pose still tracks the raised arm.
+        HandPoseOutput poseOnly = HandPoseOutput.Empty;
+        for (int i = 0; i < 6; i++)
+        {
+            t += TimeSpan.FromMilliseconds(200).Ticks;
+            var snapPoseOnly = new HandTrackingSnapshot(null, null, null, null, FaceAnchorMetadata.Invalid, t, pose);
+            poseOnly = solver.Process(snapPoseOnly, settings, 0.20f, isFaceTrackingLost: false);
+        }
+
+        Assert.Equal(1f, poseOnly.LeftArm.ArmWeight, 3);
+        Assert.Equal(1f, poseOnly.LeftArm.WristWeight, 3);
+        Assert.Equal(1f, poseOnly.LeftHand.Weight, 3);
+        Assert.Equal(HandPoseTarget.RelaxedRest.Index.McpCurlRad, poseOnly.LeftHand.Index.McpCurlRad, 2);
+        Assert.Equal(HandPoseTarget.RelaxedRest.Middle.PipCurlRad, poseOnly.LeftHand.Middle.PipCurlRad, 2);
+    }
+
+    [Fact]
+    public void Process_HoldLastPoseAndRelaxAtSides_AvoidResettingToZeroWhileFaceActive()
+    {
+        long t = TimeSpan.TicksPerSecond;
+        PoseTrackingFrame pose = BuildPoseFrame(leftArmRaised: true, spineRollRad: 0f, spineYawRad: 0f, spinePitchRad: 0f);
+        HandTrackingSnapshot snap = BuildMediaPipeSnapshot(openHand: false, new Vector2(0.75f, 0.4f), 0.4f, t) with { Pose = pose };
+
+        var holdSolver = new HandRigSolver();
+        MacroSettings holdSettings = MacroSettings.Default with
+        {
+            EnableHands = true,
+            HandSmoothing = 0f,
+            HandDropMode = HandDropMode.HoldLastPose,
+            HandDropFadeSeconds = 0.8f,
+        };
+        HandPoseOutput trackedHold = StepUntilRamped(holdSolver, snap, holdSettings);
+        Assert.Equal(1f, trackedHold.LeftArm.ArmWeight, 3);
+
+        HandPoseOutput held = HandPoseOutput.Empty;
+        for (int i = 0; i < 10; i++)
+        {
+            held = holdSolver.Process(null, holdSettings, 0.20f, isFaceTrackingLost: false);
+        }
+
+        Assert.Equal(1f, held.LeftArm.ArmWeight, 3);
+        Assert.Equal(1f, held.LeftArm.WristWeight, 3);
+        Assert.Equal(1f, held.LeftHand.Weight, 3);
+        Assert.Equal(HandPoseTarget.RelaxedRest.Index.McpCurlRad, held.LeftHand.Index.McpCurlRad, 2);
+        Assert.True(MathF.Abs(Quaternion.Dot(trackedHold.LeftArm.UpperArmModelRotation, held.LeftArm.UpperArmModelRotation)) > 0.999f);
+
+        var relaxSolver = new HandRigSolver();
+        MacroSettings relaxSettings = holdSettings with { HandDropMode = HandDropMode.RelaxAtSides, HandDropFadeSeconds = 0.6f };
+        HandPoseOutput trackedRelax = StepUntilRamped(relaxSolver, snap, relaxSettings);
+
+        HandPoseOutput relaxed = HandPoseOutput.Empty;
+        for (int i = 0; i < 10; i++)
+        {
+            relaxed = relaxSolver.Process(null, relaxSettings, 0.20f, isFaceTrackingLost: false);
+        }
+
+        Assert.Equal(1f, relaxed.LeftArm.ArmWeight, 3);
+        Assert.Equal(1f, relaxed.LeftHand.Weight, 3);
+        Assert.Equal(HandPoseTarget.RelaxedRest.Index.McpCurlRad, relaxed.LeftHand.Index.McpCurlRad, 2);
+        Assert.True(MathF.Abs(Quaternion.Dot(trackedRelax.LeftArm.UpperArmModelRotation, relaxed.LeftArm.UpperArmModelRotation)) < 0.95f);
+    }
+
+    [Fact]
+    public void Process_ReacquireAfterDrop_BlendsSmoothlyInsteadOfTeleporting()
+    {
+        var solver = new HandRigSolver();
+        MacroSettings settings = MacroSettings.Default with
+        {
+            EnableHands = true,
+            HandSmoothing = 0f,
+            HandDropMode = HandDropMode.SmoothReturn,
+            HandDropFadeSeconds = 1.0f,
+        };
+
+        long t = TimeSpan.TicksPerSecond;
+        HandTrackingSnapshot fist = BuildMediaPipeSnapshot(openHand: false, new Vector2(0.7f, 0.5f), 0.4f, t);
+        HandPoseOutput fistOut = StepUntilRamped(solver, fist, settings);
+        Assert.True(fistOut.LeftHand.Index.McpCurlRad > 0.8f);
+
+        solver.Process(null, settings, 0.20f, isFaceTrackingLost: false);
+
+        t += TimeSpan.FromMilliseconds(300).Ticks;
+        HandTrackingSnapshot open = BuildMediaPipeSnapshot(openHand: true, new Vector2(0.7f, 0.5f), 0.4f, t);
+        HandPoseOutput reentered = solver.Process(open, settings, 0.05f, isFaceTrackingLost: false);
+        Assert.InRange(reentered.LeftHand.Index.McpCurlRad, 0.5f, fistOut.LeftHand.Index.McpCurlRad);
+
+        for (int i = 0; i < 6; i++)
+        {
+            t += TimeSpan.FromMilliseconds(50).Ticks;
+            reentered = solver.Process(open with { TimestampUtcTicks = t }, settings, 0.05f, isFaceTrackingLost: false);
+        }
+
+        Assert.True(reentered.LeftHand.Index.McpCurlRad < 0.15f);
+    }
+
+    [Fact]
+    public void Process_SpineLean_CalibratesNeutralAndMirrors()
+    {
+        var solver = new HandRigSolver();
+        MacroSettings settings = MacroSettings.Default with
+        {
+            EnableHands = true,
+            EnableHolisticPose = true,
+            EnableUpperBodyLean = true,
+            HandSmoothing = 0f,
+            MirrorMode = false,
+        };
+
+        long t = TimeSpan.TicksPerSecond;
+        PoseTrackingFrame neutralTilted = BuildPoseFrame(leftArmRaised: false, spineRollRad: 0.12f, spineYawRad: 0f, spinePitchRad: 0f);
+        var neutralSnap = new HandTrackingSnapshot(null, null, null, null, FaceAnchorMetadata.Invalid, t, neutralTilted);
+
+        solver.BeginCalibration();
+        for (int i = 0; i < 6; i++)
+        {
+            t += TimeSpan.FromMilliseconds(50).Ticks;
+            solver.Process(neutralSnap with { TimestampUtcTicks = t }, settings, 0.05f, isFaceTrackingLost: false, isCalibrating: true);
+        }
+
+        solver.FinalizeCalibration();
+
+        HandPoseOutput afterCalib = solver.Process(neutralSnap with { TimestampUtcTicks = t + 500_000 }, settings, 0.05f, isFaceTrackingLost: false);
+        Assert.True(afterCalib.SpineWeight > 0.99f);
+        (_, _, float rollAfterCalib) = TrackingPipeline.ExtractPitchYawRollDegrees(afterCalib.SpineRotationDelta);
+        Assert.InRange(rollAfterCalib, -1.0f, 1.0f);
+
+        PoseTrackingFrame leaned = BuildPoseFrame(leftArmRaised: false, spineRollRad: 0.27f, spineYawRad: 0f, spinePitchRad: 0f);
+        var leanedSnap = new HandTrackingSnapshot(null, null, null, null, FaceAnchorMetadata.Invalid, t + 1_000_000, leaned);
+        HandPoseOutput unmirrored = solver.Process(leanedSnap, settings, 0.05f, isFaceTrackingLost: false);
+        HandPoseOutput mirrored = solver.Process(leanedSnap, settings with { MirrorMode = true }, 0.05f, isFaceTrackingLost: false);
+
+        (_, _, float rollU) = TrackingPipeline.ExtractPitchYawRollDegrees(unmirrored.SpineRotationDelta);
+        (_, _, float rollM) = TrackingPipeline.ExtractPitchYawRollDegrees(mirrored.SpineRotationDelta);
+        Assert.True(MathF.Abs(rollU) > 5f, $"Expected non-trivial spine roll, got {rollU}");
+        Assert.Equal(-rollU, rollM, 2);
+    }
+
     private static HandPoseOutput StepUntilRamped(HandRigSolver solver, HandTrackingSnapshot snap, MacroSettings settings)
     {
         HandPoseOutput output = HandPoseOutput.Empty;
         long ticks = snap.TimestampUtcTicks;
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < 8; i++)
         {
-            output = solver.Process(snap with { TimestampUtcTicks = ticks + (i * TimeSpan.FromMilliseconds(33).Ticks) }, settings, 0.05f, isFaceTrackingLost: false);
+            output = solver.Process(snap with { TimestampUtcTicks = ticks + (i * TimeSpan.FromMilliseconds(40).Ticks) }, settings, 0.05f, isFaceTrackingLost: false);
         }
 
         return output;
+    }
+
+    private static PoseTrackingFrame BuildPoseFrame(bool leftArmRaised, float spineRollRad, float spineYawRad, float spinePitchRad)
+    {
+        var lm = new PoseLandmark3D[PoseTrackingFrame.LandmarkCount];
+        for (int i = 0; i < lm.Length; i++)
+        {
+            lm[i] = new PoseLandmark3D(Vector3.Zero, 0.9f, 0.9f);
+        }
+
+        Quaternion spineRotFfxiv = Quaternion.CreateFromYawPitchRoll(spineYawRad, spinePitchRad, spineRollRad);
+        Vector3 shL = Vector3.Transform(new Vector3(0.20f, 0.50f, 0f), spineRotFfxiv);
+        Vector3 shR = Vector3.Transform(new Vector3(-0.20f, 0.50f, 0f), spineRotFfxiv);
+        Vector3 hipL = new(0.12f, 0f, 0f);
+        Vector3 hipR = new(-0.12f, 0f, 0f);
+
+        static Vector3 FfxivToMp(Vector3 v) => new(v.X, -v.Y, -v.Z);
+
+        lm[11] = new PoseLandmark3D(FfxivToMp(shL), 0.95f, 0.95f);
+        lm[12] = new PoseLandmark3D(FfxivToMp(shR), 0.95f, 0.95f);
+        lm[23] = new PoseLandmark3D(FfxivToMp(hipL), 0.95f, 0.95f);
+        lm[24] = new PoseLandmark3D(FfxivToMp(hipR), 0.95f, 0.95f);
+
+        if (leftArmRaised)
+        {
+            lm[13] = new PoseLandmark3D(FfxivToMp(shL + new Vector3(0.25f, 0.10f, 0.10f)), 0.95f, 0.95f);
+            lm[15] = new PoseLandmark3D(FfxivToMp(shL + new Vector3(0.30f, 0.32f, 0.25f)), 0.95f, 0.95f);
+        }
+        else
+        {
+            lm[13] = new PoseLandmark3D(FfxivToMp(shL + new Vector3(0.05f, -0.28f, 0.02f)), 0.95f, 0.95f);
+            lm[15] = new PoseLandmark3D(FfxivToMp(shL + new Vector3(0.08f, -0.52f, 0.08f)), 0.95f, 0.95f);
+        }
+
+        lm[14] = new PoseLandmark3D(FfxivToMp(shR + new Vector3(-0.05f, -0.28f, 0.02f)), 0.95f, 0.95f);
+        lm[16] = new PoseLandmark3D(FfxivToMp(shR + new Vector3(-0.08f, -0.52f, 0.08f)), 0.95f, 0.95f);
+
+        Assert.True(PoseTrackingFrame.TryCreate(lm, 0.95f, out PoseTrackingFrame? frame));
+        return frame!;
     }
 
     private static HandTrackingSnapshot BuildMediaPipeSnapshot(bool openHand, Vector2 wristNorm, float depthMeters, long ticks)

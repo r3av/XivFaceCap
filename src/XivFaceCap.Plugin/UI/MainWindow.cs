@@ -57,10 +57,11 @@ public sealed record MainWindowCallbacks(
     Func<ResolvedGposeActor, BrioActionResult> BakeToBrio,
     Func<bool> IsStreamRigWindowOpen,
     Action<bool> SetStreamRigWindowOpen,
-    Action<bool> SetHandTrackingEnabled);
+    Action<bool> SetHandTrackingEnabled,
+    Action<bool> SetHolisticPoseEnabled);
 
 /// <summary>
-/// Primary XivFaceCap v2.0 control window with 5 streamlined tabs:
+/// Primary XivFaceCap v2.2 control window with 5 streamlined tabs:
 /// Capture, Rig &amp; Calibration, Tuning, Stream Rig (OBS), and Debug.
 /// </summary>
 public sealed class MainWindow : Window, IDisposable
@@ -100,6 +101,13 @@ public sealed class MainWindow : Window, IDisposable
     [
         "Freeze Last Pose",
         "Fade to Neutral",
+    ];
+
+    private static readonly string[] HandDropLabels =
+    [
+        "Smooth Ease to Idle",
+        "Hold Last Pose",
+        "Natural Relaxed Rest",
     ];
 
     private static readonly HotkeyOption[] HotkeyOptions =
@@ -173,7 +181,7 @@ public sealed class MainWindow : Window, IDisposable
         NetworkDiagnostics networkDiagnostics,
         ITextureProvider textureProvider,
         MainWindowCallbacks callbacks)
-        : base("XivFaceCap v2.1###XivFaceCapMain")
+        : base("XivFaceCap v2.2###XivFaceCapMain")
     {
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(gposeActorService);
@@ -589,6 +597,15 @@ public sealed class MainWindow : Window, IDisposable
         UiHelpers.HelpMarker("Runs MediaPipe Hand Landmarker on a separate ~30 FPS background thread without slowing down 60 FPS face tracking. Downloads ~8 MB Apache-2.0 ONNX models on first enable.");
 
         ImGui.BeginDisabled(!_configuration.EnableHands);
+        bool enableHolistic = _configuration.EnableHolisticPose;
+        if (ImGui.Checkbox("Holistic Pose Tracking (Arms & Body)", ref enableHolistic))
+        {
+            _callbacks.SetHolisticPoseEnabled(enableHolistic);
+        }
+
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("Adds MediaPipe Pose Landmarker (arms, shoulders, elbows, optional spine lean) and anatomical L/R hand lock so arms stay smooth even if fine fingers drop or blur. Falls back automatically to Palm Detector when pose is out of view.");
+
         int handThreads = Math.Clamp(_configuration.WebcamHandThreads, 1, 2);
         ImGui.SetNextItemWidth(160f);
         if (ImGui.SliderInt("Hand CPU Threads", ref handThreads, 1, 2))
@@ -614,6 +631,19 @@ public sealed class MainWindow : Window, IDisposable
             double handMs = webcam.HandInferenceMs;
 
             UiHelpers.StatusPill(handLabel, (leftTracked || rightTracked) ? StatusColors.Connected : StatusColors.Muted);
+            if (_configuration.EnableHolisticPose)
+            {
+                ImGui.SameLine();
+                bool poseLocked = webcam.IsPoseTracked;
+                bool holisticReady = webcam.IsHolisticActive;
+                string poseLabel = poseLocked
+                    ? "Pose Locked"
+                    : (holisticReady ? "Palm Fallback" : "No Pose");
+                UiHelpers.StatusPill(
+                    poseLabel,
+                    poseLocked ? StatusColors.Connected : (holisticReady ? StatusColors.Listening : StatusColors.Muted));
+            }
+
             ImGui.SameLine();
             UiHelpers.StatusPill(
                 string.Create(CultureInfo.InvariantCulture, $"Hand: {handFps:0.0} FPS"),
@@ -621,7 +651,7 @@ public sealed class MainWindow : Window, IDisposable
             ImGui.SameLine();
             UiHelpers.StatusPill(
                 string.Create(CultureInfo.InvariantCulture, $"Hand Infer: {handMs:0.0} ms"),
-                handMs > 0.0 && handMs <= 25.0 ? StatusColors.Connected : (handMs > 25.0 ? StatusColors.Warning : StatusColors.Muted));
+                handMs > 0.0 && handMs <= 30.0 ? StatusColors.Connected : (handMs > 30.0 ? StatusColors.Warning : StatusColors.Muted));
 
             ModelDownloadProgress handDl = webcam.HandModelDownloadProgress;
             if (handDl.IsDownloading)
@@ -639,6 +669,27 @@ public sealed class MainWindow : Window, IDisposable
             else if (!string.IsNullOrWhiteSpace(webcam.HandLastError))
             {
                 UiHelpers.ColoredText(StatusColors.Error, $"Hand Tracker Error: {webcam.HandLastError}");
+            }
+
+            if (_configuration.EnableHolisticPose)
+            {
+                ModelDownloadProgress holisticDl = webcam.HolisticModelDownloadProgress;
+                if (holisticDl.IsDownloading)
+                {
+                    ImGui.Spacing();
+                    string overlay = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Downloading {holisticDl.CurrentFileName} ({holisticDl.CompletedFiles}/{holisticDl.TotalFiles})");
+                    ImGui.ProgressBar(holisticDl.Fraction, new Vector2(-1f, 0f), overlay);
+                }
+                else if (!string.IsNullOrWhiteSpace(holisticDl.ErrorMessage))
+                {
+                    UiHelpers.ColoredText(StatusColors.Warning, $"Holistic Pose Fallback: {holisticDl.ErrorMessage}");
+                }
+                else if (!string.IsNullOrWhiteSpace(webcam.HolisticLastError))
+                {
+                    UiHelpers.ColoredText(StatusColors.Warning, $"Holistic Pose Fallback: {webcam.HolisticLastError}");
+                }
             }
         }
 
@@ -1113,14 +1164,26 @@ public sealed class MainWindow : Window, IDisposable
         }
 
         bool enableArmFollow = _configuration.EnableArmFollow;
-        if (ImGui.Checkbox("Arm Follow (2-Bone IK)", ref enableArmFollow))
+        if (ImGui.Checkbox("Arm Follow (Pose / 2-Bone IK)", ref enableArmFollow))
         {
             _configuration.EnableArmFollow = enableArmFollow;
             changed = true;
         }
 
         ImGui.SameLine();
-        UiHelpers.HelpMarker("Animates clavicles, upper arms, and forearms to follow tracked hand positions. Uncheck to keep custom GPose/Brio arm poses while still animating wrists & fingers.");
+        UiHelpers.HelpMarker("Animates clavicles, upper arms, and forearms using Holistic Pose landmarks (falling back to 2-Bone IK). Uncheck to keep custom GPose/Brio arm poses while still animating wrists & fingers.");
+
+        ImGui.BeginDisabled(!_configuration.EnableHolisticPose);
+        bool enableUpperBodyLean = _configuration.EnableUpperBodyLean;
+        if (ImGui.Checkbox("Upper Body / Spine Lean", ref enableUpperBodyLean))
+        {
+            _configuration.EnableUpperBodyLean = enableUpperBodyLean;
+            changed = true;
+        }
+
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("Subtly leans and twists the character's spine (j_sebo_a/b/c) to match your torso posture. Click Calibrate Neutral to zero a slightly angled chair or webcam.");
+        ImGui.EndDisabled();
 
         bool enableWristRotation = _configuration.EnableWristRotation;
         if (ImGui.Checkbox("Wrist Rotation", ref enableWristRotation))
@@ -1138,6 +1201,28 @@ public sealed class MainWindow : Window, IDisposable
             _configuration.HandSmoothing = handSmoothing;
             changed = true;
         }
+
+        int dropMode = Math.Clamp((int)_configuration.HandDropMode, 0, HandDropLabels.Length - 1);
+        ImGui.SetNextItemWidth(220f);
+        if (ImGui.Combo("When Hands Drop", ref dropMode, HandDropLabels, HandDropLabels.Length))
+        {
+            _configuration.HandDropMode = (HandDropMode)dropMode;
+            changed = true;
+        }
+
+        ImGui.SameLine();
+        UiHelpers.HelpMarker("Eliminates jarring snaps when hands leave frame or are occluded. While Pose sees your arms, fingers gently relax into a natural curve instead of resetting. Smooth Ease to Idle gently blends back; Hold Last Pose freezes arms and softens fingers; Natural Relaxed Rest lowers arms to relaxed sides.");
+
+        ImGui.BeginDisabled(_configuration.HandDropMode == HandDropMode.HoldLastPose);
+        float dropFadeSeconds = _configuration.HandDropFadeSeconds;
+        ImGui.SetNextItemWidth(180f);
+        if (ImGui.SliderFloat("Drop Transition Time", ref dropFadeSeconds, 0.3f, 3.0f, "%.2f s"))
+        {
+            _configuration.HandDropFadeSeconds = dropFadeSeconds;
+            changed = true;
+        }
+
+        ImGui.EndDisabled();
 
         ImGui.EndDisabled();
 
@@ -1166,7 +1251,14 @@ public sealed class MainWindow : Window, IDisposable
             _configuration.HandSmoothing = 0.5f;
             _configuration.EnableWristRotation = true;
             _configuration.EnableArmFollow = true;
-            macro = MacroSettings.Default with { EnableHands = _configuration.EnableHands };
+            _configuration.EnableUpperBodyLean = true;
+            _configuration.HandDropMode = HandDropMode.SmoothReturn;
+            _configuration.HandDropFadeSeconds = 1.4f;
+            macro = MacroSettings.Default with
+            {
+                EnableHands = _configuration.EnableHands,
+                EnableHolisticPose = _configuration.EnableHolisticPose,
+            };
             changed = true;
         }
 

@@ -482,12 +482,16 @@ public sealed unsafe class PoseHookService : IDisposable
         }
 
         int totalApplied = 0;
+        bool spineAppliedOnRoot = false;
         bool headAppliedOnRoot = false;
         bool armsAppliedOnRoot = false;
+        int spineRootInRoot = -1;
         int headBoneIndexInRoot = -1;
         int neckBoneIndexInRoot = -1;
         int leftArmRootInRoot = -1;
         int rightArmRootInRoot = -1;
+        Quaternion effectiveSpineDelta = Quaternion.Identity;
+        Quaternion preSpineStance = Quaternion.Identity;
         SkeletonCacheEntry? rootCache = null;
         hkArray<hkQsTransformf>* rootModelPose = null;
 
@@ -507,14 +511,39 @@ public sealed unsafe class PoseHookService : IDisposable
                     neckBoneIndexInRoot = foundNeck;
                 }
 
+                bool hasSpine = hasHands
+                    && snapshot.HandPose.SpineWeight > 1e-4f
+                    && IsNonIdentity(snapshot.HandPose.SpineRotationDelta);
+                if (hasSpine)
+                {
+                    preSpineStance = ReadStanceRotation(rootPose, rootCache, preferHara: true);
+                    int spineApplied = ApplySpineRotations(
+                        rootPose,
+                        rootCache,
+                        snapshot.HandPose.SpineWeight,
+                        snapshot.HandPose.SpineRotationDelta,
+                        out effectiveSpineDelta);
+                    if (spineApplied > 0)
+                    {
+                        spineAppliedOnRoot = true;
+                        spineRootInRoot = rootCache.HandArmRig.SpineAIdx >= 0
+                            ? rootCache.HandArmRig.SpineAIdx
+                            : rootCache.HandArmRig.SpineCIdx;
+                        totalApplied += spineApplied;
+                    }
+                }
+
                 if (hasHead && headBoneIndexInRoot >= 0)
                 {
+                    Quaternion netHeadDelta = spineAppliedOnRoot
+                        ? SanitizeQuaternion(Quaternion.Conjugate(effectiveSpineDelta) * snapshot.HeadRotationModelSpace)
+                        : snapshot.HeadRotationModelSpace;
                     headAppliedOnRoot = ApplyHeadAndNeckRotations(
                         rootPose,
                         rootCache,
                         neckBoneIndexInRoot,
                         headBoneIndexInRoot,
-                        snapshot.HeadRotationModelSpace);
+                        netHeadDelta);
                     if (headAppliedOnRoot)
                     {
                         totalApplied += neckBoneIndexInRoot >= 0 ? 2 : 1;
@@ -539,10 +568,12 @@ public sealed unsafe class PoseHookService : IDisposable
 
             if (hasHands && rootCache is not null)
             {
+                Quaternion directStance = spineAppliedOnRoot ? preSpineStance : ReadStanceRotation(rootPose, rootCache);
                 totalApplied += ApplyHandAndArmPose(
                     rootPose,
                     rootCache,
                     snapshot.HandPose,
+                    directStance,
                     out bool leftArmApplied,
                     out bool rightArmApplied);
 
@@ -563,7 +594,7 @@ public sealed unsafe class PoseHookService : IDisposable
                 }
             }
 
-            if (headAppliedOnRoot || armsAppliedOnRoot)
+            if (spineAppliedOnRoot || headAppliedOnRoot || armsAppliedOnRoot)
             {
                 rootModelPose = rootPose->ModelInSync != 0
                     ? &rootPose->ModelPose
@@ -590,7 +621,7 @@ public sealed unsafe class PoseHookService : IDisposable
             SkeletonCacheEntry? childCache = GetOrBuildSkeletonCache(pose->Skeleton);
             Quaternion eyeParentOffset = Quaternion.Identity;
 
-            if ((headAppliedOnRoot || armsAppliedOnRoot) && rootCache is not null && rootModelPose != null && childCache is not null)
+            if ((spineAppliedOnRoot || headAppliedOnRoot || armsAppliedOnRoot) && rootCache is not null && rootModelPose != null && childCache is not null)
             {
                 bool reparented = TryReparentChildPartialToRoot(
                     partial,
@@ -602,6 +633,7 @@ public sealed unsafe class PoseHookService : IDisposable
                     neckBoneIndexInRoot,
                     leftArmRootInRoot,
                     rightArmRootInRoot,
+                    spineAppliedOnRoot ? spineRootInRoot : -1,
                     out eyeParentOffset);
 
                 if (reparented)
@@ -754,10 +786,70 @@ public sealed unsafe class PoseHookService : IDisposable
         return true;
     }
 
+    private static int ApplySpineRotations(
+        hkaPose* pose,
+        SkeletonCacheEntry cache,
+        float spineWeight,
+        Quaternion spineDelta,
+        out Quaternion effectiveSpineDelta)
+    {
+        effectiveSpineDelta = Quaternion.Identity;
+        if (pose == null || hkaPose.Addresses.AccessBoneModelSpace.Value == nint.Zero)
+        {
+            return 0;
+        }
+
+        float w = Math.Clamp(spineWeight, 0f, 1f);
+        Quaternion totalDelta = SanitizeQuaternion(Quaternion.Slerp(Quaternion.Identity, spineDelta, w));
+        if (!IsNonIdentity(totalDelta))
+        {
+            return 0;
+        }
+
+        HandArmRigCache rig = cache.HandArmRig;
+        int applied = 0;
+
+        if (rig.SpineAIdx >= 0 && (uint)rig.SpineAIdx < (uint)cache.RestModelRotations.Length)
+        {
+            Quaternion part = SanitizeQuaternion(Quaternion.Slerp(Quaternion.Identity, totalDelta, 0.25f));
+            if (ApplyHeadAlignedModelRotation(pose, cache.RestModelRotations[rig.SpineAIdx], rig.SpineAIdx, part))
+            {
+                applied++;
+            }
+        }
+
+        if (rig.SpineBIdx >= 0 && (uint)rig.SpineBIdx < (uint)cache.RestModelRotations.Length)
+        {
+            Quaternion part = SanitizeQuaternion(Quaternion.Slerp(Quaternion.Identity, totalDelta, 0.30f));
+            if (ApplyHeadAlignedModelRotation(pose, cache.RestModelRotations[rig.SpineBIdx], rig.SpineBIdx, part))
+            {
+                applied++;
+            }
+        }
+
+        if (rig.SpineCIdx >= 0 && (uint)rig.SpineCIdx < (uint)cache.RestModelRotations.Length)
+        {
+            Quaternion part = SanitizeQuaternion(Quaternion.Slerp(Quaternion.Identity, totalDelta, 0.45f));
+            if (ApplyHeadAlignedModelRotation(pose, cache.RestModelRotations[rig.SpineCIdx], rig.SpineCIdx, part))
+            {
+                applied++;
+            }
+        }
+
+        if (applied > 0)
+        {
+            pose->SyncModelSpace();
+            effectiveSpineDelta = totalDelta;
+        }
+
+        return applied;
+    }
+
     private static int ApplyHandAndArmPose(
         hkaPose* pose,
         SkeletonCacheEntry cache,
         HandPoseOutput handPose,
+        Quaternion directStanceRotation,
         out bool leftArmApplied,
         out bool rightArmApplied)
     {
@@ -769,8 +861,8 @@ public sealed unsafe class PoseHookService : IDisposable
         }
 
         HandArmRigCache rig = cache.HandArmRig;
-        Quaternion stanceRotation = ReadStanceRotation(pose, cache);
-        Vector3 chestHeadAnchor = ReadChestHeadAnchor(pose, cache, stanceRotation);
+        Quaternion ikStanceRotation = ReadStanceRotation(pose, cache);
+        Vector3 chestHeadAnchor = ReadChestHeadAnchor(pose, cache, ikStanceRotation);
 
         int applied = 0;
         applied += ApplySideArmAndHand(
@@ -780,7 +872,8 @@ public sealed unsafe class PoseHookService : IDisposable
             rig.LeftHand,
             handPose.LeftArm,
             handPose.LeftHand,
-            stanceRotation,
+            directStanceRotation,
+            ikStanceRotation,
             chestHeadAnchor,
             out leftArmApplied);
 
@@ -791,7 +884,8 @@ public sealed unsafe class PoseHookService : IDisposable
             rig.RightHand,
             handPose.RightArm,
             handPose.RightHand,
-            stanceRotation,
+            directStanceRotation,
+            ikStanceRotation,
             chestHeadAnchor,
             out rightArmApplied);
 
@@ -803,9 +897,11 @@ public sealed unsafe class PoseHookService : IDisposable
         return applied;
     }
 
-    private static Quaternion ReadStanceRotation(hkaPose* pose, SkeletonCacheEntry cache)
+    private static Quaternion ReadStanceRotation(hkaPose* pose, SkeletonCacheEntry cache, bool preferHara = false)
     {
-        int refIdx = cache.HandArmRig.SpineCIdx >= 0 ? cache.HandArmRig.SpineCIdx : cache.HandArmRig.HaraIdx;
+        int refIdx = preferHara && cache.HandArmRig.HaraIdx >= 0
+            ? cache.HandArmRig.HaraIdx
+            : (cache.HandArmRig.SpineCIdx >= 0 ? cache.HandArmRig.SpineCIdx : cache.HandArmRig.HaraIdx);
         if ((uint)refIdx >= (uint)cache.RestModelRotations.Length)
         {
             return Quaternion.Identity;
@@ -853,12 +949,14 @@ public sealed unsafe class PoseHookService : IDisposable
         HandRigCache handRig,
         ArmIkTarget armTarget,
         HandPoseTarget handTarget,
-        Quaternion stanceRotation,
+        Quaternion directStanceRotation,
+        Quaternion ikStanceRotation,
         Vector3 chestHeadAnchor,
         out bool armApplied)
     {
         armApplied = false;
         int applied = 0;
+        Quaternion stanceRotation = armTarget.UseDirectArmRotations ? directStanceRotation : ikStanceRotation;
 
         if (armTarget.ArmWeight > 1e-4f && armRig.UpperArmIdx >= 0 && armRig.ForearmIdx >= 0)
         {
@@ -1162,6 +1260,7 @@ public sealed unsafe class PoseHookService : IDisposable
         int neckBoneIndexInRoot,
         int leftArmRootInRoot,
         int rightArmRootInRoot,
+        int spineRootInRoot,
         out Quaternion eyeParentOffset)
     {
         eyeParentOffset = Quaternion.Identity;
@@ -1174,7 +1273,8 @@ public sealed unsafe class PoseHookService : IDisposable
         {
             return IsBoneInHeadHierarchy(rootCache, parentIdx, headBoneIndexInRoot, neckBoneIndexInRoot)
                 || IsBoneInSubtree(rootCache, parentIdx, leftArmRootInRoot)
-                || IsBoneInSubtree(rootCache, parentIdx, rightArmRootInRoot);
+                || IsBoneInSubtree(rootCache, parentIdx, rightArmRootInRoot)
+                || IsBoneInSubtree(rootCache, parentIdx, spineRootInRoot);
         }
 
         if (childCache.RootIndices.Length == 1)
@@ -1631,6 +1731,8 @@ public sealed unsafe class PoseHookService : IDisposable
 
         return new HandArmRigCache(
             HaraIdx: Find(DawntrailHandBones.RootWaist),
+            SpineAIdx: Find(DawntrailHandBones.SpineA),
+            SpineBIdx: Find(DawntrailHandBones.SpineB),
             SpineCIdx: Find(DawntrailHandBones.SpineC),
             HeadIdx: Find(DawntrailHandBones.Head),
             LeftArm: BuildArmRig(isLeft: true, indexByName, restModelPositions, leftHand),
@@ -1869,9 +1971,12 @@ public sealed unsafe class PoseHookService : IDisposable
         ArmIkTarget rightArm = SanitizeArmTarget(raw.RightArm);
         HandPoseTarget leftHand = SanitizeHandTarget(raw.LeftHand);
         HandPoseTarget rightHand = SanitizeHandTarget(raw.RightHand);
+        float spineWeight = SanitizeUnit(raw.SpineWeight);
+        Quaternion spineDelta = SanitizeQuaternion(raw.SpineRotationDelta);
 
         bool hasAny = raw.HasAnyActive && (
-            leftArm.ArmWeight > 1e-4f
+            spineWeight > 1e-4f
+            || leftArm.ArmWeight > 1e-4f
             || leftArm.WristWeight > 1e-4f
             || rightArm.ArmWeight > 1e-4f
             || rightArm.WristWeight > 1e-4f
@@ -1879,7 +1984,7 @@ public sealed unsafe class PoseHookService : IDisposable
             || rightHand.Weight > 1e-4f);
 
         return hasAny
-            ? new HandPoseOutput(true, leftArm, rightArm, leftHand, rightHand)
+            ? new HandPoseOutput(true, leftArm, rightArm, leftHand, rightHand, spineWeight, spineDelta)
             : HandPoseOutput.Empty;
     }
 
@@ -1977,6 +2082,8 @@ public sealed unsafe class PoseHookService : IDisposable
 
     private sealed record HandArmRigCache(
         int HaraIdx,
+        int SpineAIdx,
+        int SpineBIdx,
         int SpineCIdx,
         int HeadIdx,
         ArmRigCache LeftArm,

@@ -24,7 +24,7 @@ public sealed class HotkeyBinding
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public const int CurrentVersion = 8;
+    public const int CurrentVersion = 9;
 
     public int Version { get; set; } = CurrentVersion;
 
@@ -45,8 +45,12 @@ public sealed class Configuration : IPluginConfiguration
 
     public int WebcamHandThreads { get; set; } = 2;
 
-    // Hand tracking settings (native MediaPipe Hand Landmarker ONNX or VMC OSC).
+    // Hand & Holistic Pose tracking settings (native MediaPipe ONNX or VMC OSC).
     public bool EnableHands { get; set; }
+
+    public bool EnableHolisticPose { get; set; } = true;
+
+    public bool EnableUpperBodyLean { get; set; } = true;
 
     public bool EnableWristRotation { get; set; } = true;
 
@@ -55,6 +59,10 @@ public sealed class Configuration : IPluginConfiguration
     public float HandsGain { get; set; } = 1.0f;
 
     public float HandSmoothing { get; set; } = 0.5f;
+
+    public HandDropMode HandDropMode { get; set; } = HandDropMode.SmoothReturn;
+
+    public float HandDropFadeSeconds { get; set; } = 1.4f;
 
     // Optional external tracker UDP ports.
     public int IFacialMocapPort { get; set; } = 49983;
@@ -163,6 +171,14 @@ public sealed class Configuration : IPluginConfiguration
                 WebcamHandThreads = 2;
             }
 
+            if (Version < 9)
+            {
+                EnableHolisticPose = true;
+                EnableUpperBodyLean = true;
+                HandDropMode = HandDropMode.SmoothReturn;
+                HandDropFadeSeconds = 1.4f;
+            }
+
             Version = CurrentVersion;
             dirty = true;
         }
@@ -170,6 +186,12 @@ public sealed class Configuration : IPluginConfiguration
         if (!Enum.IsDefined(ActiveSource))
         {
             ActiveSource = TrackingSourceKind.NativeWebcam;
+            dirty = true;
+        }
+
+        if (!Enum.IsDefined(HandDropMode))
+        {
+            HandDropMode = HandDropMode.SmoothReturn;
             dirty = true;
         }
 
@@ -206,6 +228,12 @@ public sealed class Configuration : IPluginConfiguration
         if (!float.IsFinite(HandSmoothing) || HandSmoothing is < 0.0f or > 1.0f)
         {
             HandSmoothing = float.IsFinite(HandSmoothing) ? Math.Clamp(HandSmoothing, 0.0f, 1.0f) : 0.5f;
+            dirty = true;
+        }
+
+        if (!float.IsFinite(HandDropFadeSeconds) || HandDropFadeSeconds is < 0.3f or > 3.0f)
+        {
+            HandDropFadeSeconds = float.IsFinite(HandDropFadeSeconds) ? Math.Clamp(HandDropFadeSeconds, 0.3f, 3.0f) : 1.4f;
             dirty = true;
         }
 

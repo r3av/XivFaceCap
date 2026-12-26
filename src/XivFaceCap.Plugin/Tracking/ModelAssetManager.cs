@@ -29,6 +29,14 @@ public sealed record ResolvedHandModelPaths(
     string HandLandmarksPath);
 
 /// <summary>
+/// Resolved local paths to the three verified MediaPipe Holistic Pose &amp; Hand-ROI Refinement ONNX models.
+/// </summary>
+public sealed record ResolvedHolisticModelPaths(
+    string PoseDetectorPath,
+    string PoseLandmarksPath,
+    string HandRoiRefinementPath);
+
+/// <summary>
 /// Thread-safe progress snapshot for ONNX model downloads and verification.
 /// </summary>
 public readonly record struct ModelDownloadProgress(
@@ -48,7 +56,8 @@ public readonly record struct ModelDownloadProgress(
 
 /// <summary>
 /// Downloads, caches (<c>&lt;ConfigDir&gt;/models/</c>), and SHA-256 verifies the 3 Apache-2.0
-/// MediaPipe Face Landmarker ONNX models and optional 2 Hand Landmarker ONNX models asynchronously.
+/// MediaPipe Face Landmarker ONNX models, optional 2 Hand Landmarker ONNX models, and optional
+/// 3 Holistic Pose &amp; Hand-ROI Refinement ONNX models asynchronously.
 /// </summary>
 public sealed class ModelAssetManager : IDisposable
 {
@@ -64,6 +73,13 @@ public sealed class ModelAssetManager : IDisposable
     public const string HandManifestUrl = HandReleaseBaseUrl + "/" + HandManifestFileName;
     public const string HandDetectorFileName = "hand_detector.onnx";
     public const string HandLandmarksFileName = "hand_landmarks.onnx";
+
+    public const string HolisticReleaseBaseUrl = "https://github.com/r3av/XivFaceCap/releases/download/models-v2-holistic";
+    public const string HolisticManifestFileName = "holistic-models-manifest.json";
+    public const string HolisticManifestUrl = HolisticReleaseBaseUrl + "/" + HolisticManifestFileName;
+    public const string PoseDetectorFileName = "pose_detector.onnx";
+    public const string PoseLandmarksFileName = "pose_landmarks.onnx";
+    public const string HandRoiRefinementFileName = "hand_roi_refinement.onnx";
 
     /// <summary>
     /// Default pinned model descriptors from the verified <c>models-v2</c> release manifest.
@@ -92,11 +108,14 @@ public sealed class ModelAssetManager : IDisposable
     private readonly bool _ownsHttpClient;
     private readonly SemaphoreSlim _downloadLock = new(1, 1);
     private readonly SemaphoreSlim _handDownloadLock = new(1, 1);
+    private readonly SemaphoreSlim _holisticDownloadLock = new(1, 1);
     private readonly object _progressLock = new();
     private readonly object _handProgressLock = new();
+    private readonly object _holisticProgressLock = new();
 
     private ModelDownloadProgress _progress;
     private ModelDownloadProgress _handProgress;
+    private ModelDownloadProgress _holisticProgress;
     private bool _disposed;
 
     public ModelAssetManager(string configDirectory, HttpClient? httpClient = null)
@@ -141,6 +160,16 @@ public sealed class ModelAssetManager : IDisposable
             TotalBytes: 0,
             StatusMessage: "Idle",
             ErrorMessage: null);
+
+        _holisticProgress = new ModelDownloadProgress(
+            IsDownloading: false,
+            CompletedFiles: 0,
+            TotalFiles: 3,
+            CurrentFileName: string.Empty,
+            BytesDownloaded: 0,
+            TotalBytes: 0,
+            StatusMessage: "Idle",
+            ErrorMessage: null);
     }
 
     public string ModelsDirectory => _modelsDirectory;
@@ -163,6 +192,17 @@ public sealed class ModelAssetManager : IDisposable
             lock (_handProgressLock)
             {
                 return _handProgress;
+            }
+        }
+    }
+
+    public ModelDownloadProgress HolisticProgress
+    {
+        get
+        {
+            lock (_holisticProgressLock)
+            {
+                return _holisticProgress;
             }
         }
     }
@@ -492,6 +532,163 @@ public sealed class ModelAssetManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// Fast non-blocking check whether all 3 holistic ONNX model files exist locally with non-zero size.
+    /// </summary>
+    public bool AreHolisticModelsPresentLocally()
+    {
+        return FileExistsNonEmpty(Path.Combine(_modelsDirectory, PoseDetectorFileName))
+            && FileExistsNonEmpty(Path.Combine(_modelsDirectory, PoseLandmarksFileName))
+            && FileExistsNonEmpty(Path.Combine(_modelsDirectory, HandRoiRefinementFileName));
+    }
+
+    /// <summary>
+    /// Returns the local paths if all 3 holistic ONNX models are present on disk.
+    /// </summary>
+    public bool TryGetLocalHolisticPaths(out ResolvedHolisticModelPaths? paths)
+    {
+        if (!AreHolisticModelsPresentLocally())
+        {
+            paths = null;
+            return false;
+        }
+
+        paths = BuildResolvedHolisticPaths();
+        return true;
+    }
+
+    /// <summary>
+    /// Ensures all 3 holistic ONNX models are downloaded into <c>&lt;ConfigDir&gt;/models/</c> from the
+    /// <c>models-v2-holistic</c> release and strictly verified against non-empty byte size and SHA-256 checksums.
+    /// </summary>
+    public async Task<ResolvedHolisticModelPaths> EnsureHolisticModelsReadyAsync(
+        IProgress<ModelDownloadProgress>? onProgress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        await _holisticDownloadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Directory.CreateDirectory(_modelsDirectory);
+
+            var manifestPath = Path.Combine(_modelsDirectory, HolisticManifestFileName);
+            IReadOnlyList<ModelAssetDescriptor>? descriptors = File.Exists(manifestPath)
+                ? TryParseHolisticManifestFile(manifestPath)
+                : null;
+
+            if (descriptors is not null
+                && await VerifyAllCachedAsync(descriptors, cancellationToken).ConfigureAwait(false))
+            {
+                var cachedTotalBytes = descriptors.Sum(m => m.ExpectedBytes);
+                UpdateHolisticProgress(
+                    new ModelDownloadProgress(
+                        IsDownloading: false,
+                        CompletedFiles: descriptors.Count,
+                        TotalFiles: descriptors.Count,
+                        CurrentFileName: string.Empty,
+                        BytesDownloaded: cachedTotalBytes,
+                        TotalBytes: cachedTotalBytes,
+                        StatusMessage: "Holistic models ready.",
+                        ErrorMessage: null),
+                    onProgress);
+                return BuildResolvedHolisticPaths();
+            }
+
+            var remoteManifest = await TryFetchRemoteHolisticManifestAsync(manifestPath, cancellationToken).ConfigureAwait(false);
+            if (remoteManifest is not null)
+            {
+                descriptors = remoteManifest;
+            }
+
+            if (descriptors is null)
+            {
+                throw new InvalidDataException(
+                    $"Could not retrieve a valid SHA-256 holistic model manifest from {HolisticManifestUrl}.");
+            }
+
+            var grandTotalBytes = descriptors.Sum(m => m.ExpectedBytes);
+            long cumulativeBytes = 0;
+
+            for (var i = 0; i < descriptors.Count; i++)
+            {
+                var model = descriptors[i];
+                var targetPath = Path.Combine(_modelsDirectory, model.FileName);
+
+                if (await VerifyFileHashAsync(targetPath, model.ExpectedBytes, model.ExpectedSha256, cancellationToken).ConfigureAwait(false))
+                {
+                    cumulativeBytes += model.ExpectedBytes;
+                    UpdateHolisticProgress(
+                        new ModelDownloadProgress(
+                            IsDownloading: true,
+                            CompletedFiles: i + 1,
+                            TotalFiles: descriptors.Count,
+                            CurrentFileName: model.FileName,
+                            BytesDownloaded: cumulativeBytes,
+                            TotalBytes: grandTotalBytes,
+                            StatusMessage: $"Verified {model.FileName}",
+                            ErrorMessage: null),
+                        onProgress);
+                    continue;
+                }
+
+                await DownloadAndVerifyModelAsync(
+                    model,
+                    targetPath,
+                    i,
+                    descriptors.Count,
+                    cumulativeBytes,
+                    grandTotalBytes,
+                    p => UpdateHolisticProgress(p, onProgress),
+                    cancellationToken).ConfigureAwait(false);
+
+                cumulativeBytes += model.ExpectedBytes;
+            }
+
+            UpdateHolisticProgress(
+                new ModelDownloadProgress(
+                    IsDownloading: false,
+                    CompletedFiles: descriptors.Count,
+                    TotalFiles: descriptors.Count,
+                    CurrentFileName: string.Empty,
+                    BytesDownloaded: grandTotalBytes,
+                    TotalBytes: grandTotalBytes,
+                    StatusMessage: "Holistic ONNX models verified and ready.",
+                    ErrorMessage: null),
+                onProgress);
+
+            return BuildResolvedHolisticPaths();
+        }
+        catch (OperationCanceledException)
+        {
+            UpdateHolisticProgress(
+                HolisticProgress with
+                {
+                    IsDownloading = false,
+                    StatusMessage = "Holistic model download canceled.",
+                    ErrorMessage = null,
+                },
+                onProgress);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            UpdateHolisticProgress(
+                HolisticProgress with
+                {
+                    IsDownloading = false,
+                    StatusMessage = "Holistic model download failed.",
+                    ErrorMessage = ex.Message,
+                },
+                onProgress);
+            throw;
+        }
+        finally
+        {
+            _holisticDownloadLock.Release();
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -502,6 +699,7 @@ public sealed class ModelAssetManager : IDisposable
         _disposed = true;
         _downloadLock.Dispose();
         _handDownloadLock.Dispose();
+        _holisticDownloadLock.Dispose();
         if (_ownsHttpClient)
         {
             _httpClient.Dispose();
@@ -521,6 +719,14 @@ public sealed class ModelAssetManager : IDisposable
         return new ResolvedHandModelPaths(
             Path.Combine(_modelsDirectory, HandDetectorFileName),
             Path.Combine(_modelsDirectory, HandLandmarksFileName));
+    }
+
+    private ResolvedHolisticModelPaths BuildResolvedHolisticPaths()
+    {
+        return new ResolvedHolisticModelPaths(
+            Path.Combine(_modelsDirectory, PoseDetectorFileName),
+            Path.Combine(_modelsDirectory, PoseLandmarksFileName),
+            Path.Combine(_modelsDirectory, HandRoiRefinementFileName));
     }
 
     private static bool FileExistsNonEmpty(string path)
@@ -905,11 +1111,106 @@ public sealed class ModelAssetManager : IDisposable
         onProgress?.Report(progress);
     }
 
+    private async Task<IReadOnlyList<ModelAssetDescriptor>?> TryFetchRemoteHolisticManifestAsync(
+        string manifestCachePath,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var response = await _httpClient.GetAsync(HolisticManifestUrl, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            var parsed = TryParseHolisticManifestJson(json);
+            if (parsed is not null)
+            {
+                await File.WriteAllTextAsync(manifestCachePath, json, cancellationToken).ConfigureAwait(false);
+            }
+
+            return parsed;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<ModelAssetDescriptor>? TryParseHolisticManifestFile(string path)
+    {
+        try
+        {
+            return TryParseHolisticManifestJson(File.ReadAllText(path));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<ModelAssetDescriptor>? TryParseHolisticManifestJson(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("models", out var modelsElem) || modelsElem.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            var map = new Dictionary<string, ModelAssetDescriptor>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in modelsElem.EnumerateArray())
+            {
+                var filename = item.TryGetProperty("filename", out var fn) ? fn.GetString() : null;
+                var sha256 = item.TryGetProperty("sha256", out var sh) ? sh.GetString() : null;
+                var bytes = item.TryGetProperty("bytes", out var by) && by.TryGetInt64(out var b) ? b : 0L;
+                var url = item.TryGetProperty("downloadUrl", out var dl) ? dl.GetString() : null;
+
+                // Strictly reject entries without positive byte length or valid 64-hex SHA-256.
+                if (string.IsNullOrWhiteSpace(filename) || bytes <= 0 || !IsValidSha256Hex(sha256))
+                {
+                    continue;
+                }
+
+                map[filename] = new ModelAssetDescriptor(
+                    filename,
+                    string.IsNullOrWhiteSpace(url) ? $"{HolisticReleaseBaseUrl}/{filename}" : url,
+                    bytes,
+                    sha256!);
+            }
+
+            if (map.TryGetValue(PoseDetectorFileName, out var poseDetector)
+                && map.TryGetValue(PoseLandmarksFileName, out var poseLandmarks)
+                && map.TryGetValue(HandRoiRefinementFileName, out var handRecrop))
+            {
+                return [poseDetector, poseLandmarks, handRecrop];
+            }
+
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private void UpdateHandProgress(ModelDownloadProgress progress, IProgress<ModelDownloadProgress>? onProgress)
     {
         lock (_handProgressLock)
         {
             _handProgress = progress;
+        }
+
+        onProgress?.Report(progress);
+    }
+
+    private void UpdateHolisticProgress(ModelDownloadProgress progress, IProgress<ModelDownloadProgress>? onProgress)
+    {
+        lock (_holisticProgressLock)
+        {
+            _holisticProgress = progress;
         }
 
         onProgress?.Report(progress);

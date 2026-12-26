@@ -30,6 +30,8 @@ public sealed class NativeWebcamOptions
     public bool EnableHandTracking { get; set; }
 
     public int HandIntraOpThreads { get; set; } = 2;
+
+    public bool EnableHolisticPose { get; set; } = true;
 }
 
 /// <summary>
@@ -123,11 +125,21 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
 
     public bool IsRightHandTracked => _handWorker.IsRightHandTracked;
 
+    public bool IsPoseTracked => _handWorker.IsPoseTracked;
+
+    public bool IsHolisticActive => _handWorker.IsHolisticActive;
+
     public string HandStatusMessage => _handWorker.StatusMessage;
 
     public string HandLastError => _handWorker.LastError;
 
+    public string HolisticStatusMessage => _handWorker.HolisticStatusMessage;
+
+    public string HolisticLastError => _handWorker.HolisticLastError;
+
     public ModelDownloadProgress HandModelDownloadProgress => _handWorker.DownloadProgress;
+
+    public ModelDownloadProgress HolisticModelDownloadProgress => _handWorker.HolisticDownloadProgress;
 
     public CameraExposureRange ExposureRange
     {
@@ -176,8 +188,8 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
     }
 
     /// <summary>
-    /// Updates camera device, mode, exposure, face ONNX threads, and optional hand tracking settings.
-    /// Device/mode/thread changes take effect on next <see cref="StartAsync"/>; exposure and hand enable
+    /// Updates camera device, mode, exposure, face ONNX threads, and optional hand/holistic tracking settings.
+    /// Device/mode/thread changes take effect on next <see cref="StartAsync"/>; exposure and hand/holistic enable
     /// changes also apply immediately if the camera is currently running.
     /// </summary>
     public void Configure(
@@ -188,7 +200,8 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
         bool disableLowLightCompensation,
         int intraOpThreads = 3,
         bool enableHandTracking = false,
-        int handIntraOpThreads = 2)
+        int handIntraOpThreads = 2,
+        bool enableHolisticPose = true)
     {
         lock (_optionsLock)
         {
@@ -200,9 +213,11 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
             _options.IntraOpThreads = Math.Clamp(intraOpThreads, 1, 4);
             _options.EnableHandTracking = enableHandTracking;
             _options.HandIntraOpThreads = Math.Clamp(handIntraOpThreads, 1, 2);
+            _options.EnableHolisticPose = enableHolisticPose;
         }
 
         _handWorker.Configure(handIntraOpThreads);
+        _handWorker.SetHolisticPoseEnabled(enableHolisticPose);
         if (IsTrackerRunning())
         {
             _handWorker.SetEnabled(enableHandTracking);
@@ -225,6 +240,19 @@ public sealed class NativeWebcamProvider : IFaceTrackingSource
         {
             _handWorker.SetEnabled(enabled);
         }
+    }
+
+    /// <summary>
+    /// Toggles MediaPipe Holistic pose-guided arm &amp; hand tracking live without restarting the webcam stream.
+    /// </summary>
+    public void SetHolisticPoseEnabled(bool enabled)
+    {
+        lock (_optionsLock)
+        {
+            _options.EnableHolisticPose = enabled;
+        }
+
+        _handWorker.SetHolisticPoseEnabled(enabled);
     }
 
     private bool IsTrackerRunning()

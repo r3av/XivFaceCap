@@ -34,10 +34,22 @@ public readonly record struct HandPoseTarget(
         FingerCurlTarget.Zero,
         FingerCurlTarget.Zero,
         FingerCurlTarget.Zero);
+
+    /// <summary>
+    /// Natural slightly curved human resting hand pose used when fine fingers drop or relax.
+    /// </summary>
+    public static HandPoseTarget RelaxedRest { get; } = new(
+        1f,
+        Vector3.Normalize(new Vector3(0.74f, -0.44f, 0.51f)),
+        14f * (MathF.PI / 180f),
+        new FingerCurlTarget(16f * (MathF.PI / 180f), 2f * (MathF.PI / 180f), 24f * (MathF.PI / 180f), 12f * (MathF.PI / 180f)),
+        new FingerCurlTarget(20f * (MathF.PI / 180f), 0f, 30f * (MathF.PI / 180f), 15f * (MathF.PI / 180f)),
+        new FingerCurlTarget(24f * (MathF.PI / 180f), -2f * (MathF.PI / 180f), 36f * (MathF.PI / 180f), 18f * (MathF.PI / 180f)),
+        new FingerCurlTarget(28f * (MathF.PI / 180f), -4f * (MathF.PI / 180f), 42f * (MathF.PI / 180f), 20f * (MathF.PI / 180f)));
 }
 
 /// <summary>
-/// Solved arm IK or direct VMC arm rotation targets plus wrist orientation for one arm.
+/// Solved arm IK or direct Pose/VMC arm rotation targets plus wrist orientation for one arm.
 /// </summary>
 public readonly record struct ArmIkTarget(
     float ArmWeight,
@@ -61,29 +73,35 @@ public readonly record struct ArmIkTarget(
 }
 
 /// <summary>
-/// Immutable per-tick solved hand, wrist, and optional arm-IK targets consumed by PoseHookService.
+/// Immutable per-tick solved hand, wrist, optional arm-IK/pose, and optional spine lean targets consumed by PoseHookService.
 /// </summary>
 public sealed record HandPoseOutput(
     bool HasAnyActive,
     ArmIkTarget LeftArm,
     ArmIkTarget RightArm,
     HandPoseTarget LeftHand,
-    HandPoseTarget RightHand)
+    HandPoseTarget RightHand,
+    float SpineWeight = 0f,
+    Quaternion SpineRotationDelta = default)
 {
     public static HandPoseOutput Empty { get; } = new(
         false,
         ArmIkTarget.Empty,
         ArmIkTarget.Empty,
         HandPoseTarget.Empty,
-        HandPoseTarget.Empty);
+        HandPoseTarget.Empty,
+        0f,
+        Quaternion.Identity);
 }
 
 /// <summary>
-/// Verified Dawntrail hand, finger, wrist, and arm anchor bone names and strict allowlist.
+/// Verified Dawntrail hand, finger, wrist, spine, and arm anchor bone names and strict allowlist.
 /// </summary>
 public static class DawntrailHandBones
 {
     public const string RootWaist = "n_hara";
+    public const string SpineA = "j_sebo_a";
+    public const string SpineB = "j_sebo_b";
     public const string SpineC = "j_sebo_c";
     public const string Head = "j_kao";
 
@@ -131,6 +149,8 @@ public static class DawntrailHandBones
     private static readonly HashSet<string> AllowedBones = new(StringComparer.OrdinalIgnoreCase)
     {
         RootWaist,
+        SpineA,
+        SpineB,
         SpineC,
         Head,
         LeftClavicle,

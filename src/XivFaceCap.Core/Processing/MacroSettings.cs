@@ -20,6 +20,16 @@ public enum BlinkLinkMode
 }
 
 /// <summary>
+/// Controls how tracked arms and hands behave when tracking drops or becomes occluded while face tracking remains active.
+/// </summary>
+public enum HandDropMode
+{
+    SmoothReturn = 0,
+    HoldLastPose = 1,
+    RelaxAtSides = 2,
+}
+
+/// <summary>
 /// User-tunable macro controls and signal-conditioning parameters.
 /// </summary>
 public sealed record MacroSettings(
@@ -55,7 +65,11 @@ public sealed record MacroSettings(
     bool EnableWristRotation = true,
     bool EnableArmFollow = true,
     float HandsGain = 1.0f,
-    float HandSmoothing = 0.5f)
+    float HandSmoothing = 0.5f,
+    bool EnableHolisticPose = true,
+    bool EnableUpperBodyLean = true,
+    HandDropMode HandDropMode = HandDropMode.SmoothReturn,
+    float HandDropFadeSeconds = 1.4f)
 {
     public static MacroSettings Default { get; } = new();
 
@@ -94,7 +108,11 @@ public sealed record MacroSettings(
             EnableWristRotation: EnableWristRotation,
             EnableArmFollow: EnableArmFollow,
             HandsGain: ClampFinite(HandsGain, 0.0f, 1.5f, Default.HandsGain),
-            HandSmoothing: ClampFinite(HandSmoothing, 0.0f, 1.0f, Default.HandSmoothing));
+            HandSmoothing: ClampFinite(HandSmoothing, 0.0f, 1.0f, Default.HandSmoothing),
+            EnableHolisticPose: EnableHolisticPose,
+            EnableUpperBodyLean: EnableUpperBodyLean,
+            HandDropMode: Enum.IsDefined(HandDropMode) ? HandDropMode : Default.HandDropMode,
+            HandDropFadeSeconds: ClampFinite(HandDropFadeSeconds, 0.3f, 3.0f, Default.HandDropFadeSeconds));
     }
 
     private static float ClampFinite(float value, float min, float max, float fallback)

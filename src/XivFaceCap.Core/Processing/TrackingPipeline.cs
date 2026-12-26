@@ -74,6 +74,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
     private float _pendingPacketDeltaSeconds;
     private float _fadeElapsedSeconds;
     private bool _hasPrevFrame;
+    private bool _wasCalibrating;
 
     public TrackingPipeline(RigPoseProfile? profile = null, MacroSettings? settings = null)
     {
@@ -97,12 +98,16 @@ public sealed class TrackingPipeline : ITrackingPipeline
     public void BeginCalibration(double durationSeconds = 1.5)
     {
         _calibrator.Begin(durationSeconds);
+        _handRigSolver.BeginCalibration();
+        _wasCalibrating = _calibrator.IsCalibrating;
         ResetPacketCache();
     }
 
     public void ResetCalibration()
     {
         _calibrator.Reset();
+        _handRigSolver.ResetCalibration();
+        _wasCalibrating = false;
         ResetPacketCache();
     }
 
@@ -114,6 +119,7 @@ public sealed class TrackingPipeline : ITrackingPipeline
         Array.Clear(_prevCalibratedWeights);
         Array.Clear(_prevFilteredWeights);
         _hasPrevFrame = false;
+        _wasCalibrating = false;
     }
 
     private void ResetPacketCache()
@@ -420,11 +426,20 @@ public sealed class TrackingPipeline : ITrackingPipeline
             ? _faceRigSolver.SolveFromBlendShapes(_filteredWeights, _settings, actorHeadScale)
             : Array.Empty<BoneDelta>();
 
+        bool isCalibratingNow = _calibrator.IsCalibrating;
+        if (_wasCalibrating && !isCalibratingNow)
+        {
+            _handRigSolver.FinalizeCalibration();
+        }
+
+        _wasCalibrating = isCalibratingNow;
+
         HandPoseOutput handPose = _handRigSolver.Process(
             latestFrame?.Hands,
             _settings,
             safeDelta,
-            isTrackingLost);
+            isTrackingLost,
+            isCalibrating: isCalibratingNow);
 
         return new TrackingPipelineResult(
             RawFrame: rawFrame,

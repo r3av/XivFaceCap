@@ -177,7 +177,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
             BakeToBrio: BakeToBrio,
             IsStreamRigWindowOpen: () => _streamRigWindow?.IsOpen ?? false,
             SetStreamRigWindowOpen: SetStreamRigWindowOpen,
-            SetHandTrackingEnabled: SetHandTrackingEnabled);
+            SetHandTrackingEnabled: SetHandTrackingEnabled,
+            SetHolisticPoseEnabled: SetHolisticPoseEnabled);
 
         _mainWindow = new MainWindow(
             Configuration,
@@ -494,10 +495,14 @@ public sealed class Plugin : IAsyncDalamudPlugin
             SideFaceSymmetry = Configuration.SideFaceSymmetry,
             SideFaceSymmetryYawDegrees = Configuration.SideFaceSymmetryYawDegrees,
             EnableHands = Configuration.EnableHands,
+            EnableHolisticPose = Configuration.EnableHolisticPose,
+            EnableUpperBodyLean = Configuration.EnableUpperBodyLean,
             EnableWristRotation = Configuration.EnableWristRotation,
             EnableArmFollow = Configuration.EnableArmFollow,
             HandsGain = Configuration.HandsGain,
             HandSmoothing = Configuration.HandSmoothing,
+            HandDropMode = Configuration.HandDropMode,
+            HandDropFadeSeconds = Configuration.HandDropFadeSeconds,
         }).Clamp();
     }
 
@@ -637,7 +642,8 @@ public sealed class Plugin : IAsyncDalamudPlugin
             Configuration.WebcamDisableLowLightCompensation,
             Configuration.WebcamIntraOpThreads,
             Configuration.EnableHands,
-            Configuration.WebcamHandThreads);
+            Configuration.WebcamHandThreads,
+            Configuration.EnableHolisticPose);
         return provider;
     }
 
@@ -651,6 +657,13 @@ public sealed class Plugin : IAsyncDalamudPlugin
         Configuration.EnableHands = enabled;
         SaveConfiguration();
         GetNativeWebcamProvider()?.SetHandTrackingEnabled(enabled);
+    }
+
+    private void SetHolisticPoseEnabled(bool enabled)
+    {
+        Configuration.EnableHolisticPose = enabled;
+        SaveConfiguration();
+        GetNativeWebcamProvider()?.SetHolisticPoseEnabled(enabled);
     }
 
     private void TriggerCalibrate()
