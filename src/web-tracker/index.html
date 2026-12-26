@@ -495,15 +495,16 @@
       display: none;
     }
 
-    /* Keep video decoding active while preview is OFF without display: none. */
+    /* Keep video decoding active at full 60 FPS while preview is OFF (invisible 1x1 inside viewport). */
     .video-hidden {
       position: fixed;
       width: 1px;
       height: 1px;
-      opacity: 0;
+      opacity: 0.01;
       pointer-events: none;
-      left: -9999px;
+      left: 0;
       top: 0;
+      z-index: -1;
     }
 
     .meters {
