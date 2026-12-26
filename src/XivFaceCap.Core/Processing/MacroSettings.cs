@@ -50,13 +50,7 @@ public sealed record MacroSettings(
     bool EnableJaw = true,
     bool EnableGaze = true,
     bool SideFaceSymmetry = true,
-    float SideFaceSymmetryYawDegrees = 25.0f,
-    bool EnableBody = true,
-    bool EnableHands = true,
-    bool EnableSpineTracking = true,
-    bool EnableArmTracking = true,
-    float BodyGain = 1.0f,
-    float HandsGain = 1.0f)
+    float SideFaceSymmetryYawDegrees = 25.0f)
 {
     public static MacroSettings Default { get; } = new();
 
@@ -90,13 +84,7 @@ public sealed record MacroSettings(
             EnableJaw: EnableJaw,
             EnableGaze: EnableGaze,
             SideFaceSymmetry: SideFaceSymmetry,
-            SideFaceSymmetryYawDegrees: ClampFinite(SideFaceSymmetryYawDegrees, 10.0f, 60.0f, Default.SideFaceSymmetryYawDegrees),
-            EnableBody: EnableBody,
-            EnableHands: EnableHands,
-            EnableSpineTracking: EnableSpineTracking,
-            EnableArmTracking: EnableArmTracking,
-            BodyGain: ClampFinite(BodyGain, 0.0f, 1.5f, Default.BodyGain),
-            HandsGain: ClampFinite(HandsGain, 0.0f, 1.5f, Default.HandsGain));
+            SideFaceSymmetryYawDegrees: ClampFinite(SideFaceSymmetryYawDegrees, 10.0f, 60.0f, Default.SideFaceSymmetryYawDegrees));
     }
 
     private static float ClampFinite(float value, float min, float max, float fallback)

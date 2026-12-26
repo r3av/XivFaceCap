@@ -47,7 +47,7 @@ public sealed class SmokeTests
             new Quaternion(0f, 0f, 0f, 0f),
             new Quaternion(float.NaN, 0f, 0f, 1f),
             123456L,
-            TrackingSourceKind.BrowserWebcam);
+            TrackingSourceKind.NativeWebcam);
 
         // Mutating caller array must not affect the immutable frame.
         weights[(int)BlendShapeId.MouthSmileRight] = 0.99f;
@@ -61,7 +61,7 @@ public sealed class SmokeTests
         Assert.Equal(Quaternion.Identity, frame.LeftEyeRotation);
         Assert.Equal(Quaternion.Identity, frame.RightEyeRotation);
         Assert.Equal(123456L, frame.TimestampUtcTicks);
-        Assert.Equal(TrackingSourceKind.BrowserWebcam, frame.Source);
+        Assert.Equal(TrackingSourceKind.NativeWebcam, frame.Source);
     }
 
     [Fact]

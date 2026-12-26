@@ -46,10 +46,10 @@ jobs:
           for required in \
             "XivFaceCap.Plugin.dll" \
             "XivFaceCap.Core.dll" \
+            "Microsoft.ML.OnnxRuntime.dll" \
+            "onnxruntime.dll" \
             "XivFaceCap.Plugin.json" \
-            "Profiles/dawntrail_base_template.json" \
-            "web-tracker/index.html" \
-            "web-tracker/tracker.js"; do
+            "Profiles/dawntrail_base_template.json"; do
             unzip -l "$ZIP_PATH" | grep -Fq "$required" || { echo "Missing $required in $ZIP_PATH"; exit 1; }
           done
 

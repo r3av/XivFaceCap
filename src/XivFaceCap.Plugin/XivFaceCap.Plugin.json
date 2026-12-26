@@ -2,8 +2,8 @@
   "Author": "r3av",
   "Name": "XivFaceCap",
   "InternalName": "XivFaceCap.Plugin",
-  "Punchline": "Native 60 FPS MediaPipe face, upper-body, and hand capture for GPose.",
-  "Description": "Runs Google MediaPipe Face, Pose, and Hand Landmarkers locally in parallel browser Web Workers at native 60 FPS, streaming compact binary packets over 127.0.0.1 loopback to drive Dawntrail GPose facial, torso, arm, and finger rigs with Posegraph's geometric solver and GNM OpenXR displacements.",
+  "Punchline": "In-process 60 FPS native webcam & iPhone face capture with Posegraph rigs and an OBS Stream Rig.",
+  "Description": "Captures your face natively in-process at true hardware 60 FPS using Windows MediaFoundation (with Manual Exposure and Low-Light Compensation OFF controls) and ONNX Runtime MediaPipe models, or from iFacialMocap / VMC OSC. Drives Dawntrail GPose + Brio actors and a live borderless chroma-key OBS Stream Rig window via Havok .pap Posegraph rigs and GNM OpenXR displacements.",
   "ApplicableVersion": "any",
   "DalamudApiLevel": 15,
   "Tags": [
@@ -12,6 +12,7 @@
     "vtuber",
     "gnm",
     "webcam",
+    "obs",
     "tracking"
   ],
   "RepoUrl": "https://github.com/r3av/XivFaceCap"

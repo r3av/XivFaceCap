@@ -10,12 +10,14 @@ using XivFaceCap.Core.Processing;
 using XivFaceCap.Core.Profiles;
 using XivFaceCap.Core.Providers;
 using XivFaceCap.Plugin.Game;
+using XivFaceCap.Plugin.StreamRig;
+using XivFaceCap.Plugin.Tracking;
 using XivFaceCap.Plugin.UI;
 
 namespace XivFaceCap.Plugin;
 
 /// <summary>
-/// Dalamud API 15 async plugin entry point for XivFaceCap.
+/// Dalamud API 15 async plugin entry point for XivFaceCap v2.0.
 /// </summary>
 public sealed class Plugin : IAsyncDalamudPlugin
 {
@@ -25,23 +27,24 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private readonly WindowSystem _windowSystem = new("XivFaceCap");
     private readonly SemaphoreSlim _sourceLock = new(1, 1);
 
+    private ModelAssetManager? _modelAssetManager;
     private GposeActorService? _gposeActorService;
-    private SkeletonScanner? _skeletonScanner;
+    private PosegraphRigBuilder? _rigBuilder;
     private PoseHookService? _poseHookService;
     private BrioIpcBridge? _brioIpcBridge;
+    private CharaViewRigService? _charaViewRigService;
+    private StreamRigWindow? _streamRigWindow;
     private TrackingPipeline? _trackingPipeline;
     private IFaceTrackingSource? _activeSource;
     private TrackingPipelineResult? _latestPipelineResult;
     private RigPoseProfile? _activeProfile;
     private RigPoseProfile? _lastAutoActivatedProfile;
-    private bool _activeProfileNeedsRescan;
     private NetworkDiagnostics? _networkDiagnostics;
     private DebugTab? _debugTab;
-    private OnboardingWizard? _onboardingWizard;
     private MainWindow? _mainWindow;
     private IReadOnlyList<ProfileListEntry> _availableProfiles = [];
+    private string _assemblyDirectory = string.Empty;
     private string _profilesDirectory = string.Empty;
-    private string _webTrackerDirectory = string.Empty;
     private bool _calibrateHotkeyWasDown;
     private bool _freezeHotkeyWasDown;
     private bool _uiRegistered;
@@ -81,6 +84,9 @@ public sealed class Plugin : IAsyncDalamudPlugin
     private IKeyState KeyState { get; set; } = null!;
 
     [PluginService]
+    private ITextureProvider TextureProvider { get; set; } = null!;
+
+    [PluginService]
     private IPluginLog Log { get; set; } = null!;
 
     public Configuration Configuration { get; private set; } = new();
@@ -90,121 +96,50 @@ public sealed class Plugin : IAsyncDalamudPlugin
         cancellationToken.ThrowIfCancellationRequested();
 
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-        bool configDirty = false;
-        if (Configuration.Version < 2)
-        {
-            Configuration.MirrorMode = true;
-            Configuration.Version = 2;
-            configDirty = true;
-        }
-
-        if (Configuration.Version < 3)
-        {
-            if (Configuration.ActiveSource == TrackingSourceKind.IFacialMocap)
-            {
-                Configuration.ActiveSource = TrackingSourceKind.VTubeStudioIos;
-            }
-
-            if (Configuration.VTubeStudioIosPhonePort is < 1 or > 65535)
-            {
-                Configuration.VTubeStudioIosPhonePort = VTubeStudioIosProvider.DefaultPhonePort;
-            }
-
-            if (Configuration.VTubeStudioIosListenPort is < 1 or > 65535)
-            {
-                Configuration.VTubeStudioIosListenPort = VTubeStudioIosProvider.DefaultListenPort;
-            }
-
-            if (string.IsNullOrWhiteSpace(Configuration.VTubeStudioDesktopHost))
-            {
-                Configuration.VTubeStudioDesktopHost = VTubeStudioDesktopProvider.DefaultHost;
-            }
-
-            if (Configuration.VTubeStudioDesktopPort is < 1 or > 65535)
-            {
-                Configuration.VTubeStudioDesktopPort = VTubeStudioDesktopProvider.DefaultPort;
-            }
-
-            Configuration.VTubeStudioAuthToken ??= string.Empty;
-            Configuration.Version = 3;
-            configDirty = true;
-        }
-
-        if (Configuration.Version < 4)
-        {
-            Configuration.ExpressionStrength = 1.0f;
-            Configuration.EyesGain = 1.0f;
-            Configuration.BrowsGain = 1.0f;
-            Configuration.MouthGain = 1.0f;
-            Configuration.JawGain = 1.0f;
-            Configuration.GazeGain = 1.0f;
-            Configuration.EnableEyes = true;
-            Configuration.EnableBrows = true;
-            Configuration.EnableMouth = true;
-            Configuration.EnableJaw = true;
-            Configuration.EnableGaze = true;
-            Configuration.SideFaceSymmetry = true;
-            Configuration.SideFaceSymmetryYawDegrees = 25.0f;
-            Configuration.Version = 4;
-            configDirty = true;
-        }
-
-        if (Configuration.Version < 5)
-        {
-            Configuration.ActiveSource = TrackingSourceKind.BrowserWebcam;
-            if (Configuration.WebTrackerPort is < 1 or > 65535)
-            {
-                Configuration.WebTrackerPort = WebSocketTrackerServer.DefaultPort;
-            }
-
-            Configuration.Version = 5;
-            configDirty = true;
-        }
-
-        if (Configuration.Version < 6)
-        {
-            Configuration.EnableBody = true;
-            Configuration.EnableHands = true;
-            Configuration.EnableSpineTracking = true;
-            Configuration.EnableArmTracking = true;
-            Configuration.BodyGain = 1.0f;
-            Configuration.HandsGain = 1.0f;
-            Configuration.Version = 6;
-            configDirty = true;
-        }
-
-        Configuration.ActiveSource = TrackingSourceKind.BrowserWebcam;
+        bool configDirty = Configuration.MigrateAndSanitize();
         Configuration.MacroSettings = BuildSyncedMacroSettings();
         if (configDirty)
         {
             SaveConfiguration();
         }
 
-        string assemblyDir = PluginInterface.AssemblyLocation.DirectoryName ?? AppContext.BaseDirectory;
+        _assemblyDirectory = PluginInterface.AssemblyLocation.DirectoryName ?? AppContext.BaseDirectory;
+        OnnxNativeLoader.EnsureRegistered(_assemblyDirectory);
+
         _profilesDirectory = Path.Combine(PluginInterface.ConfigDirectory.FullName, "profiles");
         Directory.CreateDirectory(_profilesDirectory);
-        EnsureTemplateProfileCopied(assemblyDir, _profilesDirectory);
+        EnsureTemplateProfileCopied(_assemblyDirectory, _profilesDirectory);
 
-        _webTrackerDirectory = ResolveWebTrackerDirectory(assemblyDir);
-
+        _modelAssetManager = new ModelAssetManager(PluginInterface.GetPluginConfigDirectory());
         _gposeActorService = new GposeActorService(ClientState, TargetManager, ObjectTable, PlayerState);
-        _skeletonScanner = new SkeletonScanner(DataManager, Log);
+        _rigBuilder = new PosegraphRigBuilder(DataManager, Log);
         _poseHookService = new PoseHookService(GameInteropProvider, SigScanner, Log);
         _brioIpcBridge = new BrioIpcBridge(PluginInterface, ObjectTable, TargetManager, Log);
+        _charaViewRigService = new CharaViewRigService(
+            ClientState,
+            ObjectTable,
+            PlayerState,
+            Log,
+            Configuration.StreamRigSettings);
+        _streamRigWindow = new StreamRigWindow(_charaViewRigService, SaveConfiguration);
         _networkDiagnostics = new NetworkDiagnostics();
 
         ReloadProfiles();
         RigPoseProfile? initialProfile = TryLoadActiveProfile(_profilesDirectory, Configuration.ActiveProfileId);
         Volatile.Write(ref _activeProfile, initialProfile);
-        Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(initialProfile));
         _trackingPipeline = new TrackingPipeline(initialProfile, Configuration.MacroSettings);
 
-        await RestartTrackingSourceAsync(cancellationToken).ConfigureAwait(false);
+        // Start passive UDP listeners automatically; keep NativeWebcam stopped until the user clicks Start Tracker.
+        if (Configuration.ActiveSource != TrackingSourceKind.NativeWebcam)
+        {
+            await StartTrackingSourceAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
 
         _debugTab = new DebugTab(
             _gposeActorService,
-            _skeletonScanner,
+            _rigBuilder,
             GetLatestFrame,
             GetConnectionStatus,
             _profilesDirectory,
@@ -217,60 +152,54 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
         var callbacks = new MainWindowCallbacks(
             SaveConfiguration: SaveConfiguration,
-            RestartTrackingSourceAsync: () => RestartTrackingSourceAsync(CancellationToken.None),
+            StartTrackingSourceAsync: () => StartTrackingSourceAsync(CancellationToken.None),
+            StopTrackingSourceAsync: StopTrackingSourceAsync,
             TriggerCalibrate: TriggerCalibrate,
             ResetCalibration: ResetCalibration,
             ToggleFreezePose: ToggleFreezePose,
             SelectProfileById: SelectProfileById,
             ReloadProfiles: ReloadProfiles,
             OpenProfilesFolder: OpenProfilesFolder,
-            OpenWebTrackerInBrowser: OpenWebTrackerInBrowser,
             GetAvailableProfiles: GetAvailableProfiles,
             GetConnectionStatus: GetConnectionStatus,
             GetLatestPipelineResult: GetLatestPipelineResult,
+            GetNativeWebcamProvider: GetNativeWebcamProvider,
             IsLiveHookEnabled: () => _poseHookService?.IsEnabled ?? false,
             SetLiveHookEnabled: SetLiveHookEnabled,
-            IsJawOnlyTestMode: () => _poseHookService?.JawOnlyTestMode ?? false,
-            SetJawOnlyTestMode: SetJawOnlyTestMode,
             IsPoseLocked: () => _poseHookService?.IsPoseLocked ?? false,
             IsGposeLookAtCameraActive: () => _poseHookService?.IsGposeLookAtCameraActive ?? false,
-            IsActiveProfileLegacyDirty: () => Volatile.Read(ref _activeProfileNeedsRescan),
             GetActiveHookStage: () => _poseHookService?.ActiveHookStage ?? "Unavailable",
             GetLastAppliedBoneCount: () => _poseHookService?.LastAppliedBoneCount ?? 0,
             GetBrioConflict: GetBrioConflict,
             IsBrioAvailable: () => _brioIpcBridge?.IsAvailable ?? false,
             GetBrioStatusMessage: () => _brioIpcBridge?.StatusMessage ?? "Brio IPC not initialized.",
             FreezeBrioActor: FreezeBrioActor,
-            BakeToBrio: BakeToBrio);
-
-        _onboardingWizard = new OnboardingWizard(
-            Configuration,
-            _gposeActorService,
-            _skeletonScanner,
-            _networkDiagnostics,
-            _profilesDirectory,
-            callbacks);
+            BakeToBrio: BakeToBrio,
+            IsStreamRigWindowOpen: () => _streamRigWindow?.IsOpen ?? false,
+            SetStreamRigWindowOpen: SetStreamRigWindowOpen);
 
         _mainWindow = new MainWindow(
             Configuration,
             _gposeActorService,
-            _skeletonScanner,
+            _rigBuilder,
+            _charaViewRigService,
             _debugTab,
             _networkDiagnostics,
-            _onboardingWizard,
+            TextureProvider,
             callbacks);
 
         await Framework.RunOnFrameworkThread(() =>
         {
-            if (Volatile.Read(ref _disposed) != 0 || _mainWindow is null)
+            if (Volatile.Read(ref _disposed) != 0 || _mainWindow is null || _streamRigWindow is null)
             {
                 return;
             }
 
             _windowSystem.AddWindow(_mainWindow);
+            _windowSystem.AddWindow(_streamRigWindow);
             CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
             {
-                HelpMessage = "Toggle the XivFaceCap window.",
+                HelpMessage = "Toggle XivFaceCap window. Use '/facecap rig' or '/facecap stream' to toggle the OBS Stream Rig window.",
             });
 
             PluginInterface.UiBuilder.DisableGposeUiHide = true;
@@ -282,7 +211,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }).ConfigureAwait(false);
 
         Log.Information(
-            "XivFaceCap loaded (source: {SourceKind}, hook: {HookReady}, brio: {BrioReady}, profiles: {ProfileCount}).",
+            "XivFaceCap v2.0 loaded (source: {SourceKind}, hook: {HookReady}, brio: {BrioReady}, profiles: {ProfileCount}).",
             Configuration.ActiveSource,
             _poseHookService.IsHookInitialized,
             _brioIpcBridge.IsAvailable,
@@ -296,18 +225,25 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return;
         }
 
-        _skeletonScanner?.CancelAutoBootstrap();
+        _rigBuilder?.CancelBuild();
 
         if (_uiRegistered)
         {
             try
             {
-                await Framework.RunOnFrameworkThread(UnregisterUiAndHandlers).ConfigureAwait(false);
+                await Framework.RunOnFrameworkThread(UnregisterUiAndDisposeFrameworkResources).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 Log.Warning(ex, "Failed to unregister UI handlers on framework thread during shutdown.");
             }
+        }
+        else
+        {
+            _charaViewRigService?.Dispose();
+            _charaViewRigService = null;
+            _mainWindow?.Dispose();
+            _mainWindow = null;
         }
 
         _poseHookService?.Dispose();
@@ -326,35 +262,44 @@ public sealed class Plugin : IAsyncDalamudPlugin
         _brioIpcBridge?.Dispose();
         _brioIpcBridge = null;
 
-        _skeletonScanner?.Dispose();
-        _skeletonScanner = null;
+        _rigBuilder?.Dispose();
+        _rigBuilder = null;
+
+        _modelAssetManager?.Dispose();
+        _modelAssetManager = null;
 
         _sourceLock.Dispose();
-        Log.Information("XivFaceCap disposed.");
+        Log.Information("XivFaceCap v2.0 disposed.");
     }
 
-    private void UnregisterUiAndHandlers()
+    private void UnregisterUiAndDisposeFrameworkResources()
     {
-        if (!_uiRegistered)
+        if (_uiRegistered)
         {
-            return;
+            _uiRegistered = false;
+            Framework.Update -= OnFrameworkUpdate;
+            PluginInterface.UiBuilder.DisableGposeUiHide = false;
+            PluginInterface.UiBuilder.Draw -= _windowSystem.Draw;
+            PluginInterface.UiBuilder.OpenMainUi -= OnOpenUi;
+            PluginInterface.UiBuilder.OpenConfigUi -= OnOpenUi;
+            CommandManager.RemoveHandler(CommandName);
+            _windowSystem.RemoveAllWindows();
         }
 
-        _uiRegistered = false;
-        Framework.Update -= OnFrameworkUpdate;
-        PluginInterface.UiBuilder.DisableGposeUiHide = false;
-        PluginInterface.UiBuilder.Draw -= _windowSystem.Draw;
-        PluginInterface.UiBuilder.OpenMainUi -= OnOpenUi;
-        PluginInterface.UiBuilder.OpenConfigUi -= OnOpenUi;
-        CommandManager.RemoveHandler(CommandName);
-        _windowSystem.RemoveAllWindows();
+        _mainWindow?.Dispose();
+        _mainWindow = null;
+        _streamRigWindow = null;
+
+        // Dispose CharaViewRigService on the framework thread before PoseHookService.
+        _charaViewRigService?.Dispose();
+        _charaViewRigService = null;
     }
 
     private void OnFrameworkUpdate(IFramework framework)
     {
         if (Volatile.Read(ref _disposed) != 0
             || _gposeActorService is null
-            || _skeletonScanner is null
+            || _rigBuilder is null
             || _trackingPipeline is null
             || _poseHookService is null)
         {
@@ -363,18 +308,22 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
         PollHotkeys();
 
+        // Update CharaView Stream Rig BEFORE PoseHookService so ActiveCharacterBaseAddress is fresh on this frame.
+        bool isStreamRigOpen = _streamRigWindow?.IsOpen ?? false;
+        _charaViewRigService?.Update(isStreamRigOpen);
+        nint streamRigCharacterBase = _charaViewRigService?.ActiveCharacterBaseAddress ?? nint.Zero;
+
         float deltaSeconds = (float)framework.UpdateDelta.TotalSeconds;
         ResolvedGposeActor? actor = _gposeActorService.GetTargetActor();
-        _skeletonScanner.TickAutoBootstrap(actor, deltaSeconds);
+        _rigBuilder.TickBuild(actor);
 
-        AutoBootstrapStatus bootstrapStatus = _skeletonScanner.BootstrapStatus;
-        if (bootstrapStatus is { State: AutoBootstrapState.Completed, GeneratedProfile: { } generated }
+        RigBuildStatus buildStatus = _rigBuilder.Status;
+        if (buildStatus is { State: RigBuildState.Completed, GeneratedProfile: { } generated }
             && (generated.HasFaceRig || generated.Entries.Count > 0)
             && !ReferenceEquals(generated, _lastAutoActivatedProfile))
         {
             _lastAutoActivatedProfile = generated;
             Volatile.Write(ref _activeProfile, generated);
-            Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(generated));
             _trackingPipeline.SetProfile(generated);
             _ = PersistGeneratedProfileAsync(generated);
         }
@@ -400,7 +349,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             actorHeadScale);
         Volatile.Write(ref _latestPipelineResult, result);
 
-        bool suspendForBootstrap = bootstrapStatus.State == AutoBootstrapState.Running;
+        bool suspendForBootstrap = buildStatus.State == RigBuildState.Running;
         _poseHookService.UpdateFrameState(
             _gposeActorService.IsGPosing,
             actor,
@@ -409,7 +358,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             result.ConditionedFrame.LeftEyeRotation,
             result.ConditionedFrame.RightEyeRotation,
             suspendForBootstrap,
-            result.BodyPose);
+            streamRigCharacterBase);
     }
 
     private void PollHotkeys()
@@ -455,7 +404,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
             return 1.0f;
         }
 
-        SkeletonScanSnapshot? snapshot = _skeletonScanner?.LastSnapshot;
+        SkeletonScanSnapshot? snapshot = _rigBuilder?.LastSnapshot;
         if (snapshot is not null
             && snapshot.Actor.ObjectId == actor.EntityId
             && float.IsFinite(snapshot.Actor.HeadScale)
@@ -471,6 +420,18 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
     private void OnCommand(string command, string arguments)
     {
+        string arg = arguments.Trim();
+        if (string.Equals(arg, "rig", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(arg, "stream", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_streamRigWindow is not null)
+            {
+                _streamRigWindow.Toggle();
+            }
+
+            return;
+        }
+
         _mainWindow?.Toggle();
     }
 
@@ -479,6 +440,14 @@ public sealed class Plugin : IAsyncDalamudPlugin
         if (_mainWindow is not null)
         {
             _mainWindow.IsOpen = true;
+        }
+    }
+
+    private void SetStreamRigWindowOpen(bool open)
+    {
+        if (_streamRigWindow is not null)
+        {
+            _streamRigWindow.IsOpen = open;
         }
     }
 
@@ -515,14 +484,13 @@ public sealed class Plugin : IAsyncDalamudPlugin
             EnableMouth = Configuration.EnableMouth,
             EnableJaw = Configuration.EnableJaw,
             EnableGaze = Configuration.EnableGaze,
+            BlinkLinkMode = Configuration.BlinkLinkMode,
+            BlinkLinkYawDegrees = Configuration.BlinkLinkYawDegrees,
+            TrackingLostMode = Configuration.TrackingLostMode,
+            TrackingLostTimeoutMs = Configuration.TrackingLostTimeoutMs,
+            FadeToNeutralSeconds = Configuration.FadeToNeutralSeconds,
             SideFaceSymmetry = Configuration.SideFaceSymmetry,
             SideFaceSymmetryYawDegrees = Configuration.SideFaceSymmetryYawDegrees,
-            EnableBody = Configuration.EnableBody,
-            EnableHands = Configuration.EnableHands,
-            EnableSpineTracking = Configuration.EnableSpineTracking,
-            EnableArmTracking = Configuration.EnableArmTracking,
-            BodyGain = Configuration.BodyGain,
-            HandsGain = Configuration.HandsGain,
         }).Clamp();
     }
 
@@ -532,12 +500,12 @@ public sealed class Plugin : IAsyncDalamudPlugin
         {
             try
             {
-                if (Volatile.Read(ref _disposed) != 0 || _skeletonScanner is null)
+                if (Volatile.Read(ref _disposed) != 0 || _rigBuilder is null)
                 {
                     return;
                 }
 
-                string savedPath = _skeletonScanner.ExportProfileToDirectory(profile, _profilesDirectory);
+                string savedPath = _rigBuilder.ExportProfileToDirectory(profile, _profilesDirectory);
                 ReloadProfiles();
 
                 await Framework.RunOnFrameworkThread(() =>
@@ -551,16 +519,16 @@ public sealed class Plugin : IAsyncDalamudPlugin
                     SaveConfiguration();
                 }).ConfigureAwait(false);
 
-                Log.Information("Saved auto-bootstrapped profile '{ProfileId}' to '{SavedPath}'.", profile.Id, savedPath);
+                Log.Information("Saved Posegraph profile '{ProfileId}' to '{SavedPath}'.", profile.Id, savedPath);
             }
             catch (Exception ex)
             {
-                Log.Warning(ex, "Failed to persist auto-bootstrapped profile '{ProfileId}'.", profile.Id);
+                Log.Warning(ex, "Failed to persist Posegraph profile '{ProfileId}'.", profile.Id);
             }
         });
     }
 
-    private async Task RestartTrackingSourceAsync(CancellationToken cancellationToken)
+    private async Task StartTrackingSourceAsync(CancellationToken cancellationToken)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {
@@ -577,7 +545,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
 
             await StopAndDisposeSourceAsync().ConfigureAwait(false);
 
-            IFaceTrackingSource newSource = CreateTrackingSource(Configuration, _webTrackerDirectory);
+            IFaceTrackingSource newSource = CreateTrackingSource();
             Volatile.Write(ref _activeSource, newSource);
 
             try
@@ -587,7 +555,26 @@ public sealed class Plugin : IAsyncDalamudPlugin
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 Log.Error(ex, "Failed to start tracking source {SourceKind}.", newSource.SourceKind);
+                throw;
             }
+        }
+        finally
+        {
+            _sourceLock.Release();
+        }
+    }
+
+    private async Task StopTrackingSourceAsync()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
+        await _sourceLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await StopAndDisposeSourceAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -622,6 +609,34 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
     }
 
+    private IFaceTrackingSource CreateTrackingSource()
+    {
+        return Configuration.ActiveSource switch
+        {
+            TrackingSourceKind.IFacialMocap => new IFacialMocapProvider(port: Configuration.IFacialMocapPort),
+            TrackingSourceKind.VmcOsc => new VmcOscProvider(Configuration.VmcOscPort),
+            _ => CreateNativeWebcamProvider(),
+        };
+    }
+
+    private NativeWebcamProvider CreateNativeWebcamProvider()
+    {
+        var provider = new NativeWebcamProvider(_modelAssetManager!, _assemblyDirectory);
+        provider.Configure(
+            Configuration.WebcamDeviceSymbolicLink,
+            Configuration.WebcamPreferredModeKey,
+            Configuration.WebcamAutoExposure,
+            Configuration.WebcamManualExposure,
+            Configuration.WebcamDisableLowLightCompensation,
+            Configuration.WebcamIntraOpThreads);
+        return provider;
+    }
+
+    private NativeWebcamProvider? GetNativeWebcamProvider()
+    {
+        return Volatile.Read(ref _activeSource) as NativeWebcamProvider;
+    }
+
     private void TriggerCalibrate()
     {
         _trackingPipeline?.BeginCalibration(1.5);
@@ -642,14 +657,6 @@ public sealed class Plugin : IAsyncDalamudPlugin
         if (_poseHookService is not null)
         {
             _poseHookService.IsEnabled = enabled;
-        }
-    }
-
-    private void SetJawOnlyTestMode(bool jawOnly)
-    {
-        if (_poseHookService is not null)
-        {
-            _poseHookService.JawOnlyTestMode = jawOnly;
         }
     }
 
@@ -689,7 +696,7 @@ public sealed class Plugin : IAsyncDalamudPlugin
         IFaceTrackingSource? source = Volatile.Read(ref _activeSource);
         return source is not null
             ? source.GetStatus(DateTime.UtcNow.Ticks)
-            : new TrackingConnectionStatus(TrackingConnectionState.Stopped, "No tracking source active.", 0.0, 0L);
+            : new TrackingConnectionStatus(TrackingConnectionState.Stopped, "Tracker stopped.", 0.0, 0L);
     }
 
     private TrackingPipelineResult? GetLatestPipelineResult()
@@ -751,7 +758,6 @@ public sealed class Plugin : IAsyncDalamudPlugin
         }
 
         Volatile.Write(ref _activeProfile, loaded);
-        Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(loaded));
         _trackingPipeline?.SetProfile(loaded);
         Configuration.ActiveProfileId = loaded.Id;
         SaveConfiguration();
@@ -761,7 +767,6 @@ public sealed class Plugin : IAsyncDalamudPlugin
     {
         ReloadProfiles();
         Volatile.Write(ref _activeProfile, profile);
-        Volatile.Write(ref _activeProfileNeedsRescan, DawntrailFacialBones.ProfileContainsNonFacialBones(profile));
         _trackingPipeline?.SetProfile(profile);
         Configuration.ActiveProfileId = profile.Id;
         SaveConfiguration();
@@ -782,36 +787,6 @@ public sealed class Plugin : IAsyncDalamudPlugin
         {
             Log.Warning(ex, "Failed to open profiles folder '{ProfilesDir}'.", _profilesDirectory);
         }
-    }
-
-    private void OpenWebTrackerInBrowser()
-    {
-        int port = Configuration.WebTrackerPort;
-        if (Volatile.Read(ref _activeSource) is WebSocketTrackerServer ws && ws.BoundPort > 0)
-        {
-            port = ws.BoundPort;
-        }
-
-        string url = $"http://127.0.0.1:{port}/";
-        try
-        {
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = url,
-                UseShellExecute = true,
-            });
-        }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "Failed to launch webcam tracker URL '{Url}'.", url);
-        }
-    }
-
-    private static IFaceTrackingSource CreateTrackingSource(
-        Configuration configuration,
-        string webTrackerDir)
-    {
-        return new WebSocketTrackerServer(configuration.WebTrackerPort, webTrackerDir);
     }
 
     private void EnsureTemplateProfileCopied(string assemblyDir, string profilesDir)
@@ -880,28 +855,5 @@ public sealed class Plugin : IAsyncDalamudPlugin
         return candidateFull.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase)
             ? candidateFull
             : null;
-    }
-
-    private static string ResolveWebTrackerDirectory(string assemblyDir)
-    {
-        string localCandidate = Path.Combine(assemblyDir, "web-tracker");
-        if (File.Exists(Path.Combine(localCandidate, "index.html")))
-        {
-            return localCandidate;
-        }
-
-        DirectoryInfo? cursor = Directory.Exists(assemblyDir) ? new DirectoryInfo(assemblyDir) : null;
-        while (cursor is not null)
-        {
-            string repoCandidate = Path.Combine(cursor.FullName, "src", "web-tracker");
-            if (File.Exists(Path.Combine(repoCandidate, "index.html")))
-            {
-                return repoCandidate;
-            }
-
-            cursor = cursor.Parent;
-        }
-
-        return localCandidate;
     }
 }

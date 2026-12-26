@@ -2,6 +2,7 @@ using Dalamud.Configuration;
 using Dalamud.Plugin;
 using XivFaceCap.Core.Model;
 using XivFaceCap.Core.Processing;
+using XivFaceCap.Plugin.StreamRig;
 
 namespace XivFaceCap.Plugin;
 
@@ -17,36 +18,37 @@ public sealed class HotkeyBinding
     public bool Alt { get; set; }
 }
 
-public enum StreamRigCorner
-{
-    BottomLeft = 0,
-    BottomRight = 1,
-}
-
-[Serializable]
-public sealed class StreamRigConfiguration
-{
-    public bool Enabled { get; set; }
-
-    public StreamRigCorner Corner { get; set; } = StreamRigCorner.BottomRight;
-
-    public bool HorizontalMirror { get; set; }
-
-    public int FpsCap { get; set; } = 30;
-
-    public bool UseChromaKey { get; set; } = true;
-
-    public string ChromaKeyHex { get; set; } = "#00FF00";
-}
-
 /// <summary>
-/// Persisted Dalamud configuration for XivFaceCap.
+/// Persisted Dalamud configuration for XivFaceCap v2.0.
 /// </summary>
 [Serializable]
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 6;
+    public const int CurrentVersion = 7;
 
+    public int Version { get; set; } = CurrentVersion;
+
+    public TrackingSourceKind ActiveSource { get; set; } = TrackingSourceKind.NativeWebcam;
+
+    // Native Webcam (Windows MediaFoundation + ONNX Runtime) settings.
+    public string WebcamDeviceSymbolicLink { get; set; } = string.Empty;
+
+    public string WebcamPreferredModeKey { get; set; } = string.Empty;
+
+    public bool WebcamAutoExposure { get; set; } = true;
+
+    public int WebcamManualExposure { get; set; } = -6;
+
+    public bool WebcamDisableLowLightCompensation { get; set; } = true;
+
+    public int WebcamIntraOpThreads { get; set; } = 3;
+
+    // Optional external tracker UDP ports.
+    public int IFacialMocapPort { get; set; } = 49983;
+
+    public int VmcOscPort { get; set; } = 39539;
+
+    // Face tuning & conditioning.
     public bool MirrorMode { get; set; } = true;
 
     public bool InvertPitch { get; set; }
@@ -77,41 +79,9 @@ public sealed class Configuration : IPluginConfiguration
 
     public bool EnableGaze { get; set; } = true;
 
-    public bool EnableBody { get; set; } = true;
-
-    public bool EnableHands { get; set; } = true;
-
-    public bool EnableSpineTracking { get; set; } = true;
-
-    public bool EnableArmTracking { get; set; } = true;
-
-    public float BodyGain { get; set; } = 1.0f;
-
-    public float HandsGain { get; set; } = 1.0f;
-
     public bool SideFaceSymmetry { get; set; } = true;
 
     public float SideFaceSymmetryYawDegrees { get; set; } = 25.0f;
-
-    public TrackingSourceKind ActiveSource { get; set; } = TrackingSourceKind.BrowserWebcam;
-
-    public string PhoneIpAddress { get; set; } = string.Empty;
-
-    public int VTubeStudioIosPhonePort { get; set; } = 21412;
-
-    public int VTubeStudioIosListenPort { get; set; } = 11125;
-
-    public string VTubeStudioDesktopHost { get; set; } = "127.0.0.1";
-
-    public int VTubeStudioDesktopPort { get; set; } = 8001;
-
-    public string VTubeStudioAuthToken { get; set; } = string.Empty;
-
-    public int IFacialMocapPort { get; set; } = 49983;
-
-    public int VmcOscPort { get; set; } = 39539;
-
-    public int WebTrackerPort { get; set; } = 39540;
 
     public TrackingLostMode TrackingLostMode { get; set; } = TrackingLostMode.FadeToNeutral;
 
@@ -127,13 +97,86 @@ public sealed class Configuration : IPluginConfiguration
 
     public string ActiveProfileId { get; set; } = "dawntrail_base_template";
 
-    public bool WizardCompleted { get; set; }
-
     public HotkeyBinding CalibrateHotkey { get; set; } = new();
 
     public HotkeyBinding FreezePoseHotkey { get; set; } = new();
 
-    public StreamRigConfiguration StreamRig { get; set; } = new();
+    public StreamRigSettings StreamRigSettings { get; set; } = new();
+
+    public bool MigrateAndSanitize()
+    {
+        bool dirty = false;
+
+        if (Version < CurrentVersion)
+        {
+            if (Version < 2)
+            {
+                MirrorMode = true;
+            }
+
+            if (Version < 4)
+            {
+                ExpressionStrength = 1.0f;
+                EyesGain = 1.0f;
+                BrowsGain = 1.0f;
+                MouthGain = 1.0f;
+                JawGain = 1.0f;
+                GazeGain = 1.0f;
+                EnableEyes = true;
+                EnableBrows = true;
+                EnableMouth = true;
+                EnableJaw = true;
+                EnableGaze = true;
+                SideFaceSymmetry = true;
+                SideFaceSymmetryYawDegrees = 25.0f;
+            }
+
+            if (Version < 7)
+            {
+                ActiveSource = TrackingSourceKind.NativeWebcam;
+                WebcamAutoExposure = true;
+                WebcamManualExposure = -6;
+                WebcamDisableLowLightCompensation = true;
+                WebcamIntraOpThreads = 3;
+            }
+
+            Version = CurrentVersion;
+            dirty = true;
+        }
+
+        if (!Enum.IsDefined(ActiveSource))
+        {
+            ActiveSource = TrackingSourceKind.NativeWebcam;
+            dirty = true;
+        }
+
+        if (IFacialMocapPort is < 1 or > 65535)
+        {
+            IFacialMocapPort = 49983;
+            dirty = true;
+        }
+
+        if (VmcOscPort is < 1 or > 65535)
+        {
+            VmcOscPort = 39539;
+            dirty = true;
+        }
+
+        if (WebcamIntraOpThreads is < 1 or > 8)
+        {
+            WebcamIntraOpThreads = Math.Clamp(WebcamIntraOpThreads, 1, 8);
+            dirty = true;
+        }
+
+        WebcamDeviceSymbolicLink ??= string.Empty;
+        WebcamPreferredModeKey ??= string.Empty;
+        ActiveProfileId = string.IsNullOrWhiteSpace(ActiveProfileId) ? "dawntrail_base_template" : ActiveProfileId;
+        CalibrateHotkey ??= new HotkeyBinding();
+        FreezePoseHotkey ??= new HotkeyBinding();
+        StreamRigSettings ??= new StreamRigSettings();
+
+        return dirty;
+    }
 
     public void Save(IDalamudPluginInterface pluginInterface)
     {

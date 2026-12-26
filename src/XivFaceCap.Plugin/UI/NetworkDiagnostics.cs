@@ -97,12 +97,10 @@ public sealed class NetworkDiagnostics
     {
         return source switch
         {
-            TrackingSourceKind.VTubeStudioIos => BuildVTubeStudioIosHint(status, activePort),
-            TrackingSourceKind.VTubeStudioDesktop => BuildVTubeStudioDesktopHint(status, activePort),
-            TrackingSourceKind.BrowserWebcam => BuildBrowserWebcamHint(status, activePort),
+            TrackingSourceKind.NativeWebcam => BuildNativeWebcamHint(status),
             TrackingSourceKind.IFacialMocap => BuildIFacialMocapHint(status, activePort),
             TrackingSourceKind.VmcOsc => BuildVmcOscHint(status, activePort),
-            _ => "Select a tracking source above and click Apply & Start.",
+            _ => "Select a tracking source above and click Start.",
         };
     }
 
@@ -120,52 +118,18 @@ public sealed class NetworkDiagnostics
         return null;
     }
 
-    private string BuildVTubeStudioIosHint(TrackingConnectionStatus status, int listenPort)
-    {
-        string? lanIp = GetPreferredLanIp();
-        string pcNote = lanIp is not null ? $" ({lanIp})" : string.Empty;
-
-        return status.State switch
-        {
-            TrackingConnectionState.Connected =>
-                $"Receiving raw 52-blendshape TrueDepth data from VTube Studio iOS on UDP port {listenPort}.",
-            TrackingConnectionState.Faulted =>
-                $"Could not bind UDP port {listenPort}. Ensure no other app is using it and allow inbound UDP {listenPort} in Windows Firewall.",
-            TrackingConnectionState.Stopped =>
-                $"In VTube Studio iOS Settings (1st tab, bottom), enable \"3rd Party PC Clients\", enter your iPhone IP above, and click Apply & Start.",
-            _ =>
-                $"Waiting on UDP {listenPort}{pcNote}. In VTube Studio iOS: Settings -> 3rd Party PC Clients -> ON, verify your iPhone IP matches above, keep iPhone & PC on the same Wi-Fi/LAN, allow inbound UDP {listenPort} in Windows Firewall, and enable iOS Local Network permission.",
-        };
-    }
-
-    private static string BuildVTubeStudioDesktopHint(TrackingConnectionStatus status, int apiPort)
+    private static string BuildNativeWebcamHint(TrackingConnectionStatus status)
     {
         return status.State switch
         {
             TrackingConnectionState.Connected =>
-                $"Connected to VTube Studio Desktop Public API on port {apiPort}. (Tip: VTS iOS Direct UDP provides all 52 raw ARKit blendshapes instead of summarized parameters.)",
+                "Capturing natively in-process via Windows MediaFoundation + ONNX Runtime (CPU/AVX2). Uncheck Auto Exposure in dim rooms to lock 60 FPS.",
             TrackingConnectionState.Faulted =>
-                $"Could not connect to VTube Studio Desktop API on port {apiPort}. Verify Host/Port and try Apply & Restart.",
+                "Native webcam failed to start. Check Windows Camera Privacy permissions, verify no other app has exclusive camera lock, and ensure ONNX models finished downloading.",
             TrackingConnectionState.Stopped =>
-                $"In VTube Studio Desktop Settings (gear tab), enable \"Start API\" on port {apiPort}, then click Apply & Start and click Allow on the popup inside VTS.",
+                "Select your webcam and a 60 FPS MJPG mode above, then click Start Tracker. Runs 100% locally in-process with preview OFF by default.",
             _ =>
-                $"In VTube Studio Desktop: Settings -> Start API (port {apiPort}). On first connect, click \"Allow\" on the popup inside VTube Studio so XivFaceCap can save its token.",
-        };
-    }
-
-    private static string BuildBrowserWebcamHint(TrackingConnectionStatus status, int activePort)
-    {
-        string url = $"http://127.0.0.1:{activePort}/";
-        return status.State switch
-        {
-            TrackingConnectionState.Connected =>
-                $"MediaPipe webcam tracker connected via loopback ({url}). Runs locally in your browser at native 60 FPS with camera preview OFF by default.",
-            TrackingConnectionState.Faulted =>
-                $"Could not bind loopback address {url}. Check whether another app is using port {activePort} or choose a different local port.",
-            TrackingConnectionState.Stopped =>
-                $"Click Apply & Restart Server, then open {url}. Binds strictly to loopback (127.0.0.1) with camera preview OFF by default.",
-            _ =>
-                $"Waiting for webcam tracker at {url}. Click \"Open Webcam Tracker in Browser\", allow camera access, and click Start Tracking. (Use Pop Out Window if tracking while fullscreen; preview defaults to OFF.)",
+                "Initializing native MediaFoundation camera and ONNX face models...",
         };
     }
 
@@ -183,7 +147,7 @@ public sealed class NetworkDiagnostics
             TrackingConnectionState.Faulted =>
                 $"Failed to open UDP port {activePort}. Ensure no other app is bound to it, and allow inbound UDP {activePort} in Windows Firewall.",
             TrackingConnectionState.Stopped =>
-                $"Point iFacialMocap to {targetHint}, then click Apply & Start. Allow inbound UDP {activePort} in Windows Firewall and enable Local Network permission on iOS.",
+                $"Point iFacialMocap to {targetHint}, then click Start Tracker. Allow inbound UDP {activePort} in Windows Firewall and enable Local Network permission on iOS.",
             _ =>
                 $"No packets yet — set iFacialMocap's destination to {targetHint}. Check Windows Firewall (allow inbound UDP {activePort}) and iOS Settings > Privacy & Security > Local Network.",
         };
@@ -203,7 +167,7 @@ public sealed class NetworkDiagnostics
             TrackingConnectionState.Faulted =>
                 $"Failed to bind UDP port {activePort}. Check for port conflicts and ensure Windows Firewall allows inbound UDP {activePort}.",
             TrackingConnectionState.Stopped =>
-                $"Send VMC OSC to 127.0.0.1:{activePort}{lanNote}, then click Apply & Start. Allow inbound UDP {activePort} in Windows Firewall for LAN senders.",
+                $"Send VMC OSC to 127.0.0.1:{activePort}{lanNote}, then click Start Tracker. Allow inbound UDP {activePort} in Windows Firewall for LAN senders.",
             _ =>
                 $"Waiting for VMC OSC on UDP port {activePort}. Send to 127.0.0.1:{activePort}{lanNote} and check Windows Firewall if sending from another PC or phone.",
         };

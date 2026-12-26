@@ -1,0 +1,74 @@
+name: Publish MediaPipe ONNX Models (models-v2)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'scripts/export-mediapipe-onnx.py'
+      - '.github/workflows/publish-models.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-models-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  export-and-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install conversion and verification dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install tf2onnx onnx onnxruntime tensorflow-cpu flatbuffers numpy pillow
+
+      - name: Export and verify MediaPipe ONNX models
+        run: |
+          python scripts/export-mediapipe-onnx.py --output-dir artifacts/models-v2
+          ls -lh artifacts/models-v2
+          cat artifacts/models-v2/models-manifest.json
+
+      - name: Publish models-v2 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OUT_DIR="artifacts/models-v2"
+          TAG="models-v2"
+          TITLE="XivFaceCap v2.0 MediaPipe ONNX Models (Apache-2.0)"
+          NOTES="Pinned Apache-2.0 MediaPipe Face Landmarker ONNX models (opset 15, native NHWC) converted directly from Google's official \`face_landmarker.task\` via \`scripts/export-mediapipe-onnx.py\` from commit \`${GITHUB_SHA::7}\`. See \`models-manifest.json\` for exact byte sizes, SHA-256 hashes, and tensor metadata."
+
+          ASSETS=(
+            "$OUT_DIR/face_detector.onnx"
+            "$OUT_DIR/face_landmarks.onnx"
+            "$OUT_DIR/face_blendshapes.onnx"
+            "$OUT_DIR/models-manifest.json"
+          )
+
+          for asset in "${ASSETS[@]}"; do
+            test -s "$asset" || { echo "Missing or empty asset: $asset"; exit 1; }
+          done
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --latest=false
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA" \
+              --latest=false
+          fi

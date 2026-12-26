@@ -23,12 +23,12 @@ public sealed class NeutralCalibratorTests
         float[] w1 = new float[BlendShapeNames.Count];
         w1[(int)BlendShapeId.JawOpen] = 0.10f;
         w1[(int)BlendShapeId.EyeBlinkLeft] = 0.20f;
-        FaceTrackingFrame f1 = FaceTrackingFrame.Create(w1, baseHead, Quaternion.Identity, Quaternion.Identity, 1, TrackingSourceKind.BrowserWebcam);
+        FaceTrackingFrame f1 = FaceTrackingFrame.Create(w1, baseHead, Quaternion.Identity, Quaternion.Identity, 1, TrackingSourceKind.NativeWebcam);
 
         float[] w2 = new float[BlendShapeNames.Count];
         w2[(int)BlendShapeId.JawOpen] = 0.30f;
         w2[(int)BlendShapeId.EyeBlinkLeft] = 0.00f;
-        FaceTrackingFrame f2 = FaceTrackingFrame.Create(w2, flippedHead, Quaternion.Identity, Quaternion.Identity, 2, TrackingSourceKind.BrowserWebcam);
+        FaceTrackingFrame f2 = FaceTrackingFrame.Create(w2, flippedHead, Quaternion.Identity, Quaternion.Identity, 2, TrackingSourceKind.NativeWebcam);
 
         calibrator.Sample(f1, 0.5f);
         Assert.True(calibrator.IsCalibrating);

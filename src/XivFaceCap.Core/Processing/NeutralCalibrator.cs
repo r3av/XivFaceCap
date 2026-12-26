@@ -12,12 +12,9 @@ public sealed class NeutralCalibrator
     private const double DefaultDurationSeconds = 1.5;
     private const double MinDurationSeconds = 0.1;
     private const double MaxDurationSeconds = 10.0;
-    private const float QuaternionEpsilonSquared = 1e-12f;
 
     private readonly float[] _baselineWeights = new float[BlendShapeNames.Count];
     private readonly double[] _weightSums = new double[BlendShapeNames.Count];
-    private readonly Vector3[] _baselineAligned = new Vector3[CanonicalFaceData.VertexCount];
-    private readonly double[] _alignedSums = new double[CanonicalFaceData.VertexCount * 3];
 
     private double _headSumX;
     private double _headSumY;
@@ -26,7 +23,6 @@ public sealed class NeutralCalibrator
     private Quaternion _referenceHead = Quaternion.Identity;
     private bool _hasReferenceHead;
     private int _sampleCount;
-    private int _landmarkSampleCount;
     private double _durationSeconds = DefaultDurationSeconds;
     private double _elapsedSeconds;
 
@@ -34,13 +30,9 @@ public sealed class NeutralCalibrator
 
     public bool IsCalibrated { get; private set; }
 
-    public bool HasBaselineLandmarks { get; private set; }
-
     public float Progress { get; private set; }
 
     public ReadOnlySpan<float> BaselineWeights => _baselineWeights;
-
-    public ReadOnlySpan<Vector3> BaselineAlignedLandmarks => _baselineAligned;
 
     public Quaternion BaselineHeadRotation { get; private set; } = Quaternion.Identity;
 
@@ -55,7 +47,7 @@ public sealed class NeutralCalibrator
         Progress = 0f;
     }
 
-    public void Sample(FaceTrackingFrame raw, float deltaSeconds, ReadOnlySpan<Vector3> alignedLandmarks = default)
+    public void Sample(FaceTrackingFrame raw, float deltaSeconds)
     {
         ArgumentNullException.ThrowIfNull(raw);
 
@@ -71,38 +63,10 @@ public sealed class NeutralCalibrator
             _weightSums[i] += float.IsFinite(value) ? Math.Clamp(value, 0f, 1f) : 0f;
         }
 
-        if (alignedLandmarks.Length >= CanonicalFaceData.VertexCount)
-        {
-            bool allFinite = true;
-            for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
-            {
-                Vector3 pt = alignedLandmarks[i];
-                if (!float.IsFinite(pt.X) || !float.IsFinite(pt.Y) || !float.IsFinite(pt.Z))
-                {
-                    allFinite = false;
-                    break;
-                }
-            }
-
-            if (allFinite)
-            {
-                for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
-                {
-                    Vector3 pt = alignedLandmarks[i];
-                    int offset = i * 3;
-                    _alignedSums[offset] += pt.X;
-                    _alignedSums[offset + 1] += pt.Y;
-                    _alignedSums[offset + 2] += pt.Z;
-                }
-
-                _landmarkSampleCount++;
-            }
-        }
-
-        Quaternion head = SanitizeQuaternion(raw.HeadRotation);
+        Quaternion head = QuaternionMath.Sanitize(raw.HeadRotation);
         if (!_hasReferenceHead)
         {
-            _referenceHead = EnsurePositiveW(head);
+            _referenceHead = QuaternionMath.NormalizeHemisphere(head);
             _hasReferenceHead = true;
         }
 
@@ -148,7 +112,7 @@ public sealed class NeutralCalibrator
         }
 
         float safeDeadzone = float.IsFinite(deadzone) ? Math.Clamp(deadzone, 0f, 1f) : 0f;
-        Quaternion safeRawHead = SanitizeQuaternion(rawHeadRotation);
+        Quaternion safeRawHead = QuaternionMath.Sanitize(rawHeadRotation);
 
         if (IsCalibrated)
         {
@@ -159,7 +123,7 @@ public sealed class NeutralCalibrator
                 outputWeights[i] = ApplyDeadzone(adjusted, safeDeadzone);
             }
 
-            calibratedHeadRotation = SanitizeQuaternion(Quaternion.Inverse(BaselineHeadRotation) * safeRawHead);
+            calibratedHeadRotation = QuaternionMath.Sanitize(Quaternion.Inverse(BaselineHeadRotation) * safeRawHead);
         }
         else
         {
@@ -176,19 +140,16 @@ public sealed class NeutralCalibrator
     public void Reset()
     {
         Array.Clear(_baselineWeights);
-        Array.Clear(_baselineAligned);
         ClearAccumulators();
         BaselineHeadRotation = Quaternion.Identity;
         IsCalibrating = false;
         IsCalibrated = false;
-        HasBaselineLandmarks = false;
         Progress = 0f;
     }
 
     private void ClearAccumulators()
     {
         Array.Clear(_weightSums);
-        Array.Clear(_alignedSums);
         _headSumX = 0.0;
         _headSumY = 0.0;
         _headSumZ = 0.0;
@@ -196,7 +157,6 @@ public sealed class NeutralCalibrator
         _referenceHead = Quaternion.Identity;
         _hasReferenceHead = false;
         _sampleCount = 0;
-        _landmarkSampleCount = 0;
         _elapsedSeconds = 0.0;
     }
 
@@ -217,23 +177,8 @@ public sealed class NeutralCalibrator
                 (float)(_headSumZ * invCount),
                 (float)(_headSumW * invCount));
 
-            BaselineHeadRotation = EnsurePositiveW(SanitizeQuaternion(meanHead));
+            BaselineHeadRotation = QuaternionMath.NormalizeHemisphere(meanHead);
             IsCalibrated = true;
-        }
-
-        if (_landmarkSampleCount > 0)
-        {
-            double invLandmarkCount = 1.0 / _landmarkSampleCount;
-            for (int i = 0; i < CanonicalFaceData.VertexCount; i++)
-            {
-                int offset = i * 3;
-                _baselineAligned[i] = new Vector3(
-                    (float)(_alignedSums[offset] * invLandmarkCount),
-                    (float)(_alignedSums[offset + 1] * invLandmarkCount),
-                    (float)(_alignedSums[offset + 2] * invLandmarkCount));
-            }
-
-            HasBaselineLandmarks = true;
         }
 
         IsCalibrating = false;
@@ -248,26 +193,5 @@ public sealed class NeutralCalibrator
         }
 
         return Math.Clamp((value - deadzone) / (1f - deadzone), 0f, 1f);
-    }
-
-    private static Quaternion SanitizeQuaternion(Quaternion q)
-    {
-        if (!float.IsFinite(q.X) || !float.IsFinite(q.Y) || !float.IsFinite(q.Z) || !float.IsFinite(q.W))
-        {
-            return Quaternion.Identity;
-        }
-
-        float lengthSquared = q.LengthSquared();
-        if (lengthSquared < QuaternionEpsilonSquared || !float.IsFinite(lengthSquared))
-        {
-            return Quaternion.Identity;
-        }
-
-        return Quaternion.Normalize(q);
-    }
-
-    private static Quaternion EnsurePositiveW(Quaternion q)
-    {
-        return q.W < 0f ? new Quaternion(-q.X, -q.Y, -q.Z, -q.W) : q;
     }
 }
